@@ -2,6 +2,7 @@ import { getEventBot } from './sessionEvents'
 import { adapterRegistry } from "@adapters/registry"
 import type { AdapterEvent, PlatformId } from "@adapters/types"
 import { useBotStore } from "@/store/botStore"
+import { HISTORY_POLL_INTERVAL_MS, historyRefreshCoordinator, type HistoryRefreshReason } from "@/store/historyRefresh"
 import { replyWatchdog as watchdog } from "@/store/replyWatchdog"
 
 /** Clear stale "thinking" and flag the unanswered message. */
@@ -18,6 +19,18 @@ function checkStalledReplies(): void {
 
 function electronBridge(): Window["electron"] | undefined {
   return typeof window !== "undefined" ? window.electron : undefined
+}
+
+function isDocumentVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState === "visible"
+}
+
+function refreshOpenBot(reason: HistoryRefreshReason): void {
+  const store = useBotStore.getState()
+  if (!store.selectedBotId || store.settingsOpen || store.canvasOpen || store.webSessionOpen) return
+  const bot = store.bots.find((b) => b.id === store.selectedBotId)
+  if (!bot) return
+  void store.refreshBotHistory(bot.id, { reason })
 }
 
 function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
@@ -37,6 +50,7 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
     case "typing": {
       const bot = getEventBot(store.bots, accountId, event.conversationId, event.sessionId)
       if (!bot) return
+      historyRefreshCoordinator.touchLive(bot.id)
       if (event.isTyping) {
         watchdog.touch(bot.id)
         if (!store.typing[bot.id]) store.setTyping(bot.id, true)
@@ -83,7 +97,10 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       const targets = store.bots.filter((bot) => bot.activeAccountId === accountId &&
         (!event.sessionId || !bot.activeSessionId || bot.activeSessionId === event.sessionId))
       if (!targets.length) return
-      for (const bot of targets) watchdog.touch(bot.id)
+      for (const bot of targets) {
+        watchdog.touch(bot.id)
+        historyRefreshCoordinator.touchLive(bot.id)
+      }
       store.setActivity(event.accountId, {
         code: event.activity.code,
         text: event.activity.text,
@@ -176,6 +193,7 @@ export function startAdapterBridge(): () => void {
               : null
           )
           for (const targetBot of targets) {
+            historyRefreshCoordinator.touchLive(targetBot.id)
             if (event.busy) {
               watchdog.touch(targetBot.id)
               if (!store.typing[targetBot.id]) store.setTyping(targetBot.id, true)
@@ -226,6 +244,7 @@ export function startAdapterBridge(): () => void {
           )
           for (const matchingBot of targets) {
             const convId = matchingBot.id
+            historyRefreshCoordinator.touchLive(convId)
             if (!event.done) {
               watchdog.touch(convId)
               if (!store.typing[convId]) store.setTyping(convId, true)
@@ -333,6 +352,7 @@ export function startAdapterBridge(): () => void {
               b.selectedAgentId === event.agentId
           )
           for (const targetBot of targets) {
+            historyRefreshCoordinator.touchLive(targetBot.id)
             if (!event.done) {
               watchdog.touch(targetBot.id)
               if (!store.typing[targetBot.id]) store.setTyping(targetBot.id, true)
@@ -357,10 +377,25 @@ export function startAdapterBridge(): () => void {
     )
   }
 
+  const onWindowFocus = () => {
+    if (isDocumentVisible()) refreshOpenBot("focus")
+  }
+  const onVisibilityChange = () => {
+    if (isDocumentVisible()) refreshOpenBot("focus")
+  }
+  if (typeof window !== "undefined") window.addEventListener?.("focus", onWindowFocus)
+  if (typeof document !== "undefined") document.addEventListener?.("visibilitychange", onVisibilityChange)
+
   const watchdogTimer = setInterval(checkStalledReplies, 15_000)
+  const historyTimer = setInterval(() => {
+    if (isDocumentVisible()) refreshOpenBot("poll")
+  }, HISTORY_POLL_INTERVAL_MS)
 
   return () => {
     clearInterval(watchdogTimer)
+    clearInterval(historyTimer)
+    if (typeof window !== "undefined") window.removeEventListener?.("focus", onWindowFocus)
+    if (typeof document !== "undefined") document.removeEventListener?.("visibilitychange", onVisibilityChange)
     for (const unsubscribe of unsubscribers) unsubscribe()
   }
 }
