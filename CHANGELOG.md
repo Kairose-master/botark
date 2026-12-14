@@ -2,11 +2,24 @@
 
 All notable changes to **BotArk** (formerly BotHub) are documented in this file.
 
-## [Unreleased]
+## [0.21.0] - 2026-12-14
 
 ### Added
 
-- **Native Orca bots via the `orca` CLI** (#124): new Orca platform that chats with an Orca bot on the local or a paired (`--environment`) host through the documented CLI (`bot list`, `bot chats`, `agent send`/`wait`/`read`, JSON output, no shell interpolation, no stored credentials). Connect form detects bots via `orca status`/`bot list`; Home-chat history (latest 100 entries, `--limit 100`) syncs into BotArk on select/connect/focus and every 30s while selected, with sliding-window id reconciliation so repeated messages never collide or duplicate; accepted-before-reply semantics are preserved so a timed-out wait never re-sends, and Stop cancels the in-flight CLI wait. Approvals/"needs you", attachments, streaming, and collaboration rooms are follow-ups; CLI JSON schemas were verified against Orca v1.4.305 and v1.4.309 (see `docs/orca/README.md`).
+- **Native Orca bot adapter via the `orca` CLI** (#125, closes #124): manage local and paired-host (`--environment`) Orca bots alongside Grok Bot and Meta Muse through the documented `orca` CLI (`orca status`, `bot list`, `bot chats`, `agent send`/`wait`/`read`, JSON output, no shell interpolation, no stored credentials), targeting each bot's Home chat with hardened CLI flag validation and well-known CLI path probing. Home-chat history syncs into BotArk on select/connect/focus and every 30s while selected with stable sliding-window ID reconciliation so repeated messages never collide or duplicate; accepted-before-reply semantics ensure a timed-out wait never re-sends, Stop cancels in-flight CLI runs, IPC sender validation is enforced, and mobile platforms remain gated as desktop-only. CLI JSON schemas were verified against Orca v1.4.305 and v1.4.309 (see `docs/orca/README.md`).
+- **ChatGPT / Dot MCP dispatch connector** (#122, Issue #109): opt-in Settings tab to delegate single tasks from a native Dot/ChatGPT chat to allowlisted Grok Bot agents via an authenticated temporary HTTPS MCP tunnel (`list_agents`, `delegate_task`, `get_task_result`), with isolated fresh conversations, optional per-task desktop confirmation, and 15-minute idle auto-close.
+
+### Performance
+
+- **Incremental mobile sync snapshots & dirty-section patches** (#131): consecutive mobile snapshots now share unchanged sections and push only dirty sections over IPC, cutting renderer IPC structured-clone time by **85.7%** and IPC bytes by **93.5%** (27.96 MiB → 1.81 MiB over 50 pushes). Updated mobile clients can negotiate optional `snapshot-patch-v1` WebSocket frames (**91.3% fewer WS bytes**), while legacy iOS/Android clients continue receiving byte-identical full snapshots.
+- **Workspace Canvas & collaboration room caching** (#131): cached per-message artifact extraction and room task/mention derivation. In 5 interleaved A/B rounds across 200 streaming deltas, real Chromium `WorkspaceCanvas` rendering dropped from 2744 ms to 71 ms (**38.6x faster**) and collaboration room task derivation dropped from 246.9 ms to 21.4 ms (**11.5x faster**).
+
+### Fixed
+
+- **Refresh bot history on selection, focus, and visible polling** (#129, Issue #126): opening or selecting a bot, switching accounts, leaving an embedded web session, or refocusing the window now pulls the latest platform messages across platforms without needing to send first, deduplicated and skipping healthy live streams.
+- **Prevent failed or hung turns from stalling collaboration rooms** (#130, Issue #128): bounded prep, turn, and predecessor waits, visible coordinator failure notices, accurate member failure attribution, superseded-task cleanup, and a **Retry round** button keep rooms moving when a turn fails or hangs.
+- **Dot image attachments in native DMs** (#123): images are registered in the destination room before sending, and uploads to recognized Azure Blob hosts send the required `x-ms-blob-type: BlockBlob` header without leaking `Authorization` headers.
+- **Grok client header & upload alignment** (#101, #108): dropped fabricated headers, scoped `x-cursor-timezone` to message sends for valid non-UTC zones, aligned attachment upload mode/refusal enums with chunked upload RPC support, and aborted uploads on cancel, timeout, or failure.
 
 ## [0.20.0] - 2026-12-09
 
