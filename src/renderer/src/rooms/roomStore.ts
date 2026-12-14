@@ -5,15 +5,18 @@ import { AdapterError, type ConnectionStatus, type IncomingMessage, type SendRec
 import { createId } from '@shared/id'
 import { getBridge } from '@/lib/bridge'
 import { cancelPlatformTurn, useBotStore } from '@/store/botStore'
-import { createSafeStorage } from '@/store/delivery'
+import { createSafeStorage, SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout } from '@/store/delivery'
 import type { Bot } from '@/types'
 import {
   classifyRoomReply,
   freshRoomSession,
   isFinal,
+  isHumanRoomMessage,
   mentions,
   normalizeMentionName,
   refusesRoomFrame,
+  roomFailureNotice,
+  roomNoticeMember,
   roomRecipient,
   stripFinalPrefix,
   turnPrompt,
@@ -632,6 +635,11 @@ async function openWorkspacePortal(scope: string): Promise<string> {
 
 /** A delivered turn that produced no reply: the member has the message, only the answer is missing. */
 export const NO_REPLY_ERROR = '已送达，但没有收到回复'
+export { roomFailureNotice }
+
+export const ROOM_PREP_TIMEOUT_MS = 60_000
+export const ROOM_TURN_TIMEOUT_MS = SEND_HARD_TIMEOUT_MS
+export const ROOM_PREDECESSOR_GRACE_MS = 3_000
 
 /** A failed turn, and whether the member's platform had already taken the message. */
 export class RoomTurnError extends Error {
@@ -641,9 +649,59 @@ export class RoomTurnError extends Error {
   }
 }
 
-/** The notice posted in the room when a member did not answer: delivered-but-silent reads differently from not delivered. */
-export function roomFailureNotice(name: string, delivered: boolean): string {
-  return delivered ? `${name} 已收到消息，本轮还没有回复。` : `${name} 本轮未送达。`
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('Aborted', 'AbortError')
+}
+
+function raceRoomAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortReason(signal))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortReason(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      }
+    )
+  })
+}
+
+function boundedRoomStep<T>(promise: Promise<T>, signal: AbortSignal, ms: number, timeoutMessage: string): Promise<T> {
+  return raceRoomAbort(
+    withTimeout(promise, ms).catch((error) => {
+      if (error instanceof SendTimeoutError) throw new RoomTurnError(timeoutMessage, false)
+      throw error
+    }),
+    signal
+  )
+}
+
+async function waitForPreviousTurn(previous: Promise<unknown>, signal: AbortSignal, graceMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await raceRoomAbort(
+      Promise.race([
+        previous.then(() => true, () => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), graceMs)
+        })
+      ]),
+      signal
+    )
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+function isAccountBusyInStore(accountId: string): boolean {
+  const state = useBotStore.getState()
+  if (state.activity[accountId]?.busy) return true
+  return state.bots.some((b) => b.activeAccountId === accountId && state.typing[b.id])
 }
 
 type RoomIncomingReply = Pick<IncomingMessage, 'text' | 'media' | 'agentId' | 'sessionId'>
@@ -663,7 +721,15 @@ function collectRoomReply(incoming: Iterable<RoomIncomingReply>, member: RoomMem
   return { text, media, mediaSource }
 }
 
-async function memberReply(room: CollabRoom, member: RoomMember, trigger: RoomMessage, postId: string, signal: AbortSignal) {
+async function memberReply(
+  room: CollabRoom,
+  member: RoomMember,
+  trigger: RoomMessage,
+  postId: string,
+  signal: AbortSignal,
+  timeouts: { prepMs: number; turnMs: number } = { prepMs: ROOM_PREP_TIMEOUT_MS, turnMs: ROOM_TURN_TIMEOUT_MS }
+) {
+  signal.throwIfAborted()
   const adapter = adapterRegistry.get(member.platform)
   const bot = useBotStore
     .getState()
@@ -674,16 +740,22 @@ async function memberReply(room: CollabRoom, member: RoomMember, trigger: RoomMe
   }
   let status = adapter.getStatus(member.accountId)
   if (status !== 'online' && status !== 'attention') {
-    if (status !== 'busy' && typeof adapter.connect === 'function') {
+    const staleBusy = status === 'busy' && !activeAccounts.has(lockKey) && !isAccountBusyInStore(member.accountId)
+    if ((status !== 'busy' || staleBusy) && typeof adapter.connect === 'function') {
       try {
-        const next = await adapter.connect(member.accountId)
+        const next = await boundedRoomStep(
+          (async () => adapter.connect(member.accountId))(),
+          signal,
+          timeouts.prepMs,
+          `@${member.name} 连接超时`
+        )
         signal.throwIfAborted()
         status = next
         if (next === 'online' || next === 'attention') {
           useBotStore.getState().setAccountStatus?.(member.accountId, next)
         }
       } catch (err) {
-        if (signal.aborted) throw err
+        if (signal.aborted || err instanceof RoomTurnError) throw err
       }
     }
   }
@@ -693,6 +765,7 @@ async function memberReply(room: CollabRoom, member: RoomMember, trigger: RoomMe
   activeAccounts.add(lockKey)
   const conversationId = 'room-turn-' + createId('turn')
   let accepted = false
+  let dispatched = false
   const replies = new Map<string, RoomIncomingReply>()
   const unsubscribe = adapter.onMessage((m) => {
     if (m.conversationId === conversationId && m.accountId === member.accountId && (m.text.trim() || m.media?.length)) {
@@ -729,17 +802,30 @@ async function memberReply(room: CollabRoom, member: RoomMember, trigger: RoomMe
   }
   try {
     if (!sessionId && member.platform === 'hark') {
-      const res = await getBridge()?.hark.rpc({
-        accountId: member.accountId,
-        op: 'createConversation',
-        title: room.title
-      })
+      const res = await boundedRoomStep(
+        (async () => getBridge()?.hark.rpc({
+          accountId: member.accountId,
+          op: 'createConversation',
+          title: room.title
+        }))(),
+        signal,
+        timeouts.prepMs,
+        `@${member.name} 创建会话超时`
+      )
+      signal.throwIfAborted()
       if (!res?.ok) throw new Error(res?.message ?? 'Hark unavailable')
       sessionId = (res.data as { conversationId: string }).conversationId
     } else if (!sessionId && member.platform === 'meta-muse') {
       try {
-        sessionId = (await getBridge()?.muse.startSession(member.accountId))?.sessionId ?? undefined
+        const started = await boundedRoomStep(
+          (async () => getBridge()?.muse.startSession(member.accountId))(),
+          signal,
+          timeouts.prepMs,
+          'Muse session start timed out'
+        )
+        sessionId = started?.sessionId ?? undefined
       } catch (err) {
+        if (signal.aborted) throw err
         // Never brick the entire collaboration room if `session.start` fails or is unsupported
         // on a specific Muse VM: fall back to `chat.stream` allocating/returning `receipt.sessionId`.
         console.warn('[room] muse.startSession failed; falling back to chat.stream session allocation', err)
@@ -755,11 +841,29 @@ async function memberReply(room: CollabRoom, member: RoomMember, trigger: RoomMe
     const contextMember = member.sessionId || hermesSessionKey ? member : { ...member, cursor: 0 }
     let prompt = turnPrompt(room, contextMember, trigger)
     if (refusesRoomFrame(member.platform)) {
-      const portal = await openWorkspacePortal(room.id)
+      const portal = await boundedRoomStep(
+        openWorkspacePortal(room.id),
+        signal,
+        timeouts.prepMs,
+        `@${member.name} 工作区准备超时`
+      ).catch((err) => {
+        if (signal.aborted) throw err
+        return ''
+      })
       if (portal) prompt += portal
     } else {
       const hub = getBridge()?.workspace
-      const workspace = hub ? await hub.manage(room.id, { op: 'status' }) : undefined
+      const workspace = hub
+        ? await boundedRoomStep(
+            (async () => hub.manage(room.id, { op: 'status' }))(),
+            signal,
+            timeouts.prepMs,
+            `@${member.name} 工作区准备超时`
+          ).catch((err) => {
+            if (signal.aborted) throw err
+            return undefined
+          })
+        : undefined
       if (workspace?.tools.length) {
         prompt +=
           '\n\nTo request one workspace tool, reply with [TOOL] followed by JSON {"name":"…","args":{…}}. A person approves each call. ' +
@@ -769,7 +873,8 @@ async function memberReply(room: CollabRoom, member: RoomMember, trigger: RoomMe
     }
     signal.throwIfAborted()
     signal.addEventListener('abort', cancel, { once: true })
-    const receipt = await new Promise<SendReceipt>((resolve, reject) => {
+    dispatched = true
+    const receipt = await withTimeout(new Promise<SendReceipt>((resolve, reject) => {
       if (signal.aborted) {
         reject(signal.reason ?? new Error('Aborted'))
         return
@@ -800,7 +905,7 @@ async function memberReply(room: CollabRoom, member: RoomMember, trigger: RoomMe
             reject(err)
           }
         )
-    })
+    }), timeouts.turnMs)
     signal.throwIfAborted()
     const resolvedSessionId = receipt.sessionId || sessionId
     const incoming = [...replies.values()]
@@ -812,6 +917,10 @@ async function memberReply(room: CollabRoom, member: RoomMember, trigger: RoomMe
     return { ...reply, finalBubble, sessionId: resolvedSessionId, hermesSessionKey }
   } catch (error) {
     if (signal.aborted || error instanceof RoomTurnError) throw error
+    if (error instanceof SendTimeoutError) {
+      if (dispatched) cancel()
+      throw new RoomTurnError(SEND_TIMEOUT_TEXT, accepted || dispatched)
+    }
     // An adapter's 'no-reply' means the platform took the message even when onAccepted never fired.
     const delivered = accepted || (error instanceof AdapterError && error.code === 'no-reply')
     throw new RoomTurnError(error instanceof Error ? error.message : String(error), delivered)
@@ -823,14 +932,42 @@ async function memberReply(room: CollabRoom, member: RoomMember, trigger: RoomMe
   }
 }
 
+export function retryRoomBrief(id: string, botId?: string): Promise<void> {
+  const room = roomById(id)
+  if (!room) return Promise.resolve()
+  const brief = room.brief.trim() || room.messages.findLast(isHumanRoomMessage)?.text.trim() || ''
+  if (!brief) return Promise.resolve()
+  const latestNotice = room.messages.findLast((m) => m.notice)
+  const roomError = useRooms.getState().errors[id]
+  const failedMember =
+    (botId ? room.members.find((m) => m.botId === botId) : undefined) ??
+    (latestNotice ? roomNoticeMember(latestNotice.text, room.members) : undefined) ??
+    (roomError ? roomNoticeMember(roomError, room.members) : undefined)
+  const target = room.coordinatorId
+    ? room.members.find((m) => m.botId === room.coordinatorId)
+    : failedMember
+  if (target) {
+    const state = useBotStore.getState()
+    const account = state.accounts[target.accountId]
+    if (account && (account.status === 'offline' || account.status === 'error') && !account.pending) {
+      void state.connectAccount(account.id)
+    }
+  }
+  if (!room.coordinatorId && failedMember) {
+    return submitBrief(id, `@${failedMember.name} ${brief}`)
+  }
+  return submitBrief(id, brief)
+}
+
 export async function submitBrief(
   id: string,
   input: string,
-  { author = 'User', messageId = createId('post'), references = [], slackDestination }: {
+  { author = 'User', messageId = createId('post'), references = [], slackDestination, timeouts }: {
     author?: string
     messageId?: string
     references?: RoomReference[]
     slackDestination?: SlackDestination
+    timeouts?: { prepMs?: number; turnMs?: number; predecessorGraceMs?: number }
   } = {}
 ) {
   reconcileRooms(id)
@@ -880,9 +1017,6 @@ export async function submitBrief(
     const toolRecovery = new Set<string>()
     const isQueued = (botId: string) => queue.some(({ member }) => member.botId === botId)
     for (let turn = 0; queue.length; turn++) {
-      const pendingKey = JSON.stringify([id, turnLockKey(queue[0]!.member)])
-      const previous = pendingTurns.get(pendingKey)
-      if (previous) await previous.catch(() => {})
       signal.throwIfAborted()
       const current = roomById(id)
       if (!current) break
@@ -895,23 +1029,46 @@ export async function submitBrief(
       if (!member) continue
       const isCoordinator = member.botId === coordinator?.botId
       if (next.handoff) recordHandoff(id, next.handoff, member.botId)
+      const pendingKey = JSON.stringify([id, turnLockKey(member)])
       useRooms.setState((s) => ({
         speakers: { ...s.speakers, [id]: member.name },
         turnProgress: { ...s.turnProgress, [id]: { turn: turn + 1, limit: current.limit } }
       }))
       const postId = createId('post')
-      const pending = memberReply(current, member, next.trigger, postId, signal)
-      pendingTurns.set(pendingKey, pending)
-      let reply: Awaited<typeof pending>
+      let pending: ReturnType<typeof memberReply> | undefined
+      let reply: Awaited<ReturnType<typeof memberReply>>
       try {
+        const previous = pendingTurns.get(pendingKey)
+        if (previous) {
+          const settled = await waitForPreviousTurn(
+            previous,
+            signal,
+            timeouts?.predecessorGraceMs ?? ROOM_PREDECESSOR_GRACE_MS
+          )
+          if (!settled) {
+            throw new RoomTurnError(`@${member.name} 上一轮仍未结束，请停止后重试`, false)
+          }
+        }
+        signal.throwIfAborted()
+        const active = roomById(id)
+        if (!active) break
+        const currentMember = active.members.find((m) => m.botId === member.botId)
+        if (!currentMember) continue
+        pending = memberReply(active, currentMember, next.trigger, postId, signal, {
+          prepMs: timeouts?.prepMs ?? ROOM_PREP_TIMEOUT_MS,
+          turnMs: timeouts?.turnMs ?? ROOM_TURN_TIMEOUT_MS
+        })
+        pendingTurns.set(pendingKey, pending)
         reply = await pending
       } catch (error) {
         signal.throwIfAborted()
-        if (isCoordinator) throw error
         failed.add(member.botId)
         const detail = error instanceof Error ? error.message : String(error)
         const delivered = error instanceof RoomTurnError && error.delivered
-        setError(id, `@${member.name}：${delivered && detail !== NO_REPLY_ERROR ? `已送达，但没有回复（${detail}）` : detail}`)
+        const skipped = isCoordinator && queue.length
+          ? `，待回复：${queue.map(({ member: queued }) => '@' + queued.name).join('、')}`
+          : ''
+        setError(id, `@${member.name}：${delivered && detail !== NO_REPLY_ERROR ? `已送达，但没有回复（${detail}）` : detail}${skipped}`)
         const notice: RoomMessage = {
           id: createId('post'), author: 'BotArk', notice: true,
           text: roomFailureNotice(member.name, delivered), createdAt: Date.now()
@@ -920,10 +1077,11 @@ export async function submitBrief(
           rooms: s.rooms.map((r) => r.id === id ? { ...r, messages: [...r.messages, notice] } : r),
           liveReplies: { ...s.liveReplies, [id]: undefined }
         }))
+        if (isCoordinator) break
         if (coordinator && !isQueued(coordinator.botId)) queue.push({ member: coordinator, trigger: notice })
         continue
       } finally {
-        if (pendingTurns.get(pendingKey) === pending) pendingTurns.delete(pendingKey)
+        if (pending && pendingTurns.get(pendingKey) === pending) pendingTurns.delete(pendingKey)
       }
       signal.throwIfAborted()
       const latest = roomById(id)

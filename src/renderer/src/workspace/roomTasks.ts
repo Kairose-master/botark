@@ -3,6 +3,7 @@ import {
   isHumanRoomMessage,
   mentions,
   normalizeMentionName,
+  roomNoticeMember,
   stripFinalPrefix,
   type CollabRoom,
   type RoomMember,
@@ -21,6 +22,8 @@ export function isRoomFinalDeliverable(room: CollabRoom, message: RoomMessage): 
 }
 
 export type RoomTaskState = 'queued' | 'working' | 'done' | 'failed'
+
+export const SUPERSEDED_TASK_DETAIL = '已被新消息打断，本轮未执行'
 
 export interface RoomTask {
   id: string
@@ -193,18 +196,46 @@ function computeRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions): RoomT
   const coordinator = room.coordinatorId
     ? room.members.find((member) => member.botId === room.coordinatorId)
     : undefined
+  const speaker = opts.speaker?.trim()
+  const speakerMember = speaker
+    ? room.members.find((member) => normalizeMentionName(member.name) === normalizeMentionName(speaker))
+    : undefined
 
   for (let index = 0; index < room.messages.length; index++) {
     const message = room.messages[index]!
 
-    if (isHumanRoomMessage(message)) isFinal = false
+    if (isHumanRoomMessage(message)) {
+      isFinal = false
+      const nextAssignees = new Set(resolveAssignees(message, room, opts.onlineBotIds).map((m) => m.botId))
+      for (const task of tasks) {
+        if ((task.state === 'queued' || task.state === 'working') &&
+            !nextAssignees.has(task.assigneeBotId) && speakerMember?.botId !== task.assigneeBotId) {
+          task.state = 'failed'
+          task.updatedAt = message.createdAt
+          failures.set(task.assigneeBotId, SUPERSEDED_TASK_DETAIL)
+        }
+      }
+    }
 
     if (message.notice) {
-      const failedTask = findLatestOpenTask()
+      const noticeMember = roomNoticeMember(message.text, room.members)
+      const failedTask =
+        (noticeMember ? findOpenTask(noticeMember.botId) : undefined) ??
+        (speakerMember ? findOpenTask(speakerMember.botId) : undefined) ??
+        findLatestOpenTask()
       if (failedTask) {
         failedTask.state = 'failed'
         failedTask.updatedAt = message.createdAt
         failures.set(failedTask.assigneeBotId, message.text)
+      }
+      if (coordinator && failedTask?.assigneeBotId === coordinator.botId) {
+        for (const task of tasks) {
+          if (task.state === 'queued' || task.state === 'working') {
+            task.state = 'failed'
+            task.updatedAt = message.createdAt
+            failures.set(task.assigneeBotId, message.text)
+          }
+        }
       }
       lastNotice = {
         message,
@@ -255,28 +286,36 @@ function computeRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions): RoomT
 
   const error = opts.error?.trim()
   if (error) {
-    const active = findLatestOpenTask()
-    if (active) {
-      const failedMember = lastNotice?.failedBotId
-        ? room.members.find((member) => member.botId === lastNotice.failedBotId)
-        : undefined
-      const alreadyRecordedByNotice =
-        lastNotice !== undefined &&
-        lastNotice.index === room.messages.length - 1 &&
-        active.triggerMessageId === lastNotice.message.id &&
-        failedMember !== undefined &&
-        (error.includes(`@${failedMember.name}`) || error.startsWith(failedMember.name))
-      if (!alreadyRecordedByNotice) {
-        active.state = 'failed'
-        failures.set(active.assigneeBotId, error)
+    const waitingMarker = error.indexOf('待回复：')
+    const waitingMembers = waitingMarker >= 0 ? mentions(error.slice(waitingMarker + '待回复：'.length), room.members) : []
+    if (waitingMembers.length > 0) {
+      for (const member of waitingMembers) {
+        const open = findOpenTask(member.botId)
+        if (open) {
+          open.state = 'failed'
+          failures.set(member.botId, error)
+        }
+      }
+    } else {
+      const active = findLatestOpenTask()
+      if (active) {
+        const failedMember = lastNotice?.failedBotId
+          ? room.members.find((member) => member.botId === lastNotice.failedBotId)
+          : undefined
+        const alreadyRecordedByNotice =
+          lastNotice !== undefined &&
+          lastNotice.index === room.messages.length - 1 &&
+          active.triggerMessageId === lastNotice.message.id &&
+          failedMember !== undefined &&
+          (error.includes(`@${failedMember.name}`) || error.startsWith(failedMember.name))
+        if (!alreadyRecordedByNotice) {
+          active.state = 'failed'
+          failures.set(active.assigneeBotId, error)
+        }
       }
     }
   }
 
-  const speaker = opts.speaker?.trim()
-  const speakerMember = speaker
-    ? room.members.find((member) => normalizeMentionName(member.name) === normalizeMentionName(speaker))
-    : undefined
   if (speakerMember) {
     const active = findOpenTask(speakerMember.botId)
     if (active) active.state = 'working'

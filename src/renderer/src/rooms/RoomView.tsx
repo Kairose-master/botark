@@ -63,6 +63,7 @@ import { RoomGoalStrip } from './RoomGoalStrip'
 import { exportRoomJsonFile, exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
 import {
   addRoom,
+  retryRoomBrief,
   roomSlackDestination,
   stopRoom,
   submitBrief,
@@ -919,6 +920,15 @@ export function RoomView({ id }: { id: string }) {
           <p role="alert" className="text-[12.5px] text-status-error">
             {desktopNotice(error)}
           </p>
+          {!speaker && room.brief.trim() && (
+            <button
+              type="button"
+              onClick={() => void retryRoomBrief(id)}
+              className="press rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11.5px] font-medium text-ink-secondary hover:bg-hover hover:text-ink"
+            >
+              {desktopCopy("重试本轮", "Retry round")}
+            </button>
+          )}
           {!room.coordinatorId && room.mode === 'manual' &&
             room.members.map((m) => (
               <button

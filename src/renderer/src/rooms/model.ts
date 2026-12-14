@@ -233,6 +233,42 @@ export function isHumanRoomMessage(message: RoomMessage): boolean {
   return !message.authorBotId && (message.author === 'User' || message.author.startsWith('Slack '))
 }
 
+export function roomFailureNotice(name: string, delivered: boolean): string {
+  return delivered ? `${name} 已收到消息，本轮还没有回复。` : `${name} 本轮未送达。`
+}
+
+const ROOM_NOTICE_SUFFIXES = [
+  ' 已收到消息，本轮还没有回复。',
+  ' 本轮未送达。',
+  ' received the message but hasn’t replied yet.',
+  ' received the message but has not replied yet.'
+] as const
+
+export function roomNoticeMember(text: string, members: ReadonlyArray<RoomMember>): RoomMember | undefined {
+  const trimmed = text.trim()
+  if (!trimmed || !members.length) return undefined
+  const byLength = [...members].sort((a, b) => b.name.length - a.name.length)
+  for (const suffix of ROOM_NOTICE_SUFFIXES) {
+    if (!trimmed.endsWith(suffix)) continue
+    const name = normalizeMentionName(trimmed.slice(0, -suffix.length))
+    const exact = byLength.find((m) => normalizeMentionName(m.name) === name)
+    if (exact) return exact
+  }
+  const enPrefix = 'The message wasn’t delivered to '
+  if (trimmed.startsWith(enPrefix) && trimmed.endsWith('.')) {
+    const name = normalizeMentionName(trimmed.slice(enPrefix.length, -1))
+    const exact = byLength.find((m) => normalizeMentionName(m.name) === name)
+    if (exact) return exact
+  }
+  if (/^[@＠]/u.test(trimmed)) return mentions(trimmed, members)[0]
+  for (const member of byLength) {
+    if (trimmed.startsWith(`${member.name} `) || trimmed.startsWith(`${member.name}：`) || trimmed.startsWith(`${member.name}:`)) {
+      return member
+    }
+  }
+  return undefined
+}
+
 export function roomRecipient(room: CollabRoom, externalAudience?: string): string {
   return [room.title, room.members.map((m) => m.name).join(', '), externalAudience].filter(Boolean).join(' · ')
 }
