@@ -19,7 +19,7 @@ All notable changes to **BotArk** (formerly BotHub) are documented in this file.
 - **Refresh bot history on selection, focus, and visible polling** (#129, Issue #126): opening or selecting a bot, switching accounts, leaving an embedded web session, or refocusing the window now pulls the latest platform messages across platforms without needing to send first, deduplicated and skipping healthy live streams.
 - **Prevent failed or hung turns from stalling collaboration rooms** (#130, Issue #128): bounded prep, turn, and predecessor waits, visible coordinator failure notices, accurate member failure attribution, superseded-task cleanup, and a **Retry round** button keep rooms moving when a turn fails or hangs.
 - **Dot image attachments in native DMs** (#123): images are registered in the destination room before sending, and uploads to recognized Azure Blob hosts send the required `x-ms-blob-type: BlockBlob` header without leaking `Authorization` headers.
-- **Grok client header & upload alignment** (#101, #108): dropped fabricated headers, scoped `x-cursor-timezone` to message sends for valid non-UTC zones, aligned attachment upload mode/refusal enums with chunked upload RPC support, and aborted uploads on cancel, timeout, or failure.
+- **Grok client header & upload alignment** (#101, #108): dropped fabricated headers, scoped `x-cursor-timezone` to message sends for valid non-UTC zones, aligned attachment upload mode/refusal enums, and aborted uploads on cancel, timeout, or failure.
 
 ## [0.20.0] - 2026-12-09
 
