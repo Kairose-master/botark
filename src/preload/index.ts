@@ -276,6 +276,7 @@ const bridge: BotHubBridge = {
     revokeDevice: (deviceId) => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.revokeDevice, deviceId),
     exportOfflineBundle: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.exportOfflineBundle),
     pushSnapshot: (snapshot) => ipcRenderer.send(MOBILE_SYNC_CHANNELS.pushSnapshot, snapshot),
+    pushSnapshotPatch: (patch) => ipcRenderer.send(MOBILE_SYNC_CHANNELS.pushSnapshotPatch, patch),
     pushEvent: (event) => ipcRenderer.send(MOBILE_SYNC_CHANNELS.pushEvent, event),
     onStateChanged: (listener) => {
       const handler = (_event: unknown, payload: MobileSyncStateView) => listener(payload)

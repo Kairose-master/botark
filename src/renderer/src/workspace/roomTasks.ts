@@ -85,31 +85,46 @@ function parseHandoffHeader(text: string): { botIds: string[]; body: string } | 
   return undefined
 }
 
-function messageBody(text: string): string {
-  return parseHandoffHeader(text)?.body ?? text
+interface RoutingContext {
+  room: CollabRoom
+  members: CollabRoom['members']
+  membersById: ReadonlyMap<string, RoomMember>
+  coordinatorId: string | undefined
+  mode: CollabRoom['mode']
+  finalId: string | undefined
+  firstOnlineBotId: string | undefined
 }
 
-function taskPrompt(message: RoomMessage): string {
-  const body = messageBody(message.text).trim()
-  return message.authorBotId ? stripFinalPrefix(body).trim() || body : body
+interface CachedMessageRouting {
+  text: string
+  author: string
+  authorBotId: string | undefined
+  notice: boolean | undefined
+  final: boolean | undefined
+  messageId: string
+  handoffBotIds: string[] | undefined
+  context: RoutingContext
+  prompt: string
+  assignees: RoomMember[]
 }
 
-function resolveAssignees(
+const messageRoutingCache = new WeakMap<RoomMessage, CachedMessageRouting>()
+
+function resolveAssigneesUncached(
   message: RoomMessage,
-  room: CollabRoom,
-  onlineBotIds?: ReadonlySet<string>
+  context: RoutingContext,
+  header: { botIds: string[]; body: string } | undefined
 ): RoomMember[] {
+  const { room, members, membersById, coordinatorId, mode, firstOnlineBotId } = context
   if (message.notice || isToolRequest(message.text)) return []
   if (isRoomFinalDeliverable(room, message)) return []
 
-  const header = parseHandoffHeader(message.text)
   const explicitIds = [...new Set([...(message.handoffBotIds ?? []), ...(header?.botIds ?? [])])]
   if (explicitIds.length > 0) {
-    const byId = new Map(room.members.map((member) => [member.botId, member]))
     const seen = new Set<string>()
     const result: RoomMember[] = []
     for (const botId of explicitIds) {
-      const member = byId.get(botId)
+      const member = membersById.get(botId)
       if (!member || member.botId === message.authorBotId || seen.has(member.botId)) continue
       seen.add(member.botId)
       result.push(member)
@@ -118,30 +133,73 @@ function resolveAssignees(
   }
 
   const isHuman = isHumanRoomMessage(message)
-  if (isHuman && room.coordinatorId) {
-    const coordinator = room.members.find((member) => member.botId === room.coordinatorId)
+  if (isHuman && coordinatorId) {
+    const coordinator = membersById.get(coordinatorId)
     return coordinator ? [coordinator] : []
   }
 
   const canRouteMentions =
     isHuman ||
-    message.authorBotId === room.coordinatorId ||
-    (!room.coordinatorId && room.mode === 'auto' && Boolean(message.authorBotId))
+    message.authorBotId === coordinatorId ||
+    (!coordinatorId && mode === 'auto' && Boolean(message.authorBotId))
   if (!canRouteMentions) return []
 
-  const mentioned = mentions(messageBody(message.text), room.members).filter(
+  const mentioned = mentions(header ? header.body : message.text, members).filter(
     (member) => member.botId !== message.authorBotId
   )
   if (mentioned.length > 0) return mentioned
-  if (!isHuman || room.mode !== 'auto') return []
+  if (!isHuman || mode !== 'auto') return []
 
   const first =
-    (onlineBotIds ? room.members.find((member) => onlineBotIds.has(member.botId)) : undefined) ??
-    room.members[0]
+    (firstOnlineBotId !== undefined ? membersById.get(firstOnlineBotId) : undefined) ??
+    members[0]
   return first ? [first] : []
 }
 
-function computeRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions): RoomTaskSnapshot {
+function routeMessage(message: RoomMessage, context: RoutingContext): { prompt: string; assignees: RoomMember[] } {
+  const cached = messageRoutingCache.get(message)
+  if (
+    cached &&
+    cached.text === message.text &&
+    cached.author === message.author &&
+    cached.authorBotId === message.authorBotId &&
+    cached.notice === message.notice &&
+    cached.final === message.final &&
+    cached.messageId === message.id &&
+    cached.handoffBotIds === message.handoffBotIds &&
+    cached.context.members === context.members &&
+    cached.context.coordinatorId === context.coordinatorId &&
+    cached.context.mode === context.mode &&
+    cached.context.finalId === context.finalId &&
+    cached.context.firstOnlineBotId === context.firstOnlineBotId
+  ) {
+    return cached
+  }
+  const header = parseHandoffHeader(message.text)
+  const body = (header?.body ?? message.text).trim()
+  const prompt = message.authorBotId ? stripFinalPrefix(body).trim() || body : body
+  const assignees = resolveAssigneesUncached(message, context, header)
+  const entry: CachedMessageRouting = {
+    text: message.text,
+    author: message.author,
+    authorBotId: message.authorBotId,
+    notice: message.notice,
+    final: message.final,
+    messageId: message.id,
+    handoffBotIds: message.handoffBotIds,
+    context,
+    prompt,
+    assignees
+  }
+  messageRoutingCache.set(message, entry)
+  return entry
+}
+
+function computeRoomTasks(
+  room: CollabRoom,
+  opts: DeriveRoomTasksOptions,
+  firstOnlineBotId: string | undefined
+): RoomTaskSnapshot {
   const lastHumanIndex = room.messages.findLastIndex(isHumanRoomMessage)
   const goalMessage = lastHumanIndex >= 0 ? room.messages[lastHumanIndex] : undefined
   const goal = goalMessage?.text.trim() || room.brief.trim() || room.title
@@ -193,20 +251,28 @@ function computeRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions): RoomT
     })
   }
 
-  const coordinator = room.coordinatorId
-    ? room.members.find((member) => member.botId === room.coordinatorId)
-    : undefined
+  const membersById = new Map(room.members.map((member) => [member.botId, member]))
+  const coordinator = room.coordinatorId ? membersById.get(room.coordinatorId) : undefined
   const speaker = opts.speaker?.trim()
   const speakerMember = speaker
     ? room.members.find((member) => normalizeMentionName(member.name) === normalizeMentionName(speaker))
     : undefined
+  const routingContext: RoutingContext = {
+    room,
+    members: room.members,
+    membersById,
+    coordinatorId: room.coordinatorId,
+    mode: room.mode,
+    finalId: room.finalId,
+    firstOnlineBotId
+  }
 
   for (let index = 0; index < room.messages.length; index++) {
     const message = room.messages[index]!
 
     if (isHumanRoomMessage(message)) {
       isFinal = false
-      const nextAssignees = new Set(resolveAssignees(message, room, opts.onlineBotIds).map((m) => m.botId))
+      const nextAssignees = new Set(routeMessage(message, routingContext).assignees.map((m) => m.botId))
       for (const task of tasks) {
         if ((task.state === 'queued' || task.state === 'working') &&
             !nextAssignees.has(task.assigneeBotId) && speakerMember?.botId !== task.assigneeBotId) {
@@ -270,15 +336,16 @@ function computeRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions): RoomT
     }
 
     if (message.authorBotId && !isToolRequest(message.text)) {
-      const prompt = taskPrompt(message)
-      for (const assignee of resolveAssignees(message, room, opts.onlineBotIds)) {
-        assign(assignee, message, index, prompt)
+      const routed = routeMessage(message, routingContext)
+      for (const assignee of routed.assignees) {
+        assign(assignee, message, index, routed.prompt)
       }
       if (coordinator && message.authorBotId !== coordinator.botId) {
-        assign(coordinator, message, index, taskPrompt(message))
+        assign(coordinator, message, index, routed.prompt)
       }
     } else if (isHumanRoomMessage(message)) {
-      for (const assignee of resolveAssignees(message, room, opts.onlineBotIds)) {
+      const routed = routeMessage(message, routingContext)
+      for (const assignee of routed.assignees) {
         assign(assignee, message, index, message.text.trim())
       }
     }
@@ -396,20 +463,24 @@ interface RoomTasksCacheEntry {
   mode: CollabRoom['mode']
   speaker: string | undefined
   error: string | undefined
-  onlineBotIds: ReadonlySet<string> | undefined
+  firstOnlineBotId: string | undefined
   snapshot: RoomTaskSnapshot
 }
 
-const roomTasksCache = new WeakMap<CollabRoom, RoomTasksCacheEntry>()
+const ROOM_TASKS_CACHE_SLOTS = 4
+const roomTasksCache = new WeakMap<CollabRoom, RoomTasksCacheEntry[]>()
 
 export function deriveRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions = {}): RoomTaskSnapshot {
   const speaker = opts.speaker
   const error = opts.error
-  const onlineBotIds = opts.onlineBotIds
+  // Only the first online room member affects routing; comparing that scalar avoids
+  // cache misses when callers build a fresh Set on every render or mobile snapshot.
+  const firstOnlineBotId = opts.onlineBotIds
+    ? room.members.find((member) => opts.onlineBotIds!.has(member.botId))?.botId
+    : undefined
   const lastMessage = room.messages.at(-1)
-  const cached = roomTasksCache.get(room)
-  if (
-    cached &&
+  const entries = roomTasksCache.get(room)
+  const hit = entries?.find((cached) =>
     cached.messages === room.messages &&
     cached.messageCount === room.messages.length &&
     cached.lastMessage === lastMessage &&
@@ -424,13 +495,12 @@ export function deriveRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions =
     cached.mode === room.mode &&
     cached.speaker === speaker &&
     cached.error === error &&
-    cached.onlineBotIds === onlineBotIds
-  ) {
-    return cached.snapshot
-  }
+    cached.firstOnlineBotId === firstOnlineBotId
+  )
+  if (hit) return hit.snapshot
 
-  const snapshot = computeRoomTasks(room, { speaker, error, onlineBotIds })
-  roomTasksCache.set(room, {
+  const snapshot = computeRoomTasks(room, { speaker, error }, firstOnlineBotId)
+  const entry: RoomTasksCacheEntry = {
     messages: room.messages,
     messageCount: room.messages.length,
     lastMessage,
@@ -445,8 +515,10 @@ export function deriveRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions =
     mode: room.mode,
     speaker,
     error,
-    onlineBotIds,
+    firstOnlineBotId,
     snapshot
-  })
+  }
+  const nextEntries = entries ? [entry, ...entries].slice(0, ROOM_TASKS_CACHE_SLOTS) : [entry]
+  roomTasksCache.set(room, nextEntries)
   return snapshot
 }

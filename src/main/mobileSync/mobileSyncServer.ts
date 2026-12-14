@@ -15,7 +15,9 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { WebSocketServer, WebSocket } from 'ws'
 import {
+  applyMobileSnapshotPatch,
   buildPairingUri,
+  MOBILE_SYNC_SNAPSHOT_PATCH_CAPABILITY,
   type DirectHermesCredential,
   type MobileBridgeLiveEvent,
   type MobileRelayCommand,
@@ -24,6 +26,7 @@ import {
   type MobileSendResult,
   type MobileSyncStateView,
   type MobileWorkspaceSnapshot,
+  type MobileWorkspaceSnapshotPatch,
   type PairedMobileDeviceView
 } from '@shared/mobileSync'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
@@ -35,6 +38,7 @@ import {
   safeEqualText,
   sha256Hex
 } from './mobileSyncCrypto'
+import { MobileSnapshotJsonEncoder } from './snapshotJson'
 
 const DEFAULT_PORT = 19472
 const PAIR_TTL_MS = 10 * 60 * 1000
@@ -51,6 +55,7 @@ interface ClientSocket {
   deviceId: string
   awaitingPong: boolean
   ready: boolean
+  supportsSnapshotPatch: boolean
 }
 
 interface PendingSend {
@@ -166,6 +171,9 @@ export class MobileSyncServer {
   private pairExpiresAtMs: number | null = null
   private includeDirectCredentials = true
   private latestSnapshot: MobileWorkspaceSnapshot
+  private syncEpoch: string | undefined
+  private syncRevision = 0
+  private readonly snapshotJson = new MobileSnapshotJsonEncoder()
   private readonly devices = new Map<string, StoredDeviceRecord>()
   private readonly sockets = new Map<WebSocket, ClientSocket>()
   private readonly sends = new Map<string, PendingSend>()
@@ -340,8 +348,10 @@ export class MobileSyncServer {
           socket.destroy()
           return
         }
+        const caps = (u.searchParams.get('caps') || '').split(',').map((c) => c.trim())
+        const supportsSnapshotPatch = caps.includes(MOBILE_SYNC_SNAPSHOT_PATCH_CAPABILITY)
         wss.handleUpgrade(req, socket, head, (ws) => {
-          void this.connectSocket(ws, device.deviceId)
+          void this.connectSocket(ws, device.deviceId, supportsSnapshotPatch)
         })
       } catch {
         socket.destroy()
@@ -407,6 +417,8 @@ export class MobileSyncServer {
     this.pairToken = null
     this.pairKey = null
     this.pairExpiresAtMs = null
+    this.syncEpoch = undefined
+    this.syncRevision = 0
     if (server) {
       await new Promise<void>((resolve) => {
         server.close(() => resolve())
@@ -447,24 +459,85 @@ export class MobileSyncServer {
     return this.getState()
   }
 
-  updateSnapshot(snapshot: MobileWorkspaceSnapshot, publish = true): void {
+  updateSnapshot(
+    snapshot: MobileWorkspaceSnapshot,
+    publish = true,
+    sync?: { epoch?: string; revision?: number }
+  ): void {
     this.latestSnapshot = {
-      ...snapshot,
+      version: 1,
+      updatedAtMs: Date.now(),
+      hostName: this.hostLabel,
+      selectedBotId: snapshot.selectedBotId,
+      groups: snapshot.groups,
+      bots: snapshot.bots,
+      accounts: snapshot.accounts,
+      messages: snapshot.messages,
+      approvals: snapshot.approvals,
+      ...(snapshot.rooms !== undefined ? { rooms: snapshot.rooms } : {})
+    }
+    this.syncEpoch = sync?.epoch
+    this.syncRevision = sync?.revision ?? this.syncRevision + 1
+    if (publish) this.broadcastSnapshot()
+  }
+
+  applySnapshotPatch(patch: MobileWorkspaceSnapshotPatch): void {
+    if (
+      !patch ||
+      typeof patch !== 'object' ||
+      typeof patch.epoch !== 'string' ||
+      !Number.isInteger(patch.baseRevision) ||
+      !Number.isInteger(patch.revision) ||
+      patch.revision <= patch.baseRevision
+    ) {
+      return
+    }
+    if (this.syncEpoch !== patch.epoch || this.syncRevision !== patch.baseRevision) {
+      // The server restarted or missed a base snapshot; ask the renderer for a full resync.
+      void this.options.refreshSnapshot?.()
+      return
+    }
+    const applied = applyMobileSnapshotPatch(this.latestSnapshot, patch)
+    this.latestSnapshot = {
+      ...applied,
       hostName: this.hostLabel,
       updatedAtMs: Date.now()
     }
-    if (publish) this.broadcastLiveEvent({ type: 'snapshot', snapshot: this.latestSnapshot })
+    this.syncRevision = patch.revision
+    this.broadcastSnapshot(patch)
+  }
+
+  private broadcastSnapshot(patch?: MobileWorkspaceSnapshotPatch): void {
+    let fullLegacy: string | undefined
+    let fullVersioned: string | undefined
+    let patchEncoded: string | undefined
+    for (const [ws, client] of this.sockets) {
+      if (!client.ready) continue
+      if (client.supportsSnapshotPatch && patch) {
+        patchEncoded ??= JSON.stringify({ type: 'snapshot_patch', patch })
+        this.sendWs(ws, patchEncoded)
+      } else if (client.supportsSnapshotPatch) {
+        fullVersioned ??= this.snapshotJson.encodeSnapshotEvent(this.latestSnapshot, this.syncRevision)
+        this.sendWs(ws, fullVersioned)
+      } else {
+        fullLegacy ??= this.snapshotJson.encodeSnapshotEvent(this.latestSnapshot)
+        this.sendWs(ws, fullLegacy)
+      }
+    }
   }
 
   broadcastLiveEvent(event: MobileBridgeLiveEvent): void {
     let encoded: string | undefined
     for (const [ws, client] of this.sockets) {
-      if (client.ready) this.sendWs(ws, encoded ??= JSON.stringify(event))
+      if (!client.ready) continue
+      if (event.type === 'snapshot_patch' && !client.supportsSnapshotPatch) continue
+      encoded ??= JSON.stringify(event)
+      this.sendWs(ws, encoded)
     }
   }
 
-  private async connectSocket(ws: WebSocket, deviceId: string): Promise<void> {
-    const client = { deviceId, ready: false, awaitingPong: false }
+  private async connectSocket(ws: WebSocket, deviceId: string, supportsSnapshotPatch = false): Promise<void> {
+    const client: ClientSocket = { deviceId, ready: false, awaitingPong: false, supportsSnapshotPatch }
     ws.on('error', () => this.dropSocket(ws))
     ws.on('close', () => {
       if (this.sockets.delete(ws)) this.emitState()
@@ -475,8 +548,19 @@ export class MobileSyncServer {
     ws.on('message', (raw) => {
       if (!this.sockets.has(ws)) return
       try {
-        if (JSON.parse(String(raw))?.type === 'ping') {
+        const msg = JSON.parse(String(raw)) as { type?: string; capabilities?: unknown }
+        if (msg?.type === 'ping') {
           this.sendWs(ws, JSON.stringify({ type: 'pong', ts: Date.now() }))
+        } else if (
+          msg?.type === 'hello' &&
+          Array.isArray(msg.capabilities) &&
+          msg.capabilities.includes(MOBILE_SYNC_SNAPSHOT_PATCH_CAPABILITY) &&
+          !client.supportsSnapshotPatch
+        ) {
+          client.supportsSnapshotPatch = true
+          if (client.ready) {
+            this.sendWs(ws, this.snapshotJson.encodeSnapshotEvent(this.latestSnapshot, this.syncRevision))
+          }
         }
       } catch {
         /* ignore malformed client ping */
@@ -493,7 +577,10 @@ export class MobileSyncServer {
       await this.options.refreshSnapshot?.()
       if (this.sockets.get(ws) !== client) return
       client.ready = true
-      this.sendWs(ws, JSON.stringify({ type: 'snapshot', snapshot: this.latestSnapshot }))
+      this.sendWs(ws, this.snapshotJson.encodeSnapshotEvent(
+        this.latestSnapshot,
+        client.supportsSnapshotPatch ? this.syncRevision : undefined
+      ))
     } catch {
       this.dropSocket(ws)
     }

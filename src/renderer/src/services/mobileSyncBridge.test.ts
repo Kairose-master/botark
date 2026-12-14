@@ -3,13 +3,15 @@ import { AntigravityAdapter } from '@adapters/antigravity/AntigravityAdapter'
 import { HermesAdapter } from '@adapters/hermes/HermesAdapter'
 import { adapterRegistry } from '@adapters/registry'
 import type { AdapterListener } from '@adapters/types'
-import type {
-  MobileRelayCommand,
-  MobileRoomSendCommand,
-  MobileSendCommand,
-  MobileSendResult,
-  MobileSyncStateView,
-  MobileWorkspaceSnapshotUpdate
+import {
+  applyMobileSnapshotPatch,
+  type MobileRelayCommand,
+  type MobileRoomSendCommand,
+  type MobileSendCommand,
+  type MobileSendResult,
+  type MobileSyncStateView,
+  type MobileWorkspaceSnapshotPatch,
+  type MobileWorkspaceSnapshotUpdate
 } from '@shared/mobileSync'
 import { useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
@@ -369,6 +371,64 @@ describe('mobile collaboration rooms sync', () => {
     useRooms.setState((s) => ({ speakers: { ...s.speakers, room_1: 'Grok 研究员' } }))
     onCommand({ kind: 'stopRoom', roomId: 'room_1' })
     expect(useRooms.getState().speakers.room_1).toBeUndefined()
+  })
+
+  it('sends dirty-section IPC patches after the base snapshot and skips no-op updates', async () => {
+    stop?.()
+    seedRoom()
+    const patches = vi.fn<(patch: MobileWorkspaceSnapshotPatch) => void>()
+    const unsubscribe = () => undefined
+    vi.stubGlobal('window', {
+      electron: {
+        mobileSync: {
+          pushSnapshot: snapshots,
+          pushSnapshotPatch: patches,
+          pushEvent: publishEvent,
+          getState: async () => connected,
+          onStateChanged: (listener: typeof onStateChanged) => { onStateChanged = listener; return unsubscribe },
+          onSendCommand: () => unsubscribe,
+          onSendRoomCommand: () => unsubscribe,
+          onCommand: () => unsubscribe
+        }
+      }
+    })
+    stop = startMobileSyncBridge()
+    onStateChanged(connected)
+    useBotStore.getState().toggleGroup('group')
+    await vi.advanceTimersByTimeAsync(750)
+    expect(snapshots).toHaveBeenCalledOnce()
+    expect(patches).not.toHaveBeenCalled()
+    let serverState = snapshots.mock.lastCall![0] as MobileWorkspaceSnapshotUpdate
+    expect(serverState.syncRevision).toBe(1)
+
+    useRooms.setState((s) => ({
+      liveReplies: { ...s.liveReplies, room_1: { id: 'draft', author: 'Grok 研究员', authorBotId: 'bot_grok', text: '流式输出' } }
+    }))
+    await vi.advanceTimersByTimeAsync(750)
+    expect(snapshots).toHaveBeenCalledOnce()
+    expect(patches).toHaveBeenCalledOnce()
+    const patch = patches.mock.lastCall![0]!
+    expect(patch.baseRevision).toBe(1)
+    expect(patch.revision).toBe(2)
+    expect(patch.rooms?.upsert).toEqual([
+      { id: 'room_1', running: true, liveReply: { id: 'draft', author: 'Grok 研究员', authorBotId: 'bot_grok', text: '流式输出' } }
+    ])
+    serverState = applyMobileSnapshotPatch(serverState, patch)
+    expect(serverState.rooms?.[0]?.liveReply?.text).toBe('流式输出')
+
+    // Stopping an already-idle room updates wrapper maps but produces no semantic diff.
+    onCommand({ kind: 'stopRoom', roomId: 'missing' })
+    await vi.advanceTimersByTimeAsync(750)
+    expect(patches).toHaveBeenCalledOnce()
+    expect(snapshots).toHaveBeenCalledOnce()
+
+    // Server restart clears its in-memory snapshot, forcing a fresh full base snapshot.
+    onStateChanged({ ...connected, running: false })
+    onStateChanged(connected)
+    useBotStore.getState().toggleGroup('group')
+    await vi.advanceTimersByTimeAsync(750)
+    expect(snapshots).toHaveBeenCalledTimes(2)
+    expect(snapshots.mock.lastCall?.[0].syncRevision).toBe(3)
   })
 })
 

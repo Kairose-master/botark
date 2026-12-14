@@ -1,8 +1,11 @@
 import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
+import { WorkspaceCanvas } from '@/components/canvas/WorkspaceCanvas'
 import { MessageList } from '@/components/chat/MessageList'
 import { MarkdownText } from '@/components/chat/MarkdownText'
 import { BotListItem } from '@/components/sidebar/BotListItem'
+import type { CollabRoom, RoomMember, RoomMessage } from '@/rooms/model'
+import { useRooms } from '@/rooms/roomStore'
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 
@@ -222,6 +225,76 @@ async function benchWorkspacePersist(flushes: number): Promise<{ ms: number; byt
   return { ms, bytesWritten, rehydrateMs, restoredMessages: restoredCount }
 }
 
+function benchWorkspaceCanvas(steps: number): { ms: number; textLength: number } {
+  const bots = Array.from({ length: 15 }, (_, i) => ({
+    ...bot,
+    id: `bot_canvas_${i}`,
+    name: `Agent ${i}`,
+    activeAccountId: `acc_canvas_${i}`,
+    accountIds: [`acc_canvas_${i}`],
+    unread: i % 4 === 1 ? 2 : 0
+  }))
+  const accounts = Object.fromEntries(bots.map((b) => [b.activeAccountId, { ...account, id: b.activeAccountId, status: 'online' as const }]))
+  const messages = Object.fromEntries(bots.map((b) => [b.id, buildTranscript(b.id, b.activeAccountId, 60)]))
+  const rooms: CollabRoom[] = Array.from({ length: 5 }, (_, r) => {
+    const members: RoomMember[] = Array.from({ length: 4 }, (_, k) => {
+      const b = bots[(r * 3 + k) % bots.length]!
+      return { botId: b.id, accountId: b.activeAccountId, platform: b.platformId, name: b.name, cursor: 0 }
+    })
+    const roomMessages: RoomMessage[] = Array.from({ length: 100 }, (_, m) => {
+      if (m % 20 === 0) {
+        return { id: `rm_${r}_${m}`, author: 'User', text: `@${members[0]!.name} review ${m}\n\n${buildMarkdownReport(1)}`, createdAt: 1_760_000_000_000 + m }
+      }
+      const author = members[m % members.length]!
+      const target = members[(m + 1) % members.length]!
+      const isFinal = m === 99
+      return {
+        id: `rm_${r}_${m}`,
+        author: author.name,
+        authorBotId: author.botId,
+        text: isFinal ? `[FINAL]\n# Final ${r}\n\n${buildMarkdownReport(2)}` : `@${target.name} check ${m}\n\n${buildMarkdownReport(1)}`,
+        ...(isFinal ? { final: true } : {}),
+        createdAt: 1_760_000_000_000 + m
+      }
+    })
+    return {
+      id: `room_canvas_${r}`,
+      title: `Room ${r}`,
+      members,
+      messages: roomMessages,
+      mode: 'auto',
+      limit: 8,
+      brief: `Brief ${r}`,
+      coordinatorId: members[0]!.botId,
+      finalId: roomMessages.at(-1)?.id,
+      createdAt: 1_760_000_000_000
+    }
+  })
+  useBotStore.setState({ bots, accounts, messages, selectedBotId: bots[0]!.id, canvasOpen: true })
+  useRooms.setState({ rooms, speakers: {}, liveReplies: {}, turnProgress: {}, errors: {} })
+  const reply = buildMarkdownReport(16)
+  const target = bots[0]!
+
+  const { host, dispose } = mountHost()
+  const root = createRoot(host)
+  try {
+    flushSync(() => root.render(<WorkspaceCanvas />))
+    const start = performance.now()
+    for (let i = 0; i < steps; i++) {
+      const slice = reply.slice(0, Math.ceil((reply.length * (i + 1)) / steps))
+      flushSync(() => {
+        useBotStore.getState().applyMessageDelta('canvas_live_msg', target.id, target.activeAccountId, slice)
+      })
+    }
+    const ms = performance.now() - start
+    const textLength = host.textContent?.length ?? 0
+    flushSync(() => root.unmount())
+    return { ms, textLength }
+  } finally {
+    dispose()
+  }
+}
+
 async function runAll(rounds: number) {
   const results: Record<string, number[]> = {}
   const steps = 200
@@ -229,18 +302,21 @@ async function runAll(rounds: number) {
   benchMessageList(20)
   benchMarkdown(20)
   benchChatWithSidebar(20)
+  benchWorkspaceCanvas(20)
   await benchWorkspacePersist(2)
   for (let r = 0; r < rounds; r++) {
     const ml = benchMessageList(steps)
     const md = benchMarkdown(steps)
     const chat = benchChatWithSidebar(steps)
+    const canvas = benchWorkspaceCanvas(steps)
     const persist = await benchWorkspacePersist(50)
-    if (!ml.textLength || !md.textLength || !chat.textLength || persist.restoredMessages < 6_000 || !persistedWorkspaceBytes()) {
+    if (!ml.textLength || !md.textLength || !chat.textLength || !canvas.textLength || persist.restoredMessages < 6_000 || !persistedWorkspaceBytes()) {
       throw new Error('empty render or lost messages')
     }
     ;(results['client_messagelist_500msg_200deltas_ms'] ??= []).push(ml.ms)
     ;(results['client_markdown_60section_200deltas_ms'] ??= []).push(md.ms)
     ;(results['client_chat_with_sidebar_200deltas_ms'] ??= []).push(chat.ms)
+    ;(results['client_canvas_15bots_5rooms_200deltas_ms'] ??= []).push(canvas.ms)
     ;(results['client_workspace_persist_15bots_50flushes_ms'] ??= []).push(persist.ms)
     ;(results['client_workspace_mib_written_50flushes'] ??= []).push(persist.bytesWritten / (1024 * 1024))
     ;(results['client_workspace_rehydrate_15bots_ms'] ??= []).push(persist.rehydrateMs)

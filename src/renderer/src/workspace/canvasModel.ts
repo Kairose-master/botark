@@ -752,6 +752,57 @@ function extractRoomArtifacts(room: CollabRoom, message: RoomMessage): ArtifactI
   return items
 }
 
+interface CachedDirectArtifacts {
+  bot: Bot | undefined
+  botName: string | undefined
+  botPlatformId: PlatformId | undefined
+  items: ArtifactItem[]
+}
+
+const directArtifactsCache = new WeakMap<ChatMessage, CachedDirectArtifacts>()
+
+function getDirectArtifacts(message: ChatMessage, bot: Bot | undefined): ArtifactItem[] {
+  const cached = directArtifactsCache.get(message)
+  if (cached && cached.bot === bot && cached.botName === bot?.name && cached.botPlatformId === bot?.platformId) {
+    return cached.items
+  }
+  const items = extractDirectArtifacts(message, bot)
+  directArtifactsCache.set(message, { bot, botName: bot?.name, botPlatformId: bot?.platformId, items })
+  return items
+}
+
+interface CachedRoomArtifacts {
+  members: CollabRoom['members']
+  coordinatorId: string | undefined
+  finalId: string | undefined
+  title: string
+  items: ArtifactItem[]
+}
+
+const roomArtifactsCache = new WeakMap<RoomMessage, CachedRoomArtifacts>()
+
+function getRoomArtifacts(room: CollabRoom, message: RoomMessage): ArtifactItem[] {
+  const cached = roomArtifactsCache.get(message)
+  if (
+    cached &&
+    cached.members === room.members &&
+    cached.coordinatorId === room.coordinatorId &&
+    cached.finalId === room.finalId &&
+    cached.title === room.title
+  ) {
+    return cached.items
+  }
+  const items = extractRoomArtifacts(room, message)
+  roomArtifactsCache.set(message, {
+    members: room.members,
+    coordinatorId: room.coordinatorId,
+    finalId: room.finalId,
+    title: room.title,
+    items
+  })
+  return items
+}
+
 export function collectArtifacts(input: CollectArtifactsInput): ArtifactItem[] {
   const botsById = new Map(input.bots.map((bot) => [bot.id, bot]))
   const items: ArtifactItem[] = []
@@ -761,7 +812,7 @@ export function collectArtifacts(input: CollectArtifactsInput): ArtifactItem[] {
     for (let i = chatMessages.length - 1; i >= 0; i--) {
       const message = chatMessages[i]!
       if (message.role !== 'bot') continue
-      items.push(...extractDirectArtifacts(message, bot))
+      for (const item of getDirectArtifacts(message, bot)) items.push(item)
     }
   }
 
@@ -769,7 +820,7 @@ export function collectArtifacts(input: CollectArtifactsInput): ArtifactItem[] {
     for (let i = room.messages.length - 1; i >= 0; i--) {
       const message = room.messages[i]!
       if (!message.authorBotId || message.notice || isToolRequest(message.text)) continue
-      items.push(...extractRoomArtifacts(room, message))
+      for (const item of getRoomArtifacts(room, message)) items.push(item)
     }
   }
 

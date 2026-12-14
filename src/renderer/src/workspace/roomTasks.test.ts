@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { CollabRoom, RoomMember, RoomMessage } from '../rooms/model'
-import { deriveRoomTasks } from './roomTasks'
+import { deriveRoomTasks, SUPERSEDED_TASK_DETAIL } from './roomTasks'
 
 function member(botId: string, name = botId): RoomMember {
   return { botId, name, accountId: `acct-${botId}`, platform: 'meta-muse', cursor: 0 }
@@ -427,6 +427,61 @@ describe('deriveRoomTasks', () => {
     const afterPush = deriveRoomTasks(target, { speaker: 'Dot' })
     expect(afterPush).not.toBe(dotSpeaking)
     expect(afterPush.tasks.find((task) => task.assigneeBotId === 'dot')?.state).toBe('done')
+  })
+
+  it('hits the cache across fresh onlineBotIds Sets with the same first online member and isolates error variants', () => {
+    const target = room({
+      mode: 'auto',
+      members: [member('muse', 'Muse'), member('dot', 'Dot')],
+      messages: [human('m1', 'Summarize status')]
+    })
+    const first = deriveRoomTasks(target, { speaker: 'Muse', error: 'boom', onlineBotIds: new Set(['dot']) })
+    const second = deriveRoomTasks(target, { speaker: 'Muse', error: 'boom', onlineBotIds: new Set(['dot', 'other']) })
+    expect(second).toBe(first)
+    expect(second.tasks[0]?.assigneeBotId).toBe('dot')
+
+    const withoutError = deriveRoomTasks(target, { speaker: 'Muse', onlineBotIds: new Set(['dot']) })
+    const againWithError = deriveRoomTasks(target, { speaker: 'Muse', error: 'boom', onlineBotIds: new Set(['dot']) })
+    expect(againWithError).toBe(first)
+    expect(withoutError).not.toBe(first)
+
+    const museOnline = deriveRoomTasks(target, { speaker: 'Muse', error: 'boom', onlineBotIds: new Set(['muse', 'dot']) })
+    expect(museOnline).not.toBe(first)
+    expect(museOnline.tasks[0]?.assigneeBotId).toBe('muse')
+  })
+
+  it('invalidates cached routing when new briefs supersede tasks or notices attribute failures to a specific member', () => {
+    const target = room({
+      mode: 'auto',
+      members: [member('muse', 'Muse'), member('dot', 'Dot')],
+      messages: [human('m1', '@Muse @Dot review', 100)]
+    })
+    const initial = deriveRoomTasks(target, { onlineBotIds: new Set(['muse', 'dot']) })
+    expect(initial.counts).toMatchObject({ open: 2, total: 2 })
+
+    const interrupted = { ...target, messages: [...target.messages, human('m2', '@Muse narrower scope', 200)] }
+    const superseded = deriveRoomTasks(interrupted, { onlineBotIds: new Set(['muse', 'dot']) })
+    expect(superseded.members.find((m) => m.botId === 'dot')).toMatchObject({
+      state: 'failed',
+      detail: SUPERSEDED_TASK_DETAIL
+    })
+    expect(superseded.members.find((m) => m.botId === 'muse')).toMatchObject({ state: 'waiting' })
+    expect(deriveRoomTasks(interrupted, { onlineBotIds: new Set(['muse', 'dot']) })).toBe(superseded)
+
+    const withNotice = {
+      ...interrupted,
+      messages: [
+        ...interrupted.messages,
+        human('m3', '@Muse @Dot retry', 260),
+        { id: 'n2', author: 'BotArk', notice: true, text: 'Dot 本轮未送达。', createdAt: 300 }
+      ]
+    }
+    const attributed = deriveRoomTasks(withNotice, { onlineBotIds: new Set(['muse']) })
+    expect(attributed.members.find((m) => m.botId === 'dot')).toMatchObject({
+      state: 'failed',
+      detail: 'Dot 本轮未送达。'
+    })
+    expect(attributed.members.find((m) => m.botId === 'muse')).toMatchObject({ state: 'waiting' })
   })
 
   it('does not mutate the room or its messages', () => {

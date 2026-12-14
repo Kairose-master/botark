@@ -433,6 +433,99 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       await server.stop()
     }
   })
+
+  it('serves full snapshots to legacy v1 clients and dirty patches to negotiated clients, resyncing on revision mismatch', async () => {
+    let refreshes = 0
+    const server = new MobileSyncServer({
+      defaultPort: 0,
+      refreshSnapshot: async () => { refreshes++ }
+    })
+    const sockets: WebSocket[] = []
+    try {
+      const { base, deviceToken } = await pairTestDevice(server)
+      const wsBase = `${base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${deviceToken}`
+      const legacy = new WebSocket(wsBase)
+      const patched = new WebSocket(`${wsBase}&caps=snapshot-patch-v1`)
+      const upgraded = new WebSocket(wsBase)
+      sockets.push(legacy, patched, upgraded)
+
+      const legacyFrames: Array<Record<string, unknown>> = []
+      const patchedFrames: Array<Record<string, any>> = []
+      legacy.on('message', (raw) => legacyFrames.push(JSON.parse(String(raw))))
+      patched.on('message', (raw) => patchedFrames.push(JSON.parse(String(raw))))
+      await Promise.all([once(legacy, 'message'), once(patched, 'message'), once(upgraded, 'message')])
+
+      upgraded.send(JSON.stringify({ type: 'hello', capabilities: ['snapshot-patch-v1'] }))
+      await once(upgraded, 'message')
+
+      server.updateSnapshot({
+        version: 1,
+        updatedAtMs: 1,
+        hostName: 'Test',
+        selectedBotId: 'bot_1',
+        groups: [],
+        bots: [{ id: 'bot_1', platformId: 'hermes', name: 'Hermes', groupId: 'g', activeAccountId: 'acc_1', lastActivityAt: 1 }],
+        accounts: { acc_1: { id: 'acc_1', platformId: 'hermes', displayName: 'H', handle: 'h', status: 'online' } },
+        messages: { bot_1: [{ id: 'm1', botId: 'bot_1', accountId: 'acc_1', role: 'bot', text: 'v1', createdAt: 1 }] },
+        approvals: {},
+        rooms: []
+      }, true, { epoch: 'epoch-1', revision: 1 })
+
+      const nextFrames = await Promise.all([once(legacy, 'message'), once(patched, 'message'), once(upgraded, 'message')])
+      expect(nextFrames.every((f) => JSON.parse(String(f[0])).type === 'snapshot')).toBe(true)
+      const patchBase = patchedFrames.at(-1)!
+      expect(patchBase.snapshotRevision).toBe(1)
+
+      server.applySnapshotPatch({
+        epoch: 'epoch-1',
+        baseRevision: 1,
+        revision: 2,
+        updatedAtMs: 2,
+        messages: {
+          upsert: { bot_1: [{ id: 'm1', botId: 'bot_1', accountId: 'acc_1', role: 'bot', text: 'v2 streamed', createdAt: 1 }] },
+          remove: []
+        }
+      })
+
+      const [[legacyRaw], [patchRaw], [upgradedRaw]] = await Promise.all([
+        once(legacy, 'message'),
+        once(patched, 'message'),
+        once(upgraded, 'message')
+      ])
+      const legacyEvent = JSON.parse(String(legacyRaw))
+      const patchEvent = JSON.parse(String(patchRaw))
+      const upgradedEvent = JSON.parse(String(upgradedRaw))
+      expect(legacyEvent.type).toBe('snapshot')
+      expect(legacyEvent.snapshotRevision).toBeUndefined()
+      expect(legacyEvent.snapshot.messages.bot_1[0].text).toBe('v2 streamed')
+      expect(patchEvent).toMatchObject({ type: 'snapshot_patch', patch: { epoch: 'epoch-1', baseRevision: 1, revision: 2 } })
+      expect(upgradedEvent.type).toBe('snapshot_patch')
+
+      const httpSnap = await fetch(`${base}/api/mobile/v1/snapshot`, {
+        headers: { Authorization: `Bearer ${deviceToken}` }
+      }).then((r) => r.json() as Promise<{ ok: boolean; snapshot: { messages: Record<string, Array<{ text: string }>> } }>)
+      expect(httpSnap.ok).toBe(true)
+      expect(httpSnap.snapshot.messages.bot_1?.[0]?.text).toBe('v2 streamed')
+
+      const refreshesBefore = refreshes
+      server.applySnapshotPatch({
+        epoch: 'stale-epoch',
+        baseRevision: 99,
+        revision: 100,
+        updatedAtMs: 3,
+        selectedBotId: null
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      expect(refreshes).toBe(refreshesBefore + 1)
+      const afterMismatch = await fetch(`${base}/api/mobile/v1/snapshot`, {
+        headers: { Authorization: `Bearer ${deviceToken}` }
+      }).then((r) => r.json() as Promise<{ snapshot: { selectedBotId: string | null } }>)
+      expect(afterMismatch.snapshot.selectedBotId).toBe('bot_1')
+    } finally {
+      for (const ws of sockets) ws.terminate()
+      await server.stop()
+    }
+  })
 })
 
 async function pairTestDevice(server: MobileSyncServer): Promise<{ base: string; deviceToken: string }> {

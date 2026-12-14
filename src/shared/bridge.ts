@@ -283,6 +283,7 @@ export interface MobileSyncBridge {
     | { canceled: false; filePath: string; transferKey: string; fingerprint: string }
   >
   pushSnapshot(snapshot: MobileWorkspaceSnapshot): void
+  pushSnapshotPatch?(patch: import('./mobileSync').MobileWorkspaceSnapshotPatch): void
   pushEvent(event: MobileBridgeLiveEvent): void
   onStateChanged(listener: (state: MobileSyncStateView) => void): () => void
   onCommand(listener: (command: MobileRelayCommand) => void): () => void

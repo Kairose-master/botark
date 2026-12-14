@@ -12,6 +12,7 @@ export const MOBILE_SYNC_CHANNELS = {
   revokeDevice: 'bothub:mobile-sync:revoke-device',
   exportOfflineBundle: 'bothub:mobile-sync:export-offline-bundle',
   pushSnapshot: 'bothub:mobile-sync:push-snapshot',
+  pushSnapshotPatch: 'bothub:mobile-sync:push-snapshot-patch',
   pushEvent: 'bothub:mobile-sync:push-event',
   stateChanged: 'bothub:mobile-sync:state-changed',
   command: 'bothub:mobile-sync:command',
@@ -141,6 +142,226 @@ export interface MobileWorkspaceSnapshot {
 export interface MobileWorkspaceSnapshotUpdate extends MobileWorkspaceSnapshot {
   snapshotRequestId?: string
   publishSnapshot?: boolean
+  syncEpoch?: string
+  syncRevision?: number
+}
+
+export const MOBILE_SYNC_SNAPSHOT_PATCH_CAPABILITY = 'snapshot-patch-v1' as const
+
+export type MobileSyncedRoomPatch =
+  | MobileSyncedRoom
+  | (Omit<Partial<MobileSyncedRoom>, 'id'> & { id: string })
+
+export interface MobileWorkspaceSnapshotPatch {
+  epoch: string
+  baseRevision: number
+  revision: number
+  updatedAtMs: number
+  selectedBotId?: string | null
+  groups?: MobileSyncedGroup[]
+  bots?: MobileSyncedBot[]
+  accounts?: Record<string, MobileSyncedAccount>
+  approvals?: Record<string, HermesApprovalView[]>
+  messages?: {
+    upsert: Record<string, MobileSyncedMessage[]>
+    remove: string[]
+  }
+  rooms?: {
+    upsert: MobileSyncedRoomPatch[]
+    remove: string[]
+  }
+}
+
+const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply'] as const
+const ROOM_PATCH_KEYS = [
+  'title',
+  'pinned',
+  'mode',
+  'coordinatorId',
+  'goal',
+  'isFinal',
+  'running',
+  'speaker',
+  'turn',
+  'turnLimit',
+  'error',
+  'taskCounts',
+  'members',
+  'tasks',
+  'messages',
+  'liveReply',
+  'updatedAtMs'
+] as const
+
+function diffRoom(prev: MobileSyncedRoom, next: MobileSyncedRoom): MobileSyncedRoomPatch {
+  for (const key of OPTIONAL_ROOM_KEYS) {
+    if (prev[key] !== undefined && next[key] === undefined) return next
+  }
+  const patch: Record<string, unknown> = { id: next.id }
+  let changed = false
+  for (const key of ROOM_PATCH_KEYS) {
+    if (!Object.is(prev[key], next[key])) {
+      patch[key] = next[key]
+      changed = true
+    }
+  }
+  return changed ? (patch as MobileSyncedRoomPatch) : prev
+}
+
+/**
+ * Computes a dirty-section delta using structural sharing (`===`) between two
+ * snapshots built by the desktop bridge. Returns null when nothing changed.
+ */
+export function diffMobileSnapshots(
+  prev: MobileWorkspaceSnapshot,
+  next: MobileWorkspaceSnapshot,
+  epoch: string,
+  baseRevision: number,
+  revision: number
+): MobileWorkspaceSnapshotPatch | null {
+  const patch: MobileWorkspaceSnapshotPatch = {
+    epoch,
+    baseRevision,
+    revision,
+    updatedAtMs: next.updatedAtMs
+  }
+  let changed = false
+
+  if (prev.selectedBotId !== next.selectedBotId) {
+    patch.selectedBotId = next.selectedBotId
+    changed = true
+  }
+  if (prev.groups !== next.groups) {
+    patch.groups = next.groups
+    changed = true
+  }
+  if (prev.bots !== next.bots) {
+    patch.bots = next.bots
+    changed = true
+  }
+  if (prev.accounts !== next.accounts) {
+    patch.accounts = next.accounts
+    changed = true
+  }
+  if (prev.approvals !== next.approvals) {
+    patch.approvals = next.approvals
+    changed = true
+  }
+
+  if (prev.messages !== next.messages) {
+    const upsert: Record<string, MobileSyncedMessage[]> = {}
+    const remove: string[] = []
+    let hasUpsert = false
+    for (const botId of Object.keys(prev.messages)) {
+      if (!Object.hasOwn(next.messages, botId)) remove.push(botId)
+    }
+    for (const [botId, list] of Object.entries(next.messages)) {
+      if (!Object.hasOwn(prev.messages, botId) || prev.messages[botId] !== list) {
+        upsert[botId] = list
+        hasUpsert = true
+      }
+    }
+    if (hasUpsert || remove.length > 0) {
+      patch.messages = { upsert, remove }
+      changed = true
+    }
+  }
+
+  if (prev.rooms !== next.rooms) {
+    const prevRooms = prev.rooms ?? []
+    const nextRooms = next.rooms ?? []
+    const prevById = new Map(prevRooms.map((room) => [room.id, room]))
+    const nextIds = new Set(nextRooms.map((room) => room.id))
+    const upsert: MobileSyncedRoomPatch[] = []
+    const remove: string[] = []
+    for (const room of prevRooms) {
+      if (!nextIds.has(room.id)) remove.push(room.id)
+    }
+    for (const room of nextRooms) {
+      const before = prevById.get(room.id)
+      if (!before) {
+        upsert.push(room)
+      } else if (before !== room) {
+        const delta = diffRoom(before, room)
+        if (delta !== before) upsert.push(delta)
+      }
+    }
+    if (upsert.length > 0 || remove.length > 0) {
+      patch.rooms = { upsert, remove }
+      changed = true
+    }
+  }
+
+  return changed ? patch : null
+}
+
+function isFullSyncedRoom(room: MobileSyncedRoomPatch): room is MobileSyncedRoom {
+  return (
+    'title' in room && typeof room.title === 'string' &&
+    'mode' in room && typeof room.mode === 'string' &&
+    'goal' in room && typeof room.goal === 'string' &&
+    'isFinal' in room && typeof room.isFinal === 'boolean' &&
+    'running' in room && typeof room.running === 'boolean' &&
+    'turnLimit' in room && typeof room.turnLimit === 'number' &&
+    'taskCounts' in room && Boolean(room.taskCounts) &&
+    'members' in room && Array.isArray(room.members) &&
+    'tasks' in room && Array.isArray(room.tasks) &&
+    'messages' in room && Array.isArray(room.messages) &&
+    'updatedAtMs' in room && typeof room.updatedAtMs === 'number'
+  )
+}
+
+/**
+ * Applies a dirty-section delta immutably, retaining references for untouched
+ * sections so downstream JSON encoders and UI selectors can skip unchanged data.
+ */
+export function applyMobileSnapshotPatch(
+  base: MobileWorkspaceSnapshot,
+  patch: MobileWorkspaceSnapshotPatch
+): MobileWorkspaceSnapshot {
+  let messages = base.messages
+  if (patch.messages) {
+    messages = { ...base.messages }
+    for (const botId of patch.messages.remove) delete messages[botId]
+    for (const [botId, list] of Object.entries(patch.messages.upsert)) messages[botId] = list
+  }
+
+  let rooms = base.rooms
+  if (patch.rooms) {
+    const removed = new Set(patch.rooms.remove)
+    const upsertById = new Map(patch.rooms.upsert.map((room) => [room.id, room]))
+    const seen = new Set<string>()
+    const merged: MobileSyncedRoom[] = []
+    for (const room of base.rooms ?? []) {
+      if (removed.has(room.id)) continue
+      seen.add(room.id)
+      const delta = upsertById.get(room.id)
+      if (!delta) {
+        merged.push(room)
+      } else if (isFullSyncedRoom(delta)) {
+        merged.push(delta)
+      } else {
+        merged.push({ ...room, ...delta })
+      }
+    }
+    for (const delta of patch.rooms.upsert) {
+      if (!seen.has(delta.id) && !removed.has(delta.id) && isFullSyncedRoom(delta)) merged.push(delta)
+    }
+    rooms = merged
+  }
+
+  return {
+    version: 1,
+    updatedAtMs: patch.updatedAtMs,
+    hostName: base.hostName,
+    selectedBotId: patch.selectedBotId !== undefined ? patch.selectedBotId : base.selectedBotId,
+    groups: patch.groups ?? base.groups,
+    bots: patch.bots ?? base.bots,
+    accounts: patch.accounts ?? base.accounts,
+    messages,
+    approvals: patch.approvals ?? base.approvals,
+    ...(rooms !== undefined ? { rooms } : {})
+  }
 }
 
 export interface DirectHermesCredential {
@@ -181,6 +402,11 @@ export type MobileBridgeLiveEvent =
   | {
       type: 'snapshot'
       snapshot: MobileWorkspaceSnapshot
+      snapshotRevision?: number
+    }
+  | {
+      type: 'snapshot_patch'
+      patch: MobileWorkspaceSnapshotPatch
     }
   | {
       type: 'message_delta'

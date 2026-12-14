@@ -88,21 +88,69 @@ export interface MentionSegment {
   member?: RoomMember
 }
 
+interface CompiledMentionRoster {
+  botIds: string[]
+  names: string[]
+  byName: Map<string, RoomMember>
+  matcher?: RegExp
+}
+
+const MAX_COMPILED_MENTION_ROSTERS = 32
+const compiledMentionMatchers = new Map<string, RegExp | undefined>()
+let lastMentionRoster: CompiledMentionRoster | undefined
+
+function compileMentionRoster(members: ReadonlyArray<RoomMember>): CompiledMentionRoster {
+  if (
+    lastMentionRoster &&
+    lastMentionRoster.botIds.length === members.length &&
+    lastMentionRoster.botIds.every((id, i) => id === members[i]!.botId && lastMentionRoster!.names[i] === members[i]!.name)
+  ) {
+    return lastMentionRoster
+  }
+
+  const byName = new Map<string, RoomMember>()
+  let signature = ''
+  for (let i = 0; i < members.length; i++) {
+    const member = members[i]!
+    const name = normalizeMentionName(member.name)
+    if (name && !byName.has(name)) byName.set(name, member)
+    signature += `${member.botId.length}:${member.botId}${member.name.length}:${member.name};`
+  }
+
+  let matcher: RegExp | undefined
+  if (byName.size > 0) {
+    if (compiledMentionMatchers.has(signature)) {
+      matcher = compiledMentionMatchers.get(signature)
+    } else {
+      const names = [...byName.keys()].sort((a, b) => b.length - a.length).map(mentionNamePattern)
+      // Allow Markdown's double underscores at either boundary while excluding word and domain suffixes.
+      const after = String.raw`(?![\p{Script=Latin}\p{M}\p{N}]|_(?!_(?![\p{Script=Latin}\p{N}_]))|[.-][\p{L}\p{N}_]|${horizontalSpace}*[·•・]${horizontalSpace}*[\p{L}\p{N}])`
+      matcher = new RegExp(`${mentionStartPattern}(${names.join('|')})${after}`, 'giu')
+      if (compiledMentionMatchers.size >= MAX_COMPILED_MENTION_ROSTERS) {
+        const oldest = compiledMentionMatchers.keys().next().value
+        if (oldest !== undefined) compiledMentionMatchers.delete(oldest)
+      }
+      compiledMentionMatchers.set(signature, matcher)
+    }
+  }
+
+  const compiled: CompiledMentionRoster = {
+    botIds: members.map((m) => m.botId),
+    names: members.map((m) => m.name),
+    byName,
+    matcher
+  }
+  lastMentionRoster = compiled
+  return compiled
+}
+
 export function splitMentionSegments(
   text: string,
   members: ReadonlyArray<RoomMember>
 ): MentionSegment[] {
   if (!text || !members.length || !/[@＠]/u.test(text)) return text ? [{ text }] : []
-  const byName = new Map<string, RoomMember>()
-  for (const member of members) {
-    const name = normalizeMentionName(member.name)
-    if (name && !byName.has(name)) byName.set(name, member)
-  }
-  if (!byName.size) return [{ text }]
-  const names = [...byName.keys()].sort((a, b) => b.length - a.length).map(mentionNamePattern)
-  // Allow Markdown's double underscores at either boundary while excluding word and domain suffixes.
-  const after = String.raw`(?![\p{Script=Latin}\p{M}\p{N}]|_(?!_(?![\p{Script=Latin}\p{N}_]))|[.-][\p{L}\p{N}_]|${horizontalSpace}*[·•・]${horizontalSpace}*[\p{L}\p{N}])`
-  const matcher = new RegExp(`${mentionStartPattern}(${names.join('|')})${after}`, 'giu')
+  const { byName, matcher } = compileMentionRoster(members)
+  if (!matcher) return [{ text }]
 
   const normalized = text.normalize('NFC')
   // Only decomposed text needs an offset map to preserve the original spelling in the segments.

@@ -674,6 +674,37 @@ describe('memoizeWorkspaceSelector', () => {
     expect(second.find((item) => item.botId === 'muse')).toBe(first.find((item) => item.botId === 'muse'))
     expect(second.find((item) => item.botId === 'dot')).not.toBe(first.find((item) => item.botId === 'dot'))
   })
+
+  it('reuses cached artifact extraction for unchanged messages and invalidates on bot or room metadata changes', () => {
+    const bots = [bot('muse'), bot('dot')]
+    const msg = chatMessage(
+      'm1',
+      'muse',
+      'bot',
+      `# Report\n\n${'Detailed architecture analysis with concrete tradeoffs and rollout notes. '.repeat(4)}\n\n- item\n\n\`\`\`ts\nconst a = 1\n\`\`\``,
+      100
+    )
+    const roomMsg = { id: 'r1', author: 'Dot', authorBotId: 'dot', text: '# Room Doc\n\n- detail', createdAt: 200 }
+    const rooms = [room({ messages: [roomMsg] })]
+    const selector = memoizeWorkspaceSelector(collectArtifacts)
+
+    const first = selector({ bots, messages: { muse: [msg] }, rooms })
+    const streaming = selector({
+      bots,
+      messages: { muse: [msg], dot: [chatMessage('d1', 'dot', 'bot', 'partial', 300)] },
+      rooms
+    })
+    expect(streaming.find((i) => i.id === 'doc:m1')).toBe(first.find((i) => i.id === 'doc:m1'))
+    expect(streaming.find((i) => i.id === 'code:m1:0')).toBe(first.find((i) => i.id === 'code:m1:0'))
+    expect(streaming.find((i) => i.id === 'doc:room-1:r1')).toBe(first.find((i) => i.id === 'doc:room-1:r1'))
+
+    const renamedRoom = selector({ bots, messages: { muse: [msg] }, rooms: [{ ...rooms[0]!, finalId: 'r1' }] })
+    expect(renamedRoom.find((i) => i.id === 'final:room-1:r1')).toBeDefined()
+    expect(renamedRoom.find((i) => i.id === 'doc:room-1:r1')).toBeUndefined()
+
+    const renamedBot = selector({ bots: [{ ...bots[0]!, name: 'Renamed Muse' }, bots[1]!], messages: { muse: [msg] }, rooms: [] })
+    expect(renamedBot.find((i) => i.id === 'doc:m1')?.authorName).toBe('Renamed Muse')
+  })
 })
 
 describe('canvas graft edge cases', () => {
