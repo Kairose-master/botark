@@ -1,6 +1,6 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot, BotAccount } from '@/types'
 import { deriveRoomTasks } from '@/workspace/roomTasks'
@@ -17,6 +17,10 @@ import {
 import type { CollabRoom, RoomMember, RoomMessage } from './model'
 
 const originalLocale = usePrefsStore.getState().locale
+
+beforeEach(() => {
+  usePrefsStore.setState({ locale: 'en' })
+})
 
 afterEach(() => {
   usePrefsStore.setState({ locale: originalLocale })
