@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { adapterRegistry } from '@adapters/registry'
 import type { AdapterListener, OutgoingMessage, PlatformAdapter } from '@adapters/types'
-import { parsePairingUri, type MobileRelayCommand, type MobileRoomSendCommand, type MobileSendCommand, type MobileWorkspaceSnapshot } from '@shared/mobileSync'
+import { parsePairingUri, type MobileRelayCommand, type MobileRoomCreateCommand, type MobileRoomCreateResult, type MobileRoomSendCommand, type MobileSendCommand, type MobileWorkspaceSnapshot } from '@shared/mobileSync'
 import { MobileSyncServer } from '@main/mobileSync/mobileSyncServer'
 import { addRoom, roomRunFinished, useRooms } from '@/rooms/roomStore'
 import { startMobileSyncBridge } from '@/services/mobileSyncBridge'
@@ -214,6 +214,121 @@ describe('Mobile collaboration rooms continuation (Issue #110)', () => {
       const desktopRoom = useRooms.getState().rooms.find((r) => r.id === room.id)
       expect(desktopRoom?.messages).toHaveLength(3)
       expect(desktopRoom?.finalId).toBe(finalRoom?.messages.at(-1)?.id)
+    } finally {
+      ws.terminate()
+    }
+  })
+
+  it('creates a room from the phone with an initial goal and streams the full collaboration to [FINAL]', async () => {
+    const grok = createMockAgent('grok', 'Grok', () => '@Muse 审阅 请补充边界条件')
+    const muse = createMockAgent('meta-muse', 'Muse', () => '[FINAL]\n方案已互审通过。', 30)
+    vi.spyOn(adapterRegistry, 'list').mockReturnValue([grok, muse])
+    vi.spyOn(adapterRegistry, 'get').mockImplementation((id) => (id === 'grok' ? grok : id === 'meta-muse' ? muse : undefined))
+
+    const bots = [makeBot('bot_grok', 'grok', 'Grok 研究'), makeBot('bot_muse', 'meta-muse', 'Muse 审阅')]
+    useBotStore.setState({
+      bots,
+      accounts: {
+        acc_bot_grok: { id: 'acc_bot_grok', platformId: 'grok', status: 'online', handle: '@grok', displayName: 'Grok' },
+        acc_bot_muse: { id: 'acc_bot_muse', platformId: 'meta-muse', status: 'online', handle: '@muse', displayName: 'Muse' }
+      }
+    })
+
+    let stateListener: ((state: import('@shared/mobileSync').MobileSyncStateView) => void) | undefined
+    let createRoomListener: ((cmd: MobileRoomCreateCommand) => MobileRoomCreateResult) | undefined
+
+    server = new MobileSyncServer({
+      defaultPort: 0,
+      onCreateRoom: async (cmd) => createRoomListener?.(cmd) ?? { ok: false, status: 503, code: 'unavailable', message: 'no renderer' },
+      refreshSnapshot: async () => {
+        stateListener?.({ ...server!.getState(), snapshotRequestId: 'refresh' })
+      },
+      onStateChange: (st) => stateListener?.(st)
+    })
+
+    vi.stubGlobal('window', {
+      electron: {
+        mobileSync: {
+          getState: async () => server!.getState(),
+          pushSnapshot: (snap: MobileWorkspaceSnapshot) => server!.updateSnapshot(snap),
+          pushEvent: (ev: import('@shared/mobileSync').MobileBridgeLiveEvent) => server!.broadcastLiveEvent(ev),
+          onStateChanged: (cb: typeof stateListener) => { stateListener = cb; return () => { stateListener = undefined } },
+          onCommand: () => () => undefined,
+          onSendCommand: () => () => undefined,
+          onSendRoomCommand: () => () => undefined,
+          onCreateRoomCommand: (cb: typeof createRoomListener) => { createRoomListener = cb; return () => { createRoomListener = undefined } }
+        }
+      }
+    })
+
+    stopBridge = startMobileSyncBridge()
+    const started = await server.start()
+    stateListener?.(server.getState())
+    const pair = parsePairingUri(started.pairUri!)!
+    const base = `http://127.0.0.1:${started.port}`
+
+    const pairRes = await fetch(`${base}/api/mobile/v1/pair?caps=orca-platform-v1,room-create-v1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pairToken: pair.token, deviceName: 'Test Android', deviceModel: 'Android' })
+    })
+    expect(pairRes.status).toBe(200)
+    const paired = (await pairRes.json()) as { deviceToken: string; capabilities?: string[] }
+    expect(paired.capabilities).toEqual(['room-create-v1'])
+
+    const ws = new WebSocket(`ws://127.0.0.1:${started.port}/api/mobile/v1/ws?token=${encodeURIComponent(paired.deviceToken)}&caps=orca-platform-v1,room-create-v1`)
+    const snapshots: MobileWorkspaceSnapshot[] = []
+    try {
+      const roomId = await new Promise<string>((resolve, reject) => {
+        let sentCreate = false
+        const watchdog = setTimeout(() => reject(new Error('Timed out waiting for created room over WebSocket')), 8_000)
+        ws.once('error', (e) => { clearTimeout(watchdog); reject(e) })
+        ws.on('message', (raw) => {
+          const env = JSON.parse(String(raw)) as { type: string; snapshot?: MobileWorkspaceSnapshot; capabilities?: string[] }
+          if (env.type !== 'snapshot' || !env.snapshot) return
+          expect(env.capabilities).toEqual(['room-create-v1'])
+          snapshots.push(env.snapshot)
+          if (!sentCreate) {
+            sentCreate = true
+            void fetch(`${base}/api/mobile/v1/rooms`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${paired.deviceToken}` },
+              body: JSON.stringify({
+                title: '手机发起互审',
+                goal: '@Grok 研究 请和 @Muse 审阅 一起检查方案',
+                memberIds: ['bot_grok', 'bot_muse'],
+                mode: 'manual',
+                turnLimit: 6,
+                clientRequestId: 'and_roomcreate_e2e_1'
+              })
+            }).then(async (res) => {
+              const json = await res.json() as { ok: boolean; roomId?: string }
+              if (res.status !== 201 || !json.roomId) {
+                clearTimeout(watchdog)
+                reject(new Error(`Room create failed with HTTP ${res.status}`))
+                return
+              }
+              clearTimeout(watchdog)
+              resolve(json.roomId)
+            }, (err) => { clearTimeout(watchdog); reject(err) })
+          }
+        })
+      })
+
+      await vi.waitFor(async () => {
+        const room = useRooms.getState().rooms.find((r) => r.id === roomId)
+        expect(room?.finalId).toBeTruthy()
+        await roomRunFinished(roomId)
+      }, { timeout: 5_000 })
+
+      const desktopRoom = useRooms.getState().rooms.find((r) => r.id === roomId)
+      expect(desktopRoom?.title).toBe('手机发起互审')
+      expect(desktopRoom?.messages.map((m) => [m.author, m.text])).toEqual([
+        ['User', '@Grok 研究 请和 @Muse 审阅 一起检查方案'],
+        ['Grok 研究', '@Muse 审阅 请补充边界条件'],
+        ['Muse 审阅', '[FINAL]\n方案已互审通过。']
+      ])
+      expect(grok.prompts[0]).toContain('Collaboration room: 手机发起互审')
     } finally {
       ws.terminate()
     }

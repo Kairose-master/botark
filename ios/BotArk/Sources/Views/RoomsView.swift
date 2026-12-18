@@ -34,6 +34,7 @@ struct RoomsView: View {
     @Bindable var store: BotArkStore
     let onOpenScanner: () -> Void
     let onSelectRoom: (String) -> Void
+    @State private var showCreateRoom = false
 
     private var rooms: [SyncedRoom] {
         store.snapshot.collaborationRooms.sorted { lhs, rhs in
@@ -69,6 +70,22 @@ struct RoomsView: View {
                     )
 
                     Spacer()
+
+                    if store.canCreateRooms {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            showCreateRoom = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 34, height: 34)
+                                .background(ArkTheme.surface, in: Circle())
+                                .overlay(Circle().strokeBorder(ArkTheme.hairline, lineWidth: 0.8))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(String(localized: "New Collaboration Room"))
+                    }
 
                     Button(action: onOpenScanner) {
                         Image(systemName: "qrcode.viewfinder")
@@ -108,6 +125,11 @@ struct RoomsView: View {
                 }
             }
         }
+        .sheet(isPresented: $showCreateRoom) {
+            CreateRoomSheet(store: store) { roomId in
+                onSelectRoom(roomId)
+            }
+        }
     }
 
     private var emptyState: some View {
@@ -130,6 +152,25 @@ struct RoomsView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
+
+            if store.canCreateRooms {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showCreateRoom = true
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "plus")
+                        Text(String(localized: "New Collaboration Room"))
+                    }
+                    .font(ArkFont.semibold(13))
+                    .foregroundStyle(ArkTheme.onInk)
+                    .padding(.horizontal, 18)
+                    .frame(height: 40)
+                    .background(ArkTheme.ink, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 6)
+            }
 
             if store.pairedDesktop == nil {
                 Button(action: onOpenScanner) {
@@ -984,5 +1025,283 @@ private struct RoomInspectorSheet: View {
         case "failed": return String(localized: "Failed")
         default: return String(localized: "Idle")
         }
+    }
+}
+
+struct CreateRoomSheet: View {
+    @Bindable var store: BotArkStore
+    let onCreated: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var title = ""
+    @State private var goal = ""
+    @State private var selectedIds: [String] = []
+    @State private var mode: RoomReplyMode = .auto
+    @State private var turnLimit = CreateRoomRequest.defaultTurnLimit
+    @State private var creating = false
+    @State private var errorMessage: String?
+
+    private var eligibleBots: [SyncedBot] { store.eligibleRoomBots }
+
+    private var placeholderTitle: String {
+        let names = selectedIds.compactMap { id in eligibleBots.first { $0.id == id }?.name }
+        if names.count >= 2 {
+            return String.localizedStringWithFormat(
+                String(localized: "Room name (default: %@)"),
+                names.joined(separator: " · ")
+            )
+        }
+        return String(localized: "Room name (optional)")
+    }
+
+    private func toggleBot(_ botId: String) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        errorMessage = nil
+        if let idx = selectedIds.firstIndex(of: botId) {
+            selectedIds.remove(at: idx)
+        } else if selectedIds.count < CreateRoomRequest.maxMembers {
+            selectedIds.append(botId)
+        }
+    }
+
+    private func submit() {
+        guard !creating else { return }
+        creating = true
+        errorMessage = nil
+        Task {
+            do {
+                let roomId = try await store.createRoom(
+                    title: title,
+                    goal: goal,
+                    memberIds: selectedIds,
+                    mode: mode,
+                    turnLimit: turnLimit
+                )
+                creating = false
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                    onCreated(roomId)
+                }
+            } catch {
+                creating = false
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                ArkTheme.canvas.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(String(localized: "New Collaboration Room"))
+                                .font(ArkFont.bold(20))
+                                .tracking(-0.4)
+                            Text(String(localized: "Creates a room on your paired desktop using its connected bots."))
+                                .font(ArkFont.regular(12.5))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            TextField(placeholderTitle, text: $title)
+                                .font(ArkFont.medium(14))
+                                .disabled(creating)
+                                .padding(.horizontal, 14)
+                                .frame(height: 44)
+                                .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                        .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
+                                )
+
+                            TextField(
+                                String(localized: "Goal or first brief (optional, starts the round)"),
+                                text: $goal,
+                                axis: .vertical
+                            )
+                            .font(ArkFont.regular(14))
+                            .lineLimit(2...5)
+                            .disabled(creating)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
+                            )
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(
+                                    String.localizedStringWithFormat(
+                                        String(localized: "Choose %lld–%lld members"),
+                                        CreateRoomRequest.minMembers,
+                                        CreateRoomRequest.maxMembers
+                                    )
+                                )
+                                .font(ArkFont.medium(12))
+                                .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(selectedIds.count) / \(CreateRoomRequest.maxMembers)")
+                                    .font(ArkFont.mono(11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            if eligibleBots.isEmpty {
+                                Text(String(localized: "No connected room-eligible desktop bots found. Connect at least two bots in BotArk Desktop (Orca bots are 1-1 only)."))
+                                    .font(ArkFont.regular(12.5))
+                                    .foregroundStyle(.secondary)
+                                    .padding(14)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            } else {
+                                ForEach(eligibleBots) { bot in
+                                    let orderIndex = selectedIds.firstIndex(of: bot.id)
+                                    let checked = orderIndex != nil
+                                    let maxReached = !checked && selectedIds.count >= CreateRoomRequest.maxMembers
+                                    let account = store.snapshot.accounts[bot.activeAccountId]
+
+                                    Button {
+                                        toggleBot(bot.id)
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            PlatformIconView(platform: bot.platformId, size: 24)
+                                                .frame(width: 34, height: 34)
+                                                .background(
+                                                    bot.platformId.brandColor.opacity(0.12),
+                                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                )
+
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(bot.name)
+                                                    .font(ArkFont.semibold(13.5))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Text(
+                                                    [
+                                                        bot.platformId.shortLabel,
+                                                        account?.handle.isEmpty == false ? account?.handle : nil,
+                                                        store.status(for: bot).label
+                                                    ]
+                                                    .compactMap { $0 }
+                                                    .joined(separator: " · ")
+                                                )
+                                                .font(ArkFont.regular(11))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            }
+
+                                            Spacer(minLength: 8)
+
+                                            if let orderIndex {
+                                                Text("\(orderIndex + 1)")
+                                                    .font(ArkFont.semibold(11))
+                                                    .foregroundStyle(ArkTheme.onInk)
+                                                    .frame(width: 22, height: 22)
+                                                    .background(ArkTheme.ink, in: Circle())
+                                            } else {
+                                                Circle()
+                                                    .strokeBorder(ArkTheme.hairline, lineWidth: 1.2)
+                                                    .frame(width: 20, height: 20)
+                                            }
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 10)
+                                        .background(
+                                            ArkTheme.surface,
+                                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                .strokeBorder(checked ? ArkTheme.accent.opacity(0.55) : ArkTheme.hairline, lineWidth: 0.9)
+                                        )
+                                        .opacity(maxReached ? 0.5 : 1)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(creating || maxReached)
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 12) {
+                            Picker(String(localized: "Reply Mode"), selection: $mode) {
+                                ForEach(RoomReplyMode.allCases) { option in
+                                    Text(option.label).tag(option)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .disabled(creating)
+
+                            Stepper(
+                                value: $turnLimit,
+                                in: CreateRoomRequest.minTurnLimit...CreateRoomRequest.maxTurnLimit
+                            ) {
+                                Text(
+                                    String.localizedStringWithFormat(
+                                        String(localized: "Turn limit: %lld"),
+                                        turnLimit
+                                    )
+                                )
+                                .font(ArkFont.medium(13))
+                            }
+                            .disabled(creating)
+                        }
+                        .padding(14)
+                        .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
+                        )
+
+                        if let errorMessage, !errorMessage.isEmpty {
+                            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(ArkFont.medium(12))
+                                .foregroundStyle(ArkTheme.rose)
+                        }
+
+                        Button(action: submit) {
+                            HStack(spacing: 8) {
+                                if creating {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(ArkTheme.onInk)
+                                } else {
+                                    Image(systemName: "person.3.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                                Text(creating ? String(localized: "Creating…") : String(localized: "Create Room"))
+                                    .font(ArkFont.semibold(14.5))
+                            }
+                            .foregroundStyle(ArkTheme.onInk)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 48)
+                            .background(ArkTheme.ink, in: Capsule())
+                            .opacity(selectedIds.count < CreateRoomRequest.minMembers || creating ? 0.55 : 1)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(selectedIds.count < CreateRoomRequest.minMembers || creating)
+                    }
+                    .padding(18)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "Close")) { dismiss() }
+                        .font(ArkFont.medium(14))
+                        .disabled(creating)
+                }
+            }
+            .onChange(of: eligibleBots.map(\.id)) { _, availableIds in
+                let available = Set(availableIds)
+                selectedIds.removeAll { !available.contains($0) }
+            }
+        }
+        .presentationDetents([.large])
     }
 }

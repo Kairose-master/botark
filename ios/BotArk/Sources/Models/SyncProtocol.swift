@@ -55,6 +55,10 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         self == .metaMuse || self == .grok || self == .hermes || self == .antigravity
     }
 
+    public var supportsCollabRooms: Bool {
+        self != .orca
+    }
+
     public var defaultHomeUrl: String {
         switch self {
         case .antigravity: return "https://antigravity.google.com"
@@ -610,6 +614,63 @@ public struct DirectHermesCredential: Codable, Identifiable, Equatable, Sendable
     }
 }
 
+public enum RoomReplyMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case manual
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .auto: return String(localized: "Auto Handoff")
+        case .manual: return String(localized: "Manual @")
+        }
+    }
+}
+
+public struct CreateRoomRequest: Encodable, Equatable, Sendable {
+    public static let minMembers = 2
+    public static let maxMembers = 6
+    public static let minTurnLimit = 1
+    public static let maxTurnLimit = 24
+    public static let defaultTurnLimit = 8
+    public static let titleMaxChars = 120
+    public static let goalMaxChars = 8_000
+
+    public let title: String?
+    public let goal: String?
+    public let memberIds: [String]
+    public let mode: String
+    public let turnLimit: Int
+    public let clientRequestId: String
+
+    public init(
+        title: String? = nil,
+        goal: String? = nil,
+        memberIds: [String],
+        mode: RoomReplyMode = .auto,
+        turnLimit: Int = CreateRoomRequest.defaultTurnLimit,
+        clientRequestId: String
+    ) {
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGoal = goal?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = trimmedTitle?.isEmpty == false ? trimmedTitle : nil
+        self.goal = trimmedGoal?.isEmpty == false ? trimmedGoal : nil
+        self.memberIds = memberIds
+        self.mode = mode.rawValue
+        self.turnLimit = turnLimit
+        self.clientRequestId = clientRequestId
+    }
+}
+
+public struct CreateRoomApiResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let roomId: String?
+    public let room: SyncedRoom?
+    public let code: String?
+    public let message: String?
+}
+
 public struct PairedDesktopInfo: Codable, Equatable, Sendable {
     public var deviceId: String
     public var deviceToken: String
@@ -619,6 +680,29 @@ public struct PairedDesktopInfo: Codable, Equatable, Sendable {
     public var port: Int
     public var fingerprint: String
     public var pairedAtMs: Double
+    public var serverCapabilities: [String]?
+
+    public init(
+        deviceId: String,
+        deviceToken: String,
+        hostName: String,
+        activeHost: String,
+        candidateHosts: [String],
+        port: Int,
+        fingerprint: String,
+        pairedAtMs: Double,
+        serverCapabilities: [String]? = nil
+    ) {
+        self.deviceId = deviceId
+        self.deviceToken = deviceToken
+        self.hostName = hostName
+        self.activeHost = activeHost
+        self.candidateHosts = candidateHosts
+        self.port = port
+        self.fingerprint = fingerprint
+        self.pairedAtMs = pairedAtMs
+        self.serverCapabilities = serverCapabilities
+    }
 }
 
 public struct PairingPayload: Equatable, Sendable {
@@ -678,6 +762,7 @@ public struct PairApiResponse: Codable, Sendable {
     public let fp: String?
     public let snapshot: WorkspaceSnapshot?
     public let directCredentialsEnc: String?
+    public let capabilities: [String]?
 }
 
 public struct OfflineSyncOuterBundle: Codable, Sendable {
@@ -711,4 +796,5 @@ public struct MobileWsEnvelope: Codable, Sendable {
     public let status: ConnectionStatus?
     public let detail: String?
     public let pending: [SyncedApproval]?
+    public let capabilities: [String]?
 }

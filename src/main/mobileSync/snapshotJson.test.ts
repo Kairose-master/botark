@@ -74,6 +74,17 @@ describe('MobileSnapshotJsonEncoder', () => {
 
     const emptyRooms = makeSnapshot({ rooms: [] })
     expect(encoder.encodeSnapshotEvent(emptyRooms)).toBe(JSON.stringify({ type: 'snapshot', snapshot: emptyRooms }))
+
+    const capabilities = ['room-create-v1']
+    expect(encoder.encodeSnapshotEvent(withRooms, 42, capabilities)).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: withRooms, snapshotRevision: 42, capabilities })
+    )
+    expect(encoder.encodeSnapshotEvent(legacy, undefined, capabilities)).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: legacy, capabilities })
+    )
+    expect(encoder.encodeSnapshotEvent(withRooms, undefined, [])).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: withRooms })
+    )
   })
 
   it('reuses cached fragments for structurally shared sections without serving stale data on replacement', () => {
@@ -120,5 +131,8 @@ describe('MobileSnapshotJsonEncoder', () => {
       approvals: canonical.approvals
     } as MobileWorkspaceSnapshot
     expect(encoder.encodeSnapshotEvent(shuffled)).toBe(JSON.stringify({ type: 'snapshot', snapshot: shuffled }))
+    expect(encoder.encodeSnapshotEvent(shuffled, 7, ['room-create-v1'])).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: shuffled, snapshotRevision: 7, capabilities: ['room-create-v1'] })
+    )
   })
 })

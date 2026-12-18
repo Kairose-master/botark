@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AttachFile
@@ -44,9 +45,13 @@ import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -68,6 +73,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.qybaihe.botark.model.BridgeConnectionState
+import com.qybaihe.botark.model.ConnectionStatus
+import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.SyncedRoom
 import com.qybaihe.botark.model.SyncedRoomMember
 import com.qybaihe.botark.model.SyncedRoomMessage
@@ -81,6 +88,7 @@ import com.qybaihe.botark.ui.theme.ArkMonoFamily
 import com.qybaihe.botark.ui.theme.ArkSansFamily
 import com.qybaihe.botark.ui.theme.LivingPulseDot
 import com.qybaihe.botark.ui.theme.brandColor
+import com.qybaihe.botark.viewmodel.BotArkUiState
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -119,7 +127,8 @@ fun RoomsScreen(
     state: BotArkUiState,
     onOpenRoom: (String) -> Unit,
     onOpenScanner: () -> Unit,
-    onReconnect: () -> Unit
+    onReconnect: () -> Unit,
+    onOpenCreateRoom: () -> Unit
 ) {
     val palette = ArkColors.current
     val rooms = remember(state.snapshot.rooms) {
@@ -165,6 +174,25 @@ fun RoomsScreen(
                     animated = state.connectionState.isBridgeConnected
                 )
                 Spacer(Modifier.weight(1f))
+                if (state.canCreateRooms) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(palette.surface)
+                            .border(0.8.dp, palette.hairline, CircleShape)
+                            .clickable { onOpenCreateRoom() }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "新建协作群",
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                }
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -220,6 +248,32 @@ fun RoomsScreen(
                         fontFamily = ArkSansFamily,
                         color = palette.textSecondary
                     )
+                    if (state.canCreateRooms) {
+                        Spacer(Modifier.height(14.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(palette.ink)
+                                .clickable { onOpenCreateRoom() }
+                                .padding(horizontal = 18.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                tint = palette.onInk,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "新建协作群",
+                                fontSize = 13.sp,
+                                fontFamily = ArkSansFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.onInk
+                            )
+                        }
+                    }
                     if (!state.connectionState.isBridgeConnected && state.pairedDesktop != null) {
                         Spacer(Modifier.height(14.dp))
                         Text(
@@ -1047,4 +1101,363 @@ private fun formatShortTime(ms: Double): String {
         Calendar.getInstance().get(Calendar.DAY_OF_YEAR) == Calendar.getInstance().apply { time = date }.get(Calendar.DAY_OF_YEAR)
     ) "HH:mm" else "MM/dd"
     return SimpleDateFormat(pattern, Locale.getDefault()).format(date)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CreateRoomSheet(
+    state: BotArkUiState,
+    onCreate: (
+        title: String,
+        goal: String,
+        memberIds: List<String>,
+        mode: String,
+        turnLimit: Int,
+        onSuccess: (String) -> Unit,
+        onError: (String) -> Unit
+    ) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = ArkColors.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val eligibleBots = state.eligibleRoomBots
+    val creating = state.creatingRoom
+
+    var title by remember { mutableStateOf("") }
+    var goal by remember { mutableStateOf("") }
+    var selectedIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var mode by remember { mutableStateOf(CreateRoomRequest.MODE_AUTO) }
+    var turnLimit by remember { mutableStateOf(CreateRoomRequest.DEFAULT_TURN_LIMIT) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(eligibleBots.map { it.id }) {
+        val available = eligibleBots.mapTo(hashSetOf()) { it.id }
+        selectedIds = selectedIds.filter { it in available }
+    }
+
+    val selectedNames = selectedIds.mapNotNull { id -> eligibleBots.firstOrNull { it.id == id }?.name }
+    val titlePlaceholder = if (selectedNames.size >= 2) {
+        "群聊名称（默认：${selectedNames.joinToString(" · ")}）"
+    } else {
+        "群聊名称（选填）"
+    }
+    val canSubmit = !creating && selectedIds.size >= CreateRoomRequest.MIN_MEMBERS
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!creating) onDismiss() },
+        sheetState = sheetState,
+        containerColor = palette.canvas
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "新建协作群",
+                    fontSize = 20.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.4).sp,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "在已配对的电脑端创建协作群，立即接续多智能体讨论。",
+                    fontSize = 12.5.sp,
+                    fontFamily = ArkSansFamily,
+                    color = palette.textSecondary
+                )
+            }
+
+            OutlinedTextField(
+                value = title,
+                onValueChange = { title = it },
+                enabled = !creating,
+                singleLine = true,
+                placeholder = { Text(titlePlaceholder, fontFamily = ArkSansFamily, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                shape = RoundedCornerShape(13.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            OutlinedTextField(
+                value = goal,
+                onValueChange = { goal = it },
+                enabled = !creating,
+                minLines = 2,
+                maxLines = 4,
+                placeholder = { Text("任务目标或首条消息（选填，填写后立即开始协作）", fontFamily = ArkSansFamily) },
+                shape = RoundedCornerShape(13.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "选择 ${CreateRoomRequest.MIN_MEMBERS}–${CreateRoomRequest.MAX_MEMBERS} 位成员",
+                        fontSize = 12.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.textSecondary
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        text = "${selectedIds.size} / ${CreateRoomRequest.MAX_MEMBERS}",
+                        fontSize = 11.5.sp,
+                        fontFamily = ArkMonoFamily,
+                        color = palette.textSecondary
+                    )
+                }
+
+                if (eligibleBots.isEmpty()) {
+                    Text(
+                        text = "暂无可用成员，请先在电脑端 BotArk 连接至少两个智能体（Orca Bot 暂仅支持单聊）。",
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        fontFamily = ArkSansFamily,
+                        color = palette.textSecondary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(palette.surface)
+                            .padding(14.dp)
+                    )
+                } else {
+                    eligibleBots.forEach { bot ->
+                        val orderIndex = selectedIds.indexOf(bot.id)
+                        val checked = orderIndex >= 0
+                        val maxReached = !checked && selectedIds.size >= CreateRoomRequest.MAX_MEMBERS
+                        val account = state.snapshot.accounts[bot.activeAccountId]
+                        val subtitle = buildList {
+                            add(bot.platformId.shortLabel)
+                            if (!account?.handle.isNullOrEmpty()) add(account!!.handle)
+                            add(connectionStatusLabel(state.status(bot)))
+                        }.joinToString(" · ")
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(palette.surface)
+                                .border(
+                                    0.9.dp,
+                                    if (checked) palette.accent.copy(alpha = 0.55f) else palette.hairline,
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .clickable(enabled = !creating && !maxReached) {
+                                    errorMessage = null
+                                    selectedIds = if (checked) {
+                                        selectedIds.filterNot { it == bot.id }
+                                    } else {
+                                        selectedIds + bot.id
+                                    }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(bot.platformId.brandColor().copy(alpha = 0.12f))
+                            ) {
+                                PlatformIcon(platform = bot.platformId, size = 22.dp)
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = bot.name,
+                                    fontSize = 13.5.sp,
+                                    fontFamily = ArkSansFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (maxReached) palette.textSecondary else palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = subtitle,
+                                    fontSize = 11.sp,
+                                    fontFamily = ArkSansFamily,
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (checked) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.ink)
+                                ) {
+                                    Text(
+                                        text = "${orderIndex + 1}",
+                                        fontSize = 11.sp,
+                                        fontFamily = ArkSansFamily,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.onInk
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .border(1.2.dp, palette.hairline, CircleShape)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.surface)
+                    .border(0.8.dp, palette.hairline, RoundedCornerShape(14.dp))
+                    .padding(14.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(
+                        CreateRoomRequest.MODE_AUTO to "自动接力",
+                        CreateRoomRequest.MODE_MANUAL to "手动 @"
+                    ).forEach { (value, label) ->
+                        val selected = mode == value
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) palette.ink else palette.subtleFill)
+                                .clickable(enabled = !creating) { mode = value }
+                                .padding(vertical = 9.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.5.sp,
+                                fontFamily = ArkSansFamily,
+                                fontWeight = FontWeight.Medium,
+                                color = if (selected) palette.onInk else palette.textPrimary
+                            )
+                        }
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "轮数上限：$turnLimit 轮",
+                        fontSize = 13.sp,
+                        fontFamily = ArkSansFamily,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.textPrimary
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(palette.subtleFill)
+                            .clickable(enabled = !creating && turnLimit > CreateRoomRequest.MIN_TURN_LIMIT) {
+                                turnLimit = (turnLimit - 1).coerceAtLeast(CreateRoomRequest.MIN_TURN_LIMIT)
+                            }
+                    ) {
+                        Text("−", fontSize = 16.sp, fontFamily = ArkSansFamily, color = palette.textPrimary)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(palette.subtleFill)
+                            .clickable(enabled = !creating && turnLimit < CreateRoomRequest.MAX_TURN_LIMIT) {
+                                turnLimit = (turnLimit + 1).coerceAtMost(CreateRoomRequest.MAX_TURN_LIMIT)
+                            }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "增加轮数",
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+            }
+
+            errorMessage?.takeIf { it.isNotEmpty() }?.let { message ->
+                Text(
+                    text = message,
+                    fontSize = 12.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.rose
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(CircleShape)
+                    .background(if (canSubmit) palette.ink else palette.subtleFill)
+                    .clickable(enabled = canSubmit) {
+                        errorMessage = null
+                        onCreate(
+                            title,
+                            goal,
+                            selectedIds,
+                            mode,
+                            turnLimit,
+                            { _ -> },
+                            { message -> errorMessage = message }
+                        )
+                    }
+            ) {
+                if (creating) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = if (canSubmit) palette.onInk else palette.textSecondary
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Groups,
+                        contentDescription = null,
+                        tint = if (canSubmit) palette.onInk else palette.textSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (creating) "创建中…" else "创建协作群",
+                    fontSize = 14.5.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (canSubmit) palette.onInk else palette.textSecondary
+                )
+            }
+        }
+    }
+}
+
+private fun connectionStatusLabel(status: ConnectionStatus): String = when (status) {
+    ConnectionStatus.ONLINE -> "在线"
+    ConnectionStatus.BUSY -> "运行中"
+    ConnectionStatus.ATTENTION -> "待审批"
+    ConnectionStatus.OFFLINE -> "离线"
+    ConnectionStatus.ERROR -> "异常"
 }

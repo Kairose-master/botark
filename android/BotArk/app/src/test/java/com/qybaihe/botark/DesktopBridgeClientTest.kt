@@ -1,5 +1,6 @@
 package com.qybaihe.botark
 
+import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.PairedDesktopInfo
 import com.qybaihe.botark.model.PlatformId
@@ -23,21 +24,25 @@ import org.junit.Test
 
 class DesktopBridgeClientTest {
     @Test
-    fun advertisesOrcaPlatformCapability() {
-        // The desktop only syncs Orca entries to clients advertising this cap.
-        assertEquals("caps=orca-platform-v1", DesktopBridgeClient.CAPS_QUERY)
+    fun advertisesOrcaPlatformAndRoomCreateCapabilities() {
+        // The desktop only syncs Orca entries and advertises room creation to capable clients.
+        assertEquals("caps=orca-platform-v1,room-create-v1", DesktopBridgeClient.CAPS_QUERY)
         val bridge = bridgeResponding { 200 }
         assertEquals(
-            "http://127.0.0.1:19472/api/mobile/v1/pair?caps=orca-platform-v1",
+            "http://127.0.0.1:19472/api/mobile/v1/pair?caps=orca-platform-v1,room-create-v1",
             bridge.pairUrl("127.0.0.1", 19472)
         )
         assertEquals(
-            "http://127.0.0.1:19472/api/mobile/v1/snapshot?caps=orca-platform-v1",
+            "http://127.0.0.1:19472/api/mobile/v1/snapshot?caps=orca-platform-v1,room-create-v1",
             bridge.snapshotUrl(desktop)
         )
         assertEquals(
-            "ws://127.0.0.1:19472/api/mobile/v1/ws?token=test-token&caps=orca-platform-v1",
+            "ws://127.0.0.1:19472/api/mobile/v1/ws?token=test-token&caps=orca-platform-v1,room-create-v1",
             bridge.webSocketUrl(desktop)
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms",
+            bridge.createRoomUrl(desktop)
         )
     }
 
@@ -118,7 +123,104 @@ class DesktopBridgeClientTest {
         assertTrue(sessionError.message.orEmpty().contains("HTTP 503"))
     }
 
-    private fun bridgeResponding(status: (Request) -> Int) = DesktopBridgeClient(
+    @Test
+    fun postsCreateRoomRequestAndHandlesStructuredResponses() {
+        val createdBridge = bridgeResponding(
+            status = { request -> if (request.url.encodedPath == "/api/mobile/v1/rooms") 201 else 404 },
+            responseBody = {
+                """{"ok":true,"roomId":"room_new_1","room":{"id":"room_new_1","title":"发布互审","mode":"manual","turnLimit":6}}"""
+            }
+        )
+        val created = runBlocking {
+            createdBridge.createRoom(
+                desktop,
+                CreateRoomRequest(
+                    memberIds = listOf("bot_grok", "bot_muse"),
+                    clientRequestId = "and_roomcreate_1",
+                    mode = "manual",
+                    turnLimit = 6,
+                    title = "发布互审",
+                    goal = "请审阅发布方案"
+                )
+            )
+        }
+        assertEquals("room_new_1", created.roomId)
+        assertEquals("发布互审", created.room?.title)
+        val sent = commands.last()
+        assertEquals("POST", sent.method)
+        assertEquals("Bearer test-token", sent.header("Authorization"))
+        assertEquals(
+            JsonObject(
+                mapOf(
+                    "memberIds" to JsonArray(listOf(JsonPrimitive("bot_grok"), JsonPrimitive("bot_muse"))),
+                    "clientRequestId" to JsonPrimitive("and_roomcreate_1"),
+                    "mode" to JsonPrimitive("manual"),
+                    "turnLimit" to JsonPrimitive(6),
+                    "title" to JsonPrimitive("发布互审"),
+                    "goal" to JsonPrimitive("请审阅发布方案")
+                )
+            ),
+            Json.parseToJsonElement(bodyOf(sent))
+        )
+
+        val minimalBridge = bridgeResponding(
+            status = { 201 },
+            responseBody = { """{"ok":true,"roomId":"room_min"}""" }
+        )
+        runBlocking {
+            minimalBridge.createRoom(
+                desktop,
+                CreateRoomRequest(
+                    memberIds = listOf("bot_grok", "bot_muse"),
+                    clientRequestId = "and_roomcreate_2",
+                    mode = "auto",
+                    turnLimit = 8
+                )
+            )
+        }
+        val minimalBody = Json.parseToJsonElement(bodyOf(commands.last())) as JsonObject
+        assertTrue("title" !in minimalBody && "goal" !in minimalBody)
+
+        val rejectedBridge = bridgeResponding(
+            status = { 400 },
+            responseBody = { """{"ok":false,"code":"ineligible_bot","message":"Orcy is not eligible"}""" }
+        )
+        val rejected = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking {
+                rejectedBridge.createRoom(
+                    desktop,
+                    CreateRoomRequest(
+                        memberIds = listOf("bot_orca", "bot_muse"),
+                        clientRequestId = "and_roomcreate_3",
+                        mode = "auto",
+                        turnLimit = 8
+                    )
+                )
+            }
+        }
+        assertEquals("Orcy is not eligible", rejected.message)
+
+        val unauthorizedBridge = bridgeResponding(status = { 401 })
+        val unauthorized = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking {
+                unauthorizedBridge.createRoom(
+                    desktop,
+                    CreateRoomRequest(
+                        memberIds = listOf("bot_grok", "bot_muse"),
+                        clientRequestId = "and_roomcreate_4",
+                        mode = "auto",
+                        turnLimit = 8
+                    )
+                )
+            }
+        }
+        assertTrue(unauthorized.unauthorized)
+    }
+
+    private fun bridgeResponding(
+        status: (Request) -> Int,
+        responseBody: (Request) -> String = { "" }
+    ) = DesktopBridgeClient(
         OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             commands.add(request)
@@ -127,7 +229,7 @@ class DesktopBridgeClientTest {
                 .protocol(Protocol.HTTP_1_1)
                 .code(status(request))
                 .message("Test response")
-                .body("".toResponseBody())
+                .body(responseBody(request).toResponseBody())
                 .build()
         }.build()
     )

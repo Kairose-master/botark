@@ -1,7 +1,16 @@
 package com.qybaihe.botark
 
+import com.qybaihe.botark.model.BridgeConnectionState
+import com.qybaihe.botark.model.ConnectionStatus
+import com.qybaihe.botark.model.CreateRoomApiResponse
+import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.MOBILE_CAP_ROOM_CREATE
+import com.qybaihe.botark.model.MobileWsEnvelope
+import com.qybaihe.botark.model.PairApiResponse
+import com.qybaihe.botark.model.PairedDesktopInfo
 import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PlatformId
+import com.qybaihe.botark.model.SyncedAccount
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.SyncedRoom
@@ -12,11 +21,14 @@ import com.qybaihe.botark.service.DirectHermesClient
 import com.qybaihe.botark.service.HermesSseParser
 import com.qybaihe.botark.service.SyncCrypto
 import com.qybaihe.botark.ui.screens.RoomMentionAutocomplete
+import com.qybaihe.botark.viewmodel.BotArkUiState
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SyncProtocolTest {
@@ -215,5 +227,87 @@ class SyncProtocolTest {
         assertEquals("gr", RoomMentionAutocomplete.activeQuery("请 @gr"))
         assertEquals(listOf("b1"), RoomMentionAutocomplete.matchingMembers("gr", members).map { it.botId })
         assertEquals("请 @Grok 研究员 ", RoomMentionAutocomplete.insertMention(members[0], "请 @gr"))
+    }
+
+    @Test
+    fun decodesRoomCreateCapabilitiesAndToleratesLegacyPayloads() {
+        val json = Json { ignoreUnknownKeys = true }
+        val legacyPair = json.decodeFromString<PairApiResponse>(
+            """{"ok":true,"deviceId":"and_1","deviceToken":"tok","hostName":"Old Mac"}"""
+        )
+        assertNull(legacyPair.capabilities)
+        val updatedPair = json.decodeFromString<PairApiResponse>(
+            """{"ok":true,"deviceId":"and_1","deviceToken":"tok","capabilities":["room-create-v1"]}"""
+        )
+        assertEquals(listOf("room-create-v1"), updatedPair.capabilities)
+
+        val legacyWs = json.decodeFromString<MobileWsEnvelope>("""{"type":"snapshot"}""")
+        assertNull(legacyWs.capabilities)
+        val updatedWs = json.decodeFromString<MobileWsEnvelope>(
+            """{"type":"snapshot","capabilities":["room-create-v1"]}"""
+        )
+        assertEquals(listOf("room-create-v1"), updatedWs.capabilities)
+
+        val legacyDesktop = json.decodeFromString<PairedDesktopInfo>(
+            """{"deviceId":"and_1","deviceToken":"tok","hostName":"Mac","activeHost":"127.0.0.1","candidateHosts":["127.0.0.1"],"port":19472,"fingerprint":"AA","pairedAtMs":1.0}"""
+        )
+        assertNull(legacyDesktop.serverCapabilities)
+
+        val error = json.decodeFromString<CreateRoomApiResponse>(
+            """{"ok":false,"code":"bot_offline","message":"Muse is not connected on the desktop"}"""
+        )
+        assertFalse(error.ok)
+        assertNull(error.roomId)
+        assertEquals("bot_offline", error.code)
+    }
+
+    @Test
+    fun roomEligibilityAndValidationFollowDesktopRules() {
+        PlatformId.entries.forEach { platform ->
+            assertEquals(platform != PlatformId.ORCA, platform.supportsCollabRooms)
+        }
+
+        val snapshot = WorkspaceSnapshot(
+            bots = listOf(
+                SyncedBot("bot_grok", PlatformId.GROK, "Grok", activeAccountId = "acc_grok"),
+                SyncedBot("bot_muse", PlatformId.META_MUSE, "Muse", activeAccountId = "acc_muse"),
+                SyncedBot("bot_orca", PlatformId.ORCA, "Orcy", activeAccountId = "acc_orca"),
+                SyncedBot("bot_hark", PlatformId.HARK, "Hark Offline", activeAccountId = "acc_hark"),
+                SyncedBot("bot_and_local", PlatformId.GROK, "Local Web", activeAccountId = "acc_grok", standaloneUrl = "https://grok.com")
+            ),
+            accounts = mapOf(
+                "acc_grok" to SyncedAccount("acc_grok", PlatformId.GROK, status = ConnectionStatus.ONLINE),
+                "acc_muse" to SyncedAccount("acc_muse", PlatformId.META_MUSE, status = ConnectionStatus.BUSY),
+                "acc_orca" to SyncedAccount("acc_orca", PlatformId.ORCA, status = ConnectionStatus.ONLINE),
+                "acc_hark" to SyncedAccount("acc_hark", PlatformId.HARK, status = ConnectionStatus.OFFLINE)
+            )
+        )
+        val connectedState = BotArkUiState(
+            snapshot = snapshot,
+            connectionState = BridgeConnectionState.Connected("Mac", "127.0.0.1"),
+            desktopCapabilities = setOf(MOBILE_CAP_ROOM_CREATE)
+        )
+        assertTrue(connectedState.canCreateRooms)
+        assertEquals(listOf("bot_grok", "bot_muse"), connectedState.eligibleRoomBots.map { it.id })
+        assertFalse(connectedState.copy(desktopCapabilities = emptySet()).canCreateRooms)
+        assertFalse(
+            connectedState.copy(connectionState = BridgeConnectionState.Offline("Mac")).canCreateRooms
+        )
+
+        val hermesBot = SyncedBot("bot_hermes", PlatformId.HERMES, "Phone Hermes", activeAccountId = "acc_hermes")
+        val withDirectCred = connectedState.copy(
+            snapshot = snapshot.copy(bots = listOf(hermesBot)),
+            directHermesCredentials = listOf(DirectHermesCredential(accountId = "acc_hermes", baseUrl = "http://127.0.0.1:8642"))
+        )
+        assertTrue(withDirectCred.eligibleRoomBots.isEmpty())
+
+        assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1"), 8))
+        assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1", "b2", "b3", "b4", "b5", "b6", "b7"), 8))
+        assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1", "b1"), 8))
+        assertNotNull(BotArkUiState.validateRoomCreation("a".repeat(121), "", listOf("b1", "b2"), 8))
+        assertNotNull(BotArkUiState.validateRoomCreation("", "g".repeat(8001), listOf("b1", "b2"), 8))
+        assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1", "b2"), 0))
+        assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1", "b2"), 25))
+        assertNull(BotArkUiState.validateRoomCreation("评审", "开始", listOf("b1", "b2"), 8))
     }
 }

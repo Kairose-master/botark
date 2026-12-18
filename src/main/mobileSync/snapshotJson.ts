@@ -75,13 +75,20 @@ export class MobileSnapshotJsonEncoder {
     return true
   }
 
-  encodeSnapshotEvent(snapshot: MobileWorkspaceSnapshot, snapshotRevision?: number): string {
+  encodeSnapshotEvent(
+    snapshot: MobileWorkspaceSnapshot,
+    snapshotRevision?: number,
+    capabilities?: readonly string[]
+  ): string {
+    const capabilitySuffix =
+      capabilities && capabilities.length > 0 ? `,"capabilities":${JSON.stringify(capabilities)}` : ''
     if (!this.canFastPath(snapshot)) {
-      return JSON.stringify(
-        snapshotRevision !== undefined
-          ? { type: 'snapshot', snapshot, snapshotRevision }
-          : { type: 'snapshot', snapshot }
-      )
+      return JSON.stringify({
+        type: 'snapshot',
+        snapshot,
+        ...(snapshotRevision !== undefined ? { snapshotRevision } : {}),
+        ...(capabilities && capabilities.length > 0 ? { capabilities } : {})
+      })
     }
 
     if (this.selectedBotIdRef !== snapshot.selectedBotId) {
@@ -134,7 +141,7 @@ export class MobileSnapshotJsonEncoder {
       `{"type":"snapshot","snapshot":{"version":1,"updatedAtMs":${snapshot.updatedAtMs},` +
       `"hostName":${JSON.stringify(snapshot.hostName)},"selectedBotId":${this.selectedBotIdJson},` +
       `"groups":${this.groupsJson},"bots":${this.botsJson},"accounts":${this.accountsJson},` +
-      `"messages":{${messageParts.join(',')}},"approvals":${this.approvalsJson}${roomsPart}}${revisionPart}}`
+      `"messages":{${messageParts.join(',')}},"approvals":${this.approvalsJson}${roomsPart}}${revisionPart}${capabilitySuffix}}`
     )
   }
 }

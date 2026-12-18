@@ -8,6 +8,8 @@ import {
   buildPairingUri,
   parsePairingUri,
   type MobileRelayCommand,
+  type MobileRoomCreateCommand,
+  type MobileRoomCreateResult,
   type MobileRoomSendCommand,
   type MobileSendCommand,
   type MobileSendResult,
@@ -764,6 +766,189 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
     ])
     expect(JSON.stringify(snap)).not.toContain('"orca"')
     expect(JSON.stringify(snap)).not.toContain('acc_orca')
+  })
+
+  it('creates collaboration rooms only for authenticated devices with strict validation and idempotent retries', async () => {
+    const calls: MobileRoomCreateCommand[] = []
+    const createdRoom: NonNullable<MobileWorkspaceSnapshot['rooms']>[number] = {
+      id: 'room_created_1',
+      title: '发布互审',
+      mode: 'manual',
+      goal: '请审阅方案',
+      isFinal: false,
+      running: true,
+      turnLimit: 6,
+      taskCounts: { open: 1, working: 0, done: 0, failed: 0, total: 1 },
+      members: [],
+      tasks: [],
+      messages: [],
+      updatedAtMs: 1
+    }
+    const onCreateRoom = vi.fn(async (cmd: MobileRoomCreateCommand): Promise<MobileRoomCreateResult> => {
+      calls.push(cmd)
+      if (cmd.memberIds.includes('bot_orca')) {
+        return { ok: false, status: 400, code: 'ineligible_bot', message: 'Orcy is not eligible for collaboration rooms' }
+      }
+      if (cmd.memberIds.includes('bot_missing')) {
+        return { ok: false, status: 404, code: 'unknown_bot', message: 'Bot "bot_missing" was not found on the desktop' }
+      }
+      if (cmd.memberIds.includes('bot_offline')) {
+        return { ok: false, status: 409, code: 'bot_offline', message: 'Muse is not connected on the desktop' }
+      }
+      return { ok: true, roomId: 'room_created_1', room: createdRoom }
+    })
+    const server = new MobileSyncServer({ defaultPort: 0, onCreateRoom })
+    try {
+      const { base, deviceToken } = await pairTestDevice(server)
+      const post = (body: unknown, token = deviceToken) =>
+        fetch(`${base}/api/mobile/v1/rooms`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: typeof body === 'string' ? body : JSON.stringify(body)
+        })
+
+      expect((await post({ memberIds: ['bot_1', 'bot_2'] }, '')).status).toBe(401)
+      expect((await post({ memberIds: ['bot_1', 'bot_2'] }, 'wrong-token')).status).toBe(401)
+
+      const invalidCases: Array<[unknown, string]> = [
+        ['{not-json', 'invalid_request'],
+        [{}, 'invalid_request'],
+        [{ memberIds: ['bot_1'] }, 'invalid_member_count'],
+        [{ memberIds: ['b1', 'b2', 'b3', 'b4', 'b5', 'b6', 'b7'] }, 'invalid_member_count'],
+        [{ memberIds: ['bot_1', 'bot_1'] }, 'invalid_request'],
+        [{ memberIds: ['bot_1', 'bot_2'], mode: 'coordinator' }, 'invalid_request'],
+        [{ memberIds: ['bot_1', 'bot_2'], turnLimit: 0 }, 'invalid_request'],
+        [{ memberIds: ['bot_1', 'bot_2'], turnLimit: 25 }, 'invalid_request'],
+        [{ memberIds: ['bot_1', 'bot_2'], turnLimit: 2.5 }, 'invalid_request'],
+        [{ memberIds: ['bot_1', 'bot_2'], title: 'x'.repeat(121) }, 'invalid_request'],
+        [{ memberIds: ['bot_1', 'bot_2'], goal: 'g'.repeat(8_001) }, 'invalid_request'],
+        [{ memberIds: ['bot_1', 'bot_2'], clientRequestId: 'bad id' }, 'invalid_request']
+      ]
+      for (const [payload, code] of invalidCases) {
+        const res = await post(payload)
+        expect(res.status).toBe(400)
+        expect(await res.json()).toMatchObject({ ok: false, code })
+      }
+      expect(calls).toHaveLength(0)
+
+      const ineligible = await post({ memberIds: ['bot_orca', 'bot_1'] })
+      expect(ineligible.status).toBe(400)
+      expect(await ineligible.json()).toMatchObject({ ok: false, code: 'ineligible_bot' })
+      expect((await post({ memberIds: ['bot_missing', 'bot_1'] })).status).toBe(404)
+      expect((await post({ memberIds: ['bot_offline', 'bot_1'] })).status).toBe(409)
+
+      const payload = {
+        title: '  发布互审  ',
+        goal: '  请审阅方案  ',
+        memberIds: ['bot_grok', 'bot_muse'],
+        mode: 'manual',
+        turnLimit: 6,
+        clientRequestId: 'ios_roomcreate_1'
+      }
+      const created = await post(payload)
+      expect(created.status).toBe(201)
+      expect(await created.json()).toEqual({ ok: true, roomId: 'room_created_1', room: createdRoom })
+      expect(calls.at(-1)).toEqual({
+        title: '发布互审',
+        goal: '请审阅方案',
+        memberIds: ['bot_grok', 'bot_muse'],
+        mode: 'manual',
+        turnLimit: 6,
+        clientRequestId: 'ios_roomcreate_1'
+      })
+      const callCount = calls.length
+
+      const retry = await post(payload)
+      expect(retry.status).toBe(201)
+      expect(await retry.json()).toEqual({ ok: true, roomId: 'room_created_1' })
+      expect(calls).toHaveLength(callCount)
+
+      const conflict = await post({ ...payload, title: 'Changed title' })
+      expect(conflict.status).toBe(409)
+      expect(await conflict.json()).toMatchObject({ ok: false, code: 'duplicate_request' })
+      expect(calls).toHaveLength(callCount)
+    } finally {
+      await server.stop()
+    }
+
+    const noRenderer = new MobileSyncServer({ defaultPort: 0 })
+    try {
+      const { base, deviceToken } = await pairTestDevice(noRenderer)
+      const unavailable = await fetch(`${base}/api/mobile/v1/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${deviceToken}` },
+        body: JSON.stringify({ memberIds: ['bot_1', 'bot_2'] })
+      })
+      expect(unavailable.status).toBe(503)
+      expect(await unavailable.json()).toMatchObject({ ok: false, code: 'unavailable' })
+    } finally {
+      await noRenderer.stop()
+    }
+  })
+
+  it('advertises room-create-v1 capabilities only to clients that negotiate room-create-v1', async () => {
+    const server = new MobileSyncServer({ defaultPort: 0 })
+    const sockets: WebSocket[] = []
+    try {
+      const { port } = await server.start()
+      const base = `http://127.0.0.1:${port}`
+      server.updateSnapshot({
+        version: 1, updatedAtMs: 1, hostName: 'Test', selectedBotId: null,
+        groups: [], bots: [], accounts: {}, messages: {}, approvals: {}, rooms: []
+      }, true, { epoch: 'epoch-caps', revision: 1 })
+
+      const ping = await fetch(`${base}/api/mobile/v1/ping`).then((r) => r.json() as Promise<Record<string, unknown>>)
+      expect(ping['capabilities']).toEqual(['room-create-v1'])
+
+      const pair = async (caps?: string) => {
+        const token = parsePairingUri(server.getState().pairUri!)?.token
+        const response = await fetch(`${base}/api/mobile/v1/pair${caps ? `?caps=${caps}` : ''}`, {
+          method: 'POST', body: JSON.stringify({ pairToken: token })
+        })
+        expect(response.status).toBe(200)
+        return await response.json() as { deviceToken: string; capabilities?: string[] }
+      }
+      const legacyPair = await pair('orca-platform-v1')
+      expect('capabilities' in legacyPair).toBe(false)
+      const capablePair = await pair('orca-platform-v1,room-create-v1')
+      expect(capablePair.capabilities).toEqual(['room-create-v1'])
+
+      const getSnapshot = async (caps?: string) => {
+        const response = await fetch(`${base}/api/mobile/v1/snapshot${caps ? `?caps=${caps}` : ''}`, {
+          headers: { Authorization: `Bearer ${legacyPair.deviceToken}` }
+        })
+        expect(response.status).toBe(200)
+        return await response.json() as { capabilities?: string[] }
+      }
+      expect('capabilities' in await getSnapshot('orca-platform-v1')).toBe(false)
+      expect((await getSnapshot('orca-platform-v1,room-create-v1')).capabilities).toEqual(['room-create-v1'])
+
+      const firstFrame = (caps?: string) => new Promise<Record<string, unknown>>((resolve, reject) => {
+        const ws = new WebSocket(
+          `${base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${legacyPair.deviceToken}${caps ? `&caps=${caps}` : ''}`
+        )
+        sockets.push(ws)
+        ws.once('error', reject)
+        ws.once('message', (raw) => resolve(JSON.parse(String(raw)) as Record<string, unknown>))
+      })
+      const legacyWs = await firstFrame('orca-platform-v1')
+      expect('capabilities' in legacyWs).toBe(false)
+      const capableWs = await firstFrame('orca-platform-v1,room-create-v1')
+      expect(capableWs['capabilities']).toEqual(['room-create-v1'])
+
+      const upgradedFrames: Array<Record<string, unknown>> = []
+      const upgrading = new WebSocket(`${base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${legacyPair.deviceToken}`)
+      sockets.push(upgrading)
+      upgrading.on('message', (raw) => upgradedFrames.push(JSON.parse(String(raw)) as Record<string, unknown>))
+      await vi.waitFor(() => expect(upgradedFrames).toHaveLength(1))
+      expect('capabilities' in upgradedFrames[0]!).toBe(false)
+      upgrading.send(JSON.stringify({ type: 'hello', capabilities: ['room-create-v1'] }))
+      await vi.waitFor(() => expect(upgradedFrames).toHaveLength(2))
+      expect(upgradedFrames[1]?.['capabilities']).toEqual(['room-create-v1'])
+    } finally {
+      for (const ws of sockets) ws.terminate()
+      await server.stop()
+    }
   })
 })
 

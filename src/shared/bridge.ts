@@ -92,6 +92,8 @@ import type {
 import type {
   MobileBridgeLiveEvent,
   MobileRelayCommand,
+  MobileRoomCreateCommand,
+  MobileRoomCreateResult,
   MobileRoomSendCommand,
   MobileSendCommand,
   MobileSendResult,
@@ -326,6 +328,7 @@ export interface MobileSyncBridge {
   onCommand(listener: (command: MobileRelayCommand) => void): () => void
   onSendCommand(listener: (command: MobileSendCommand) => MobileSendResult): () => void
   onSendRoomCommand(listener: (command: MobileRoomSendCommand) => MobileSendResult): () => void
+  onCreateRoomCommand?(listener: (command: MobileRoomCreateCommand) => MobileRoomCreateResult): () => void
 }
 
 export interface VaultBridge {

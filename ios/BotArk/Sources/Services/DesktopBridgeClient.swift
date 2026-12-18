@@ -27,7 +27,10 @@ public actor DesktopBridgeClient {
     /// accounts, and room members, so the desktop may include them in
     /// snapshots. Builds without the capability must never receive them
     /// (their closed PlatformId enum would fail snapshot decoding).
-    static let syncCapabilities = "orca-platform-v1"
+    /// `room-create-v1`: this build can create collaboration rooms on a desktop
+    /// that echoes the same capability back in `/pair`, `/snapshot`, and WS snapshots.
+    static let syncCapabilities = "orca-platform-v1,room-create-v1"
+    public static let roomCreateCapability = "room-create-v1"
 
     private let session: URLSession
     private var wsTask: URLSessionWebSocketTask?
@@ -124,12 +127,19 @@ public actor DesktopBridgeClient {
             candidateHosts: payload.hosts,
             port: payload.port,
             fingerprint: decoded.fp ?? payload.fp,
-            pairedAtMs: Date().timeIntervalSince1970 * 1000
+            pairedAtMs: Date().timeIntervalSince1970 * 1000,
+            serverCapabilities: decoded.capabilities
         )
         return (info, decoded.snapshot ?? .empty, directCreds)
     }
 
     public func fetchSnapshot(desktop: PairedDesktopInfo) async throws -> WorkspaceSnapshot {
+        try await fetchSnapshotState(desktop: desktop).snapshot
+    }
+
+    public func fetchSnapshotState(
+        desktop: PairedDesktopInfo
+    ) async throws -> (snapshot: WorkspaceSnapshot, capabilities: [String]) {
         guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/snapshot?caps=\(Self.syncCapabilities)") else {
             throw DesktopBridgeError.invalidResponse("Invalid URL")
         }
@@ -143,8 +153,9 @@ public actor DesktopBridgeClient {
         guard http.statusCode == 200 else {
             throw DesktopBridgeError.serverError(String.localizedStringWithFormat(String(localized: "Snapshot sync failed (HTTP %lld)"), http.statusCode))
         }
-        struct Wrapper: Decodable { let ok: Bool; let snapshot: WorkspaceSnapshot }
-        return try JSONDecoder().decode(Wrapper.self, from: data).snapshot
+        struct Wrapper: Decodable { let ok: Bool; let snapshot: WorkspaceSnapshot; let capabilities: [String]? }
+        let decoded = try JSONDecoder().decode(Wrapper.self, from: data)
+        return (decoded.snapshot, decoded.capabilities ?? [])
     }
 
     public func sendMessage(
@@ -233,6 +244,32 @@ public actor DesktopBridgeClient {
             throw DesktopBridgeError.serverError(payload?.message ?? String.localizedStringWithFormat(String(localized: "Sending failed (HTTP %lld)"), http.statusCode))
         }
         return payload?.messageId
+    }
+
+    public func createRoom(
+        desktop: PairedDesktopInfo,
+        request requestBody: CreateRoomRequest
+    ) async throws -> CreateRoomApiResponse {
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/rooms") else {
+            throw DesktopBridgeError.invalidResponse("Invalid URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONEncoder().encode(requestBody)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw DesktopBridgeError.invalidResponse("No status") }
+        if http.statusCode == 401 { throw DesktopBridgeError.unauthorized }
+        let payload = try? JSONDecoder().decode(CreateRoomApiResponse.self, from: data)
+        guard (200..<300).contains(http.statusCode),
+              let payload, payload.ok,
+              let roomId = payload.roomId, !roomId.isEmpty else {
+            throw DesktopBridgeError.serverError(
+                payload?.message ?? String.localizedStringWithFormat(String(localized: "Creating room failed (HTTP %lld)"), http.statusCode)
+            )
+        }
+        return payload
     }
 
     public func stopRoom(desktop: PairedDesktopInfo, roomId: String) async {

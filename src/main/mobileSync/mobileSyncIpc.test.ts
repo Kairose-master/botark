@@ -124,3 +124,33 @@ it('uses one renderer response for simultaneous socket and HTTP snapshot request
     socket.terminate()
   }
 })
+
+it('relays mobile room creation to the renderer window and returns structured results', async () => {
+  const state = await fixture.handle.get(MOBILE_SYNC_CHANNELS.start)!() as MobileSyncStateView
+  const base = `http://127.0.0.1:${state.port}/api/mobile/v1`
+  const paired = await fetch(`${base}/pair`, {
+    method: 'POST', body: JSON.stringify({ pairToken: parsePairingUri(state.pairUri!)?.token })
+  }).then((res) => res.json() as Promise<{ deviceToken: string }>)
+  const create = () => fetch(`${base}/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${paired.deviceToken}` },
+    body: JSON.stringify({ title: 'From phone', memberIds: ['bot_1', 'bot_2'], clientRequestId: 'req_ipc_1' })
+  })
+
+  expect((await create()).status).toBe(503)
+
+  const renderer = new Renderer()
+  fixture.windows = [{ isDestroyed: () => false, webContents: renderer }]
+  renderer.on(MOBILE_SYNC_CHANNELS.createRoomCommand, (requestId: string, command: unknown) => {
+    expect(command).toEqual({ title: 'From phone', memberIds: ['bot_1', 'bot_2'], clientRequestId: 'req_ipc_1' })
+    fixture.on.get(MOBILE_SYNC_CHANNELS.createRoomCommandResult)!({ sender: new Renderer() }, requestId, {
+      ok: false, status: 400, code: 'invalid_request', message: 'wrong renderer'
+    })
+    fixture.on.get(MOBILE_SYNC_CHANNELS.createRoomCommandResult)!({ sender: renderer }, requestId, {
+      ok: true, roomId: 'room_ipc_1'
+    })
+  })
+  const created = await create()
+  expect(created.status).toBe(201)
+  expect(await created.json()).toEqual({ ok: true, roomId: 'room_ipc_1' })
+})

@@ -2,8 +2,12 @@ import { describe, expect, it } from 'vitest'
 import {
   applyMobileSnapshotPatch,
   diffMobileSnapshots,
+  MOBILE_ROOM_GOAL_MAX_CHARS,
+  MOBILE_ROOM_TITLE_MAX_CHARS,
   MOBILE_SYNC_ORCA_PLATFORM_CAPABILITY,
+  MOBILE_SYNC_ROOM_CREATE_CAPABILITY,
   stripOrcaFromMobileSnapshot,
+  validateMobileRoomCreateInput,
   type MobileWorkspaceSnapshot,
   type MobileWorkspaceSnapshotPatch
 } from './mobileSync'
@@ -298,5 +302,78 @@ describe('stripOrcaFromMobileSnapshot', () => {
     expect(filtered.selectedBotId).toBe('bot_1')
     expect(filtered.rooms).toBeUndefined()
     expect('rooms' in filtered).toBe(false)
+  })
+})
+
+describe('validateMobileRoomCreateInput', () => {
+  it('advertises the room-create-v1 capability name', () => {
+    expect(MOBILE_SYNC_ROOM_CREATE_CAPABILITY).toBe('room-create-v1')
+  })
+
+  it('accepts minimal and full room creation payloads and trims optional text', () => {
+    const minimal = validateMobileRoomCreateInput({ memberIds: ['bot_1', 'bot_2'] })
+    expect(minimal).toEqual({ ok: true, command: { memberIds: ['bot_1', 'bot_2'] } })
+
+    const full = validateMobileRoomCreateInput({
+      title: '  发布互审  ',
+      goal: '  请审阅发布方案\n',
+      memberIds: ['bot_1', 'bot_2', 'bot_3'],
+      mode: 'manual',
+      turnLimit: 6,
+      clientRequestId: 'ios_roomcreate_abc-123'
+    })
+    expect(full).toEqual({
+      ok: true,
+      command: {
+        title: '发布互审',
+        goal: '请审阅发布方案',
+        memberIds: ['bot_1', 'bot_2', 'bot_3'],
+        mode: 'manual',
+        turnLimit: 6,
+        clientRequestId: 'ios_roomcreate_abc-123'
+      }
+    })
+  })
+
+  it('enforces member count, uniqueness, bot ID shape, text limits, mode, turn limit and request ID', () => {
+    expect(validateMobileRoomCreateInput(null)).toMatchObject({ ok: false, code: 'invalid_request' })
+    expect(validateMobileRoomCreateInput([])).toMatchObject({ ok: false, code: 'invalid_request' })
+    expect(validateMobileRoomCreateInput({})).toMatchObject({ ok: false, code: 'invalid_request' })
+    expect(validateMobileRoomCreateInput({ memberIds: 'bot_1' })).toMatchObject({ ok: false, code: 'invalid_request' })
+    expect(validateMobileRoomCreateInput({ memberIds: ['bot_1'] })).toMatchObject({ ok: false, code: 'invalid_member_count' })
+    expect(validateMobileRoomCreateInput({ memberIds: ['b1', 'b2', 'b3', 'b4', 'b5', 'b6', 'b7'] }))
+      .toMatchObject({ ok: false, code: 'invalid_member_count' })
+    expect(validateMobileRoomCreateInput({ memberIds: ['bot_1', 'bot_1'] }))
+      .toMatchObject({ ok: false, code: 'invalid_request' })
+    expect(validateMobileRoomCreateInput({ memberIds: ['bot_1', 2] }))
+      .toMatchObject({ ok: false, code: 'invalid_request' })
+    expect(validateMobileRoomCreateInput({ memberIds: ['bot_1', ' bot_2'] }))
+      .toMatchObject({ ok: false, code: 'invalid_request' })
+    expect(validateMobileRoomCreateInput({ memberIds: ['bot_1', ''] }))
+      .toMatchObject({ ok: false, code: 'invalid_request' })
+
+    expect(validateMobileRoomCreateInput({
+      memberIds: ['b1', 'b2'],
+      title: '标'.repeat(MOBILE_ROOM_TITLE_MAX_CHARS + 1)
+    })).toMatchObject({ ok: false, code: 'invalid_request' })
+    expect(validateMobileRoomCreateInput({
+      memberIds: ['b1', 'b2'],
+      goal: 'g'.repeat(MOBILE_ROOM_GOAL_MAX_CHARS + 1)
+    })).toMatchObject({ ok: false, code: 'invalid_request' })
+    expect(validateMobileRoomCreateInput({ memberIds: ['b1', 'b2'], title: 42 }))
+      .toMatchObject({ ok: false, code: 'invalid_request' })
+    expect(validateMobileRoomCreateInput({ memberIds: ['b1', 'b2'], goal: null }))
+      .toMatchObject({ ok: false, code: 'invalid_request' })
+
+    expect(validateMobileRoomCreateInput({ memberIds: ['b1', 'b2'], mode: 'coordinator' }))
+      .toMatchObject({ ok: false, code: 'invalid_request' })
+    for (const turnLimit of [0, 25, 1.5, Number.NaN, '8']) {
+      expect(validateMobileRoomCreateInput({ memberIds: ['b1', 'b2'], turnLimit }))
+        .toMatchObject({ ok: false, code: 'invalid_request' })
+    }
+    for (const clientRequestId of ['', 'has space', 'slash/id', 'x'.repeat(129)]) {
+      expect(validateMobileRoomCreateInput({ memberIds: ['b1', 'b2'], clientRequestId }))
+        .toMatchObject({ ok: false, code: 'invalid_request' })
+    }
   })
 })

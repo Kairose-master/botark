@@ -290,4 +290,139 @@ final class SyncProtocolTests: XCTestCase {
         let inserted = RoomMentionAutocomplete.insertingMention(member: members[0], into: "请 @gr")
         XCTAssertEqual(inserted, "请 @Grok 研究员 ")
     }
+
+    func testCreateRoomRequestEncodingAndResponseDecoding() throws {
+        let full = CreateRoomRequest(
+            title: "  发布互审  ",
+            goal: "  请交叉审阅发布方案  ",
+            memberIds: ["bot_grok", "bot_muse"],
+            mode: .manual,
+            turnLimit: 6,
+            clientRequestId: "ios_roomcreate_abc123"
+        )
+        let fullData = try JSONEncoder().encode(full)
+        let fullObj = try XCTUnwrap(JSONSerialization.jsonObject(with: fullData) as? [String: Any])
+        XCTAssertEqual(fullObj["title"] as? String, "发布互审")
+        XCTAssertEqual(fullObj["goal"] as? String, "请交叉审阅发布方案")
+        XCTAssertEqual(fullObj["memberIds"] as? [String], ["bot_grok", "bot_muse"])
+        XCTAssertEqual(fullObj["mode"] as? String, "manual")
+        XCTAssertEqual(fullObj["turnLimit"] as? Int, 6)
+        XCTAssertEqual(fullObj["clientRequestId"] as? String, "ios_roomcreate_abc123")
+
+        let minimal = CreateRoomRequest(
+            title: "   ",
+            goal: nil,
+            memberIds: ["bot_grok", "bot_muse"],
+            clientRequestId: "ios_roomcreate_minimal"
+        )
+        let minimalObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(minimal)) as? [String: Any]
+        )
+        XCTAssertNil(minimalObj["title"])
+        XCTAssertNil(minimalObj["goal"])
+        XCTAssertEqual(minimalObj["mode"] as? String, "auto")
+        XCTAssertEqual(minimalObj["turnLimit"] as? Int, 8)
+
+        let createdJson = """
+        {
+          "ok": true,
+          "roomId": "room_created_1",
+          "room": {
+            "id": "room_created_1",
+            "title": "发布互审",
+            "mode": "manual",
+            "goal": "请交叉审阅发布方案",
+            "isFinal": false,
+            "running": true,
+            "turnLimit": 6,
+            "taskCounts": {"open": 1, "working": 0, "done": 0, "failed": 0, "total": 1},
+            "members": [
+              {"botId": "bot_grok", "name": "Grok", "platformId": "grok", "role": "member", "state": "waiting"},
+              {"botId": "bot_muse", "name": "Muse", "platformId": "meta-muse", "role": "member", "state": "idle"}
+            ],
+            "tasks": [],
+            "messages": [{"id": "m1", "author": "User", "text": "请交叉审阅发布方案", "createdAt": 10}],
+            "updatedAtMs": 10
+          }
+        }
+        """
+        let created = try JSONDecoder().decode(CreateRoomApiResponse.self, from: Data(createdJson.utf8))
+        XCTAssertTrue(created.ok)
+        XCTAssertEqual(created.roomId, "room_created_1")
+        XCTAssertEqual(created.room?.title, "发布互审")
+        XCTAssertEqual(created.room?.turnLimit, 6)
+        XCTAssertEqual(created.room?.members.count, 2)
+
+        let errorJson = """
+        {"ok":false,"code":"ineligible_bot","message":"Orcy is not eligible for collaboration rooms"}
+        """
+        let error = try JSONDecoder().decode(CreateRoomApiResponse.self, from: Data(errorJson.utf8))
+        XCTAssertFalse(error.ok)
+        XCTAssertNil(error.roomId)
+        XCTAssertEqual(error.code, "ineligible_bot")
+        XCTAssertEqual(error.message, "Orcy is not eligible for collaboration rooms")
+    }
+
+    func testRoomCreateCapabilityNegotiationAndLegacyCompatibility() throws {
+        XCTAssertTrue(DesktopBridgeClient.syncCapabilities.contains("orca-platform-v1"))
+        XCTAssertTrue(DesktopBridgeClient.syncCapabilities.contains("room-create-v1"))
+
+        let legacyPair = try JSONDecoder().decode(
+            PairApiResponse.self,
+            from: Data(#"{"ok":true,"deviceId":"ios_1","deviceToken":"tok","hostName":"Old Mac","fp":"AA"}"#.utf8)
+        )
+        XCTAssertNil(legacyPair.capabilities)
+
+        let updatedPair = try JSONDecoder().decode(
+            PairApiResponse.self,
+            from: Data(#"{"ok":true,"deviceId":"ios_1","deviceToken":"tok","capabilities":["room-create-v1"]}"#.utf8)
+        )
+        XCTAssertEqual(updatedPair.capabilities, ["room-create-v1"])
+
+        let legacyWs = try JSONDecoder().decode(
+            MobileWsEnvelope.self,
+            from: Data(#"{"type":"snapshot"}"#.utf8)
+        )
+        XCTAssertNil(legacyWs.capabilities)
+        let updatedWs = try JSONDecoder().decode(
+            MobileWsEnvelope.self,
+            from: Data(#"{"type":"snapshot","capabilities":["room-create-v1"]}"#.utf8)
+        )
+        XCTAssertEqual(updatedWs.capabilities, ["room-create-v1"])
+
+        let legacyDesktop = try JSONDecoder().decode(
+            PairedDesktopInfo.self,
+            from: Data(
+                #"{"deviceId":"ios_1","deviceToken":"tok","hostName":"Mac","activeHost":"192.168.1.2","candidateHosts":["192.168.1.2"],"port":19472,"fingerprint":"AA","pairedAtMs":1}"#.utf8
+            )
+        )
+        XCTAssertNil(legacyDesktop.serverCapabilities)
+    }
+
+    func testRoomEligibilityExcludesOrca() {
+        for platform in PlatformId.allCases {
+            XCTAssertEqual(platform.supportsCollabRooms, platform != .orca, "Unexpected room eligibility for \(platform)")
+        }
+        XCTAssertFalse(PlatformId.orca.supportsCollabRooms)
+        XCTAssertTrue(PlatformId.grok.supportsCollabRooms)
+        XCTAssertTrue(PlatformId.metaMuse.supportsCollabRooms)
+    }
+
+    @MainActor
+    func testRoomCreationValidationRules() {
+        XCTAssertNotNil(BotArkStore.validateRoomCreation(title: "", goal: "", memberIds: ["b1"], turnLimit: 8))
+        XCTAssertNotNil(BotArkStore.validateRoomCreation(
+            title: "", goal: "", memberIds: ["b1", "b2", "b3", "b4", "b5", "b6", "b7"], turnLimit: 8
+        ))
+        XCTAssertNotNil(BotArkStore.validateRoomCreation(title: "", goal: "", memberIds: ["b1", "b1"], turnLimit: 8))
+        XCTAssertNotNil(BotArkStore.validateRoomCreation(
+            title: String(repeating: "a", count: 121), goal: "", memberIds: ["b1", "b2"], turnLimit: 8
+        ))
+        XCTAssertNotNil(BotArkStore.validateRoomCreation(
+            title: "", goal: String(repeating: "g", count: 8_001), memberIds: ["b1", "b2"], turnLimit: 8
+        ))
+        XCTAssertNotNil(BotArkStore.validateRoomCreation(title: "", goal: "", memberIds: ["b1", "b2"], turnLimit: 0))
+        XCTAssertNotNil(BotArkStore.validateRoomCreation(title: "", goal: "", memberIds: ["b1", "b2"], turnLimit: 25))
+        XCTAssertNil(BotArkStore.validateRoomCreation(title: "评审", goal: "开始", memberIds: ["b1", "b2"], turnLimit: 8))
+    }
 }

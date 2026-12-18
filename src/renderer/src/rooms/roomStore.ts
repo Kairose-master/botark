@@ -444,6 +444,9 @@ export function addRoom(title: string, ids: string[], mode: CollabRoom['mode'], 
     if (!bot || (!isConnectedStatus(storeStatus) && !isConnectedStatus(adapterStatus))) {
       throw new Error('请选择已连接的 Bot')
     }
+    if (!supportsCollabRooms(bot.platformId)) {
+      throw new Error('Orca Bot 暂不支持加入协作群聊（避免向其 Home 会话注入群聊指令）')
+    }
     const rawBase = bot.name?.trim() || accounts[bot.activeAccountId]?.displayName?.trim() || id
     let candidate = rawBase
     if (usedNames.has(normalizeMentionName(candidate))) {

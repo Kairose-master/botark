@@ -30,6 +30,7 @@ public final class BotArkStore {
     public var directHermesCredentials: [DirectHermesCredential] = []
     public var connectionState: BridgeConnectionState = .unpaired
     public var typingByBotId: [String: Bool] = [:]
+    public var desktopCapabilities: Set<String> = []
     public var lastError: String?
     public var pairingBusy = false
 
@@ -125,6 +126,7 @@ public final class BotArkStore {
         do {
             let (info, initialSnapshot, directCreds) = try await bridge.pair(payload: payload)
             self.pairedDesktop = info
+            self.desktopCapabilities = Set(info.serverCapabilities ?? [])
             KeychainStore.savePairedDesktop(info)
             if !directCreds.isEmpty {
                 mergeDirectHermesCredentials(directCreds)
@@ -158,7 +160,11 @@ public final class BotArkStore {
             self.pairedDesktop = desktop
             KeychainStore.savePairedDesktop(desktop)
             do {
-                let fresh = try await bridge.fetchSnapshot(desktop: desktop)
+                let (fresh, capabilities) = try await bridge.fetchSnapshotState(desktop: desktop)
+                desktop.serverCapabilities = capabilities
+                self.pairedDesktop = desktop
+                KeychainStore.savePairedDesktop(desktop)
+                desktopCapabilities = Set(capabilities)
                 applySnapshot(fresh)
                 reconnectAttempt = 0
                 connectionState = .connected(hostName: desktop.hostName, activeHost: best)
@@ -181,6 +187,7 @@ public final class BotArkStore {
         Task { await bridge.disconnectWebSocket() }
         KeychainStore.clearPairedDesktop()
         pairedDesktop = nil
+        desktopCapabilities = []
         connectionState = .unpaired
     }
 
@@ -190,6 +197,7 @@ public final class BotArkStore {
         directHermesCredentials = []
         snapshot = .empty
         typingByBotId = [:]
+        desktopCapabilities = []
         try? FileManager.default.removeItem(at: Self.cacheUrl)
     }
 
@@ -474,6 +482,111 @@ public final class BotArkStore {
         connectionState.isBridgeConnected
     }
 
+    public var canCreateRooms: Bool {
+        connectionState.isBridgeConnected &&
+        desktopCapabilities.contains(DesktopBridgeClient.roomCreateCapability)
+    }
+
+    /// Synced desktop bots eligible for new collaboration rooms: excludes Orca
+    /// (1-1 only on desktop), phone-local standalone bots, and offline bots.
+    public var eligibleRoomBots: [SyncedBot] {
+        snapshot.bots.filter { bot in
+            bot.platformId.supportsCollabRooms &&
+            !bot.isStandaloneWeb &&
+            !bot.id.hasPrefix("bot_ios_") &&
+            directCredential(for: bot) == nil &&
+            status(for: bot).isLive
+        }
+    }
+
+    public static func validateRoomCreation(
+        title: String,
+        goal: String,
+        memberIds: [String],
+        turnLimit: Int
+    ) -> String? {
+        var seen = Set<String>()
+        for id in memberIds {
+            let clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.isEmpty || !seen.insert(clean).inserted {
+                return String(localized: "Each member can only be selected once.")
+            }
+        }
+        if memberIds.count < CreateRoomRequest.minMembers || memberIds.count > CreateRoomRequest.maxMembers {
+            return String.localizedStringWithFormat(
+                String(localized: "Choose %lld–%lld members"),
+                CreateRoomRequest.minMembers,
+                CreateRoomRequest.maxMembers
+            )
+        }
+        if title.trimmingCharacters(in: .whitespacesAndNewlines).count > CreateRoomRequest.titleMaxChars {
+            return String.localizedStringWithFormat(
+                String(localized: "Room name must be at most %lld characters."),
+                CreateRoomRequest.titleMaxChars
+            )
+        }
+        if goal.trimmingCharacters(in: .whitespacesAndNewlines).count > CreateRoomRequest.goalMaxChars {
+            return String.localizedStringWithFormat(
+                String(localized: "Goal must be at most %lld characters."),
+                CreateRoomRequest.goalMaxChars
+            )
+        }
+        if turnLimit < CreateRoomRequest.minTurnLimit || turnLimit > CreateRoomRequest.maxTurnLimit {
+            return String.localizedStringWithFormat(
+                String(localized: "Turn limit must be between %lld and %lld."),
+                CreateRoomRequest.minTurnLimit,
+                CreateRoomRequest.maxTurnLimit
+            )
+        }
+        return nil
+    }
+
+    @discardableResult
+    public func createRoom(
+        title: String,
+        goal: String,
+        memberIds: [String],
+        mode: RoomReplyMode,
+        turnLimit: Int
+    ) async throws -> String {
+        if let validationError = Self.validateRoomCreation(
+            title: title,
+            goal: goal,
+            memberIds: memberIds,
+            turnLimit: turnLimit
+        ) {
+            throw DesktopBridgeError.serverError(validationError)
+        }
+        guard canCreateRooms, let desktop = pairedDesktop else {
+            throw DesktopBridgeError.serverError(
+                String(localized: "This desktop does not support creating rooms yet. Update BotArk Desktop and reconnect.")
+            )
+        }
+        let clientRequestId = "ios_roomcreate_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
+        let request = CreateRoomRequest(
+            title: title,
+            goal: goal,
+            memberIds: memberIds,
+            mode: mode,
+            turnLimit: turnLimit,
+            clientRequestId: clientRequestId
+        )
+        let response = try await bridge.createRoom(desktop: desktop, request: request)
+        guard let roomId = response.roomId else {
+            throw DesktopBridgeError.invalidResponse(String(localized: "Missing room ID"))
+        }
+        if let room = response.room {
+            var rooms = snapshot.rooms ?? []
+            if let idx = rooms.firstIndex(where: { $0.id == room.id }) {
+                rooms[idx] = room
+            } else {
+                rooms.insert(room, at: 0)
+            }
+            snapshot.rooms = rooms
+        }
+        return roomId
+    }
+
     public func sendRoomMessage(roomId: String, text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -611,6 +724,9 @@ public final class BotArkStore {
     private func handleWsEnvelope(_ env: MobileWsEnvelope) {
         switch env.type {
         case "snapshot":
+            if let capabilities = env.capabilities {
+                desktopCapabilities = Set(capabilities)
+            }
             if let snap = env.snapshot {
                 applySnapshot(snap)
             }

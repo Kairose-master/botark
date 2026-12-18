@@ -7,6 +7,8 @@ import {
   type DirectHermesCredential,
   type MobileBridgeLiveEvent,
   type MobileRelayCommand,
+  type MobileRoomCreateCommand,
+  type MobileRoomCreateResult,
   type MobileRoomSendCommand,
   type MobileSendCommand,
   type MobileSendResult,
@@ -17,6 +19,7 @@ import {
 import { getHermesAccount, listHermesAccountRecords } from '../hermes/hermesStore'
 import {
   defaultMobileSyncDevicesPath,
+  MOBILE_ROOM_CREATE_UNCONFIRMED,
   MOBILE_SEND_UNCONFIRMED,
   MobileSyncServer,
   SEND_RETRY_TTL_MS
@@ -25,6 +28,7 @@ import {
 let syncServer: MobileSyncServer | null = null
 let registered = false
 const pendingSends = new Map<string, { contents: WebContents; finish: (result: MobileSendResult) => void }>()
+const pendingRoomCreates = new Map<string, { contents: WebContents; finish: (result: MobileRoomCreateResult) => void }>()
 const pendingSnapshots = new Map<WebContents, { id: string; promise: Promise<void>; finish: () => void }>()
 
 function broadcastState(state: MobileSyncStateView): void {
@@ -68,6 +72,36 @@ function dispatchSendToRenderer(
     contents.once('destroyed', onDestroyed)
     try {
       contents.send(channel, id, command)
+    } catch {
+      finish(unavailable)
+    }
+  })
+}
+
+function dispatchCreateRoomToRenderer(command: MobileRoomCreateCommand): Promise<MobileRoomCreateResult> {
+  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
+  const unavailable = {
+    ok: false,
+    status: 503,
+    code: 'unavailable',
+    message: 'Desktop renderer is unavailable'
+  } as const
+  if (!win) return Promise.resolve(unavailable)
+  const contents = win.webContents
+  const id = randomUUID()
+  return new Promise((resolve) => {
+    const onDestroyed = () => finish(MOBILE_ROOM_CREATE_UNCONFIRMED)
+    const timer = setTimeout(onDestroyed, SEND_RETRY_TTL_MS).unref()
+    const finish = (result: MobileRoomCreateResult) => {
+      clearTimeout(timer)
+      pendingRoomCreates.delete(id)
+      contents.removeListener('destroyed', onDestroyed)
+      resolve(result)
+    }
+    pendingRoomCreates.set(id, { contents, finish })
+    contents.once('destroyed', onDestroyed)
+    try {
+      contents.send(MOBILE_SYNC_CHANNELS.createRoomCommand, id, command)
     } catch {
       finish(unavailable)
     }
@@ -135,6 +169,7 @@ function ensureServer(): MobileSyncServer {
       onCommand: dispatchCommandToRenderer,
       onSendMessage: (command) => dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendCommand, command),
       onSendRoomMessage: (command) => dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendRoomCommand, command),
+      onCreateRoom: dispatchCreateRoomToRenderer,
       refreshSnapshot: requestRendererSnapshot,
       onStateChange: broadcastState
     })
@@ -154,6 +189,11 @@ export function registerMobileSyncIpc(): void {
 
   ipcMain.on(MOBILE_SYNC_CHANNELS.sendCommandResult, (event, requestId: string, result: MobileSendResult) => {
     const pending = pendingSends.get(requestId)
+    if (pending?.contents === event.sender) pending.finish(result)
+  })
+
+  ipcMain.on(MOBILE_SYNC_CHANNELS.createRoomCommandResult, (event, requestId: string, result: MobileRoomCreateResult) => {
+    const pending = pendingRoomCreates.get(requestId)
     if (pending?.contents === event.sender) pending.finish(result)
   })
 

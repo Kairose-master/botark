@@ -37,6 +37,8 @@ import {
 import {
   MOBILE_SYNC_CHANNELS,
   type MobileRelayCommand,
+  type MobileRoomCreateCommand,
+  type MobileRoomCreateResult,
   type MobileRoomSendCommand,
   type MobileSendCommand,
   type MobileSendResult,
@@ -346,6 +348,19 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.sendRoomCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.sendRoomCommand, handler)
+    },
+    onCreateRoomCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: MobileRoomCreateCommand) => {
+        let result: MobileRoomCreateResult
+        try {
+          result = listener(command)
+        } catch {
+          result = { ok: false, status: 503, code: 'unavailable', message: 'Desktop could not create the room' }
+        }
+        ipcRenderer.send(MOBILE_SYNC_CHANNELS.createRoomCommandResult, requestId, result)
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.createRoomCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.createRoomCommand, handler)
     }
   },
   vault: {

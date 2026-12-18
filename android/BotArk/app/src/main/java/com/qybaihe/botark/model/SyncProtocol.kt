@@ -39,6 +39,9 @@ enum class PlatformId(
     val supportsQuickNewSession: Boolean
         get() = this == META_MUSE || this == GROK || this == HERMES || this == ANTIGRAVITY
 
+    val supportsCollabRooms: Boolean
+        get() = this != ORCA
+
     val defaultHomeUrl: String
         get() = when (this) {
             ANTIGRAVITY -> "https://antigravity.google.com"
@@ -87,7 +90,10 @@ enum class ConnectionStatus {
     @SerialName("busy") BUSY,
     @SerialName("attention") ATTENTION,
     @SerialName("offline") OFFLINE,
-    @SerialName("error") ERROR
+    @SerialName("error") ERROR;
+
+    val isLive: Boolean
+        get() = this == ONLINE || this == BUSY || this == ATTENTION
 }
 
 @Serializable
@@ -313,6 +319,44 @@ data class DirectHermesCredential(
     val displayName: String? = null
 )
 
+const val MOBILE_CAP_ROOM_CREATE = "room-create-v1"
+
+@Serializable
+data class CreateRoomRequest(
+    val memberIds: List<String>,
+    val clientRequestId: String,
+    val mode: String,
+    val turnLimit: Int,
+    val title: String? = null,
+    val goal: String? = null
+) {
+    companion object {
+        const val MODE_AUTO = "auto"
+        const val MODE_MANUAL = "manual"
+        const val MIN_MEMBERS = 2
+        const val MAX_MEMBERS = 6
+        const val MIN_TURN_LIMIT = 1
+        const val MAX_TURN_LIMIT = 24
+        const val DEFAULT_TURN_LIMIT = 8
+        const val TITLE_MAX_CHARS = 120
+        const val GOAL_MAX_CHARS = 8000
+    }
+}
+
+@Serializable
+data class CreateRoomApiResponse(
+    val ok: Boolean = false,
+    val roomId: String? = null,
+    val room: SyncedRoom? = null,
+    val code: String? = null,
+    val message: String? = null
+)
+
+data class SnapshotFetchResult(
+    val snapshot: WorkspaceSnapshot,
+    val capabilities: List<String>
+)
+
 @Serializable
 data class PairedDesktopInfo(
     val deviceId: String,
@@ -322,7 +366,8 @@ data class PairedDesktopInfo(
     val candidateHosts: List<String>,
     val port: Int,
     val fingerprint: String,
-    val pairedAtMs: Double
+    val pairedAtMs: Double,
+    val serverCapabilities: List<String>? = null
 )
 
 data class PairingPayload(
@@ -374,7 +419,8 @@ data class PairApiResponse(
     val hostName: String? = null,
     val fp: String? = null,
     val snapshot: WorkspaceSnapshot? = null,
-    val directCredentialsEnc: String? = null
+    val directCredentialsEnc: String? = null,
+    val capabilities: List<String>? = null
 )
 
 @Serializable
@@ -410,7 +456,8 @@ data class MobileWsEnvelope(
     val isTyping: Boolean? = null,
     val status: ConnectionStatus? = null,
     val detail: String? = null,
-    val pending: List<SyncedApproval>? = null
+    val pending: List<SyncedApproval>? = null,
+    val capabilities: List<String>? = null
 )
 
 data class PendingApprovalItem(

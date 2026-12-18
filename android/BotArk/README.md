@@ -31,6 +31,7 @@ Native **Jetpack Compose + Material 3 (Kotlin · Android 8.0+ / API 26+)** compa
    - On BotArk Desktop, click the **QR icon** in the left sidebar (or **Settings → 手机扫码同步**) and turn on the local sync bridge (`0.0.0.0:19472`).
    - Scan the QR code with **BotArk for Android**.
    - Automatically probes all LAN and Tailscale IPs in parallel, completes a single-use pairing handshake, stores the per-device Bearer token in **Android Keystore (`EncryptedSharedPreferences`)**, and streams all 5 platforms (`Grok Bot`, `Meta Muse`, `ChatGPT Dot`, `Hark`, `Hermes`) + 1-tap security approvals live over WebSocket.
+   - **Collaboration Rooms (协作群)**: continue desktop rooms with live turn/task progress, `@mention` briefs and stop controls, or tap **+** in the Rooms tab to create a new room on the paired desktop (2–6 connected desktop bots, optional initial goal, auto/manual reply mode, 1–24 turn limit). Orca bots are 1-1 only and phone-local standalone bots are excluded. Room creation is gated by the desktop's `room-create-v1` capability, so the entry is hidden when paired with an older desktop.
 
 2. **Channel 2 — Encrypted Offline Sync Bundle (`.botark-sync`) & Hermes Direct Mode**
    - Import **AES-256-GCM** encrypted `.botark-sync` files transferred over USB, Quick Share, or messaging apps without needing the same Wi-Fi.

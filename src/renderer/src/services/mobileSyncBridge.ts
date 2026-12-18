@@ -11,6 +11,10 @@ import type { HermesApprovalView } from '@shared/ipc'
 import { createId } from '@shared/id'
 import {
   diffMobileSnapshots,
+  MOBILE_ROOM_DEFAULT_TURN_LIMIT,
+  validateMobileRoomCreateInput,
+  type MobileRoomCreateCommand,
+  type MobileRoomCreateResult,
   type MobileRoomSendCommand,
   type MobileSendCommand,
   type MobileSendResult,
@@ -19,14 +23,16 @@ import {
   type MobileWorkspaceSnapshotUpdate
 } from '@shared/mobileSync'
 import { getBridge } from '@/lib/bridge'
-import { isHumanRoomMessage } from '@/rooms/model'
-import { stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
+import { isHumanRoomMessage, supportsCollabRooms } from '@/rooms/model'
+import { addRoom, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 
 const SNAPSHOT_DEBOUNCE_MS = 750
 const SNAPSHOT_MAX_WAIT_MS = 3_000
+const MAX_RECENT_ROOM_CREATES = 256
 
 let latestApprovals: Record<string, HermesApprovalView[]> = {}
+const recentRoomCreates = new Map<string, { fingerprint: string; roomId: string }>()
 
 function botIdForEvent(idOrAccount: string): string {
   const { bots } = useBotStore.getState()
@@ -69,6 +75,87 @@ function queueCompanionRoomMessage(command: MobileRoomSendCommand): MobileSendRe
   return { ok: true, messageId: command.clientMessageId }
 }
 
+function createCompanionRoom(
+  command: MobileRoomCreateCommand,
+  publishNow: () => MobileWorkspaceSnapshot
+): MobileRoomCreateResult {
+  const validated = validateMobileRoomCreateInput(command)
+  if (!validated.ok) {
+    return { ok: false, status: 400, code: validated.code, message: validated.message }
+  }
+  const {
+    title = '',
+    goal = '',
+    memberIds,
+    mode = 'auto',
+    turnLimit = MOBILE_ROOM_DEFAULT_TURN_LIMIT,
+    clientRequestId
+  } = validated.command
+  const fingerprint = JSON.stringify([title, goal, memberIds, mode, turnLimit])
+  const previous = clientRequestId ? recentRoomCreates.get(clientRequestId) : undefined
+  if (previous) {
+    if (previous.fingerprint !== fingerprint) {
+      return { ok: false, status: 409, code: 'duplicate_request', message: 'Request ID is already in use' }
+    }
+    if (useRooms.getState().rooms.some((r) => r.id === previous.roomId)) {
+      return { ok: true, roomId: previous.roomId }
+    }
+    recentRoomCreates.delete(clientRequestId!)
+  }
+
+  const store = useBotStore.getState()
+  const isConnected = (status?: string) =>
+    status === 'online' || status === 'attention' || status === 'busy'
+  for (const id of memberIds) {
+    const bot = store.bots.find((b) => b.id === id)
+    if (!bot) {
+      return { ok: false, status: 404, code: 'unknown_bot', message: `Bot "${id}" was not found on the desktop` }
+    }
+    if (isDesktopOnlyMobilePlatform(bot.platformId) || !supportsCollabRooms(bot.platformId)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'ineligible_bot',
+        message: `${bot.name || id} is not eligible for collaboration rooms`
+      }
+    }
+    const storeStatus = store.accounts[bot.activeAccountId]?.status
+    const adapterStatus = adapterRegistry.get(bot.platformId)?.getStatus(bot.activeAccountId)
+    if (!isConnected(storeStatus) && !isConnected(adapterStatus)) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'bot_offline',
+        message: `${bot.name || id} is not connected on the desktop`
+      }
+    }
+  }
+  try {
+    const room = addRoom(title, memberIds, mode, turnLimit)
+    if (clientRequestId) {
+      if (recentRoomCreates.size >= MAX_RECENT_ROOM_CREATES) {
+        const oldest = recentRoomCreates.keys().next().value
+        if (oldest !== undefined) recentRoomCreates.delete(oldest)
+      }
+      recentRoomCreates.set(clientRequestId, { fingerprint, roomId: room.id })
+    }
+    if (goal) {
+      const messageId = clientRequestId ? `${clientRequestId.slice(0, 120)}_brief` : createId('mobile_room')
+      void submitBrief(room.id, goal, { author: 'User', messageId })
+    }
+    const snapshot = publishNow()
+    const synced = snapshot.rooms?.find((r) => r.id === room.id)
+    return { ok: true, roomId: room.id, ...(synced ? { room: synced } : {}) }
+  } catch (error) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'invalid_request',
+      message: error instanceof Error ? error.message : String(error)
+    }
+  }
+}
+
 /**
  * Connects BotArk Desktop's renderer store & adapters to the local zero-server
  * MobileSyncServer running in the Electron main process.
@@ -106,17 +193,18 @@ export function startMobileSyncBridge(): () => void {
     mobileSync.pushSnapshot(payload)
   }
 
-  const pushWorkspaceSnapshot = () => {
+  const pushWorkspaceSnapshot = (): MobileWorkspaceSnapshot => {
     const next = buildSnapshot(scheduleSnapshotPush, latestApprovals)
     if (!lastSyncedSnapshot || !mobileSync.pushSnapshotPatch) {
       sendFullSnapshot(next)
-      return
+      return next
     }
     const patch = diffMobileSnapshots(lastSyncedSnapshot, next, syncEpoch, syncRevision, syncRevision + 1)
-    if (!patch) return
+    if (!patch) return next
     syncRevision++
     lastSyncedSnapshot = next
     mobileSync.pushSnapshotPatch(patch)
+    return next
   }
 
   const scheduleSnapshotPush = () => {
@@ -252,6 +340,12 @@ export function startMobileSyncBridge(): () => void {
 
   const unsubscribeSend = mobileSync.onSendCommand(queueCompanionMessage)
   const unsubscribeRoomSend = mobileSync.onSendRoomCommand?.(queueCompanionRoomMessage)
+  const unsubscribeRoomCreate = mobileSync.onCreateRoomCommand?.((command) =>
+    createCompanionRoom(command, () => {
+      cancelSnapshotPush()
+      return pushWorkspaceSnapshot()
+    })
+  )
 
   // Execute the remaining commands sent from paired devices.
   const unsubCommands = mobileSync.onCommand((cmd) => {
@@ -326,6 +420,7 @@ export function startMobileSyncBridge(): () => void {
     unsubRooms()
     unsubscribeSend()
     unsubscribeRoomSend?.()
+    unsubscribeRoomCreate?.()
     unsubCommands()
     unsubState()
     for (const u of adapterUnsubs) u()

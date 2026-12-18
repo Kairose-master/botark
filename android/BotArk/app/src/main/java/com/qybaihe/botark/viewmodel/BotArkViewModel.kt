@@ -5,7 +5,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.qybaihe.botark.model.BridgeConnectionState
 import com.qybaihe.botark.model.ConnectionStatus
+import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.MOBILE_CAP_ROOM_CREATE
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
 import com.qybaihe.botark.model.OfflineSyncInnerPayload
@@ -44,8 +46,10 @@ data class BotArkUiState(
     val pairedDesktop: PairedDesktopInfo? = null,
     val directHermesCredentials: List<DirectHermesCredential> = emptyList(),
     val connectionState: BridgeConnectionState = BridgeConnectionState.Unpaired,
+    val desktopCapabilities: Set<String> = emptySet(),
     val typingByBotId: Map<String, Boolean> = emptyMap(),
     val pairingBusy: Boolean = false,
+    val creatingRoom: Boolean = false,
     val lastError: String? = null
 ) {
     val pendingApprovals: List<PendingApprovalItem>
@@ -97,6 +101,45 @@ data class BotArkUiState(
         if (cs is BridgeConnectionState.Connected) return "${cs.hostName} · 桥接"
         if (directCredential(forBot) != null) return "Hermes 直连"
         return "离线"
+    }
+
+    val canCreateRooms: Boolean
+        get() = connectionState.isBridgeConnected && desktopCapabilities.contains(MOBILE_CAP_ROOM_CREATE)
+
+    val eligibleRoomBots: List<SyncedBot>
+        get() = snapshot.bots.filter { bot ->
+            bot.platformId.supportsCollabRooms &&
+                !bot.isStandaloneWeb &&
+                !bot.id.startsWith("bot_and_") &&
+                directCredential(bot) == null &&
+                status(bot).isLive
+        }
+
+    companion object {
+        fun validateRoomCreation(
+            title: String,
+            goal: String,
+            memberIds: List<String>,
+            turnLimit: Int
+        ): String? {
+            val cleaned = memberIds.map { it.trim() }
+            if (cleaned.any { it.isEmpty() } || cleaned.toSet().size != cleaned.size) {
+                return "每位成员只能选择一次"
+            }
+            if (cleaned.size !in CreateRoomRequest.MIN_MEMBERS..CreateRoomRequest.MAX_MEMBERS) {
+                return "请选择 ${CreateRoomRequest.MIN_MEMBERS}–${CreateRoomRequest.MAX_MEMBERS} 位成员"
+            }
+            if (title.trim().length > CreateRoomRequest.TITLE_MAX_CHARS) {
+                return "群聊名称最多 ${CreateRoomRequest.TITLE_MAX_CHARS} 个字符"
+            }
+            if (goal.trim().length > CreateRoomRequest.GOAL_MAX_CHARS) {
+                return "任务目标最多 ${CreateRoomRequest.GOAL_MAX_CHARS} 个字符"
+            }
+            if (turnLimit !in CreateRoomRequest.MIN_TURN_LIMIT..CreateRoomRequest.MAX_TURN_LIMIT) {
+                return "轮数上限须为 ${CreateRoomRequest.MIN_TURN_LIMIT}–${CreateRoomRequest.MAX_TURN_LIMIT} 轮"
+            }
+            return null
+        }
     }
 }
 
@@ -155,6 +198,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                         directHermesCredentials = mergedCreds,
                         snapshot = mergedSnap,
                         connectionState = BridgeConnectionState.Connected(info.hostName, info.activeHost),
+                        desktopCapabilities = info.serverCapabilities.orEmpty().toSet(),
                         pairingBusy = false,
                         lastError = null
                     )
@@ -183,17 +227,21 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 val updated = desktop.copy(activeHost = best)
                 vault.savePairedDesktop(updated)
                 try {
-                    val fresh = mergeWithLocalStandalone(_uiState.value.snapshot, bridge.fetchSnapshot(updated))
+                    val fetched = bridge.fetchSnapshotState(updated)
+                    val withCaps = updated.copy(serverCapabilities = fetched.capabilities)
+                    vault.savePairedDesktop(withCaps)
+                    val fresh = mergeWithLocalStandalone(_uiState.value.snapshot, fetched.snapshot)
                     vault.saveSnapshotCache(fresh)
                     reconnectAttempt = 0
                     _uiState.update {
                         it.copy(
-                            pairedDesktop = updated,
+                            pairedDesktop = withCaps,
                             snapshot = fresh,
-                            connectionState = BridgeConnectionState.Connected(updated.hostName, best)
+                            connectionState = BridgeConnectionState.Connected(withCaps.hostName, best),
+                            desktopCapabilities = fetched.capabilities.toSet()
                         )
                     }
-                    openLiveSocket(updated)
+                    openLiveSocket(withCaps)
                     return@launch
                 } catch (e: DesktopBridgeException) {
                     _uiState.update {
@@ -219,7 +267,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 pairedDesktop = null,
-                connectionState = BridgeConnectionState.Unpaired
+                connectionState = BridgeConnectionState.Unpaired,
+                desktopCapabilities = emptySet()
             )
         }
     }
@@ -555,6 +604,72 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun createRoom(
+        title: String,
+        goal: String,
+        memberIds: List<String>,
+        mode: String,
+        turnLimit: Int,
+        onSuccess: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val validationError = BotArkUiState.validateRoomCreation(title, goal, memberIds, turnLimit)
+        if (validationError != null) {
+            onError(validationError)
+            return
+        }
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (!state.canCreateRooms || desktop == null) {
+            onError("当前电脑端暂不支持新建协作群，请更新 BotArk 电脑端并重新连接")
+            return
+        }
+        if (state.creatingRoom) return
+        val request = CreateRoomRequest(
+            memberIds = memberIds,
+            clientRequestId = "and_roomcreate_${UUID.randomUUID().toString().replace("-", "")}",
+            mode = mode,
+            turnLimit = turnLimit,
+            title = title.trim().takeIf { it.isNotEmpty() },
+            goal = goal.trim().takeIf { it.isNotEmpty() }
+        )
+        _uiState.update { it.copy(creatingRoom = true) }
+        viewModelScope.launch {
+            try {
+                val response = bridge.createRoom(desktop, request)
+                val roomId = response.roomId
+                if (roomId.isNullOrBlank()) {
+                    _uiState.update { it.copy(creatingRoom = false) }
+                    onError("电脑端返回数据无效：缺少协作群 ID")
+                    return@launch
+                }
+                _uiState.update { current ->
+                    val created = response.room
+                    val rooms = if (created == null) {
+                        current.snapshot.rooms
+                    } else {
+                        val existingIdx = current.snapshot.rooms.indexOfFirst { it.id == created.id }
+                        if (existingIdx >= 0) {
+                            current.snapshot.rooms.toMutableList().apply { this[existingIdx] = created }
+                        } else {
+                            listOf(created) + current.snapshot.rooms
+                        }
+                    }
+                    val nextSnapshot = current.snapshot.copy(rooms = rooms)
+                    vault.saveSnapshotCache(nextSnapshot)
+                    current.copy(snapshot = nextSnapshot, creatingRoom = false)
+                }
+                onSuccess(roomId)
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(creatingRoom = false) }
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(creatingRoom = false) }
+                onError(e.message ?: "创建协作群失败")
+            }
+        }
+    }
+
     private fun updateLocalRelayRoomMessage(
         roomId: String,
         messageId: String,
@@ -649,7 +764,12 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     private fun handleWsEnvelope(env: MobileWsEnvelope) {
         when (env.type) {
             "snapshot" -> env.snapshot?.let { snap ->
-                _uiState.update { it.copy(snapshot = mergeWithLocalStandalone(it.snapshot, snap)) }
+                _uiState.update {
+                    it.copy(
+                        snapshot = mergeWithLocalStandalone(it.snapshot, snap),
+                        desktopCapabilities = env.capabilities?.toSet() ?: it.desktopCapabilities
+                    )
+                }
                 vault.saveSnapshotCache(_uiState.value.snapshot)
             }
             "message_delta" -> {

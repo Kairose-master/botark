@@ -27,7 +27,9 @@ export const MOBILE_SYNC_CHANNELS = {
   command: 'bothub:mobile-sync:command',
   sendCommand: 'bothub:mobile-sync:send-command',
   sendRoomCommand: 'bothub:mobile-sync:send-room-command',
-  sendCommandResult: 'bothub:mobile-sync:send-command-result'
+  sendCommandResult: 'bothub:mobile-sync:send-command-result',
+  createRoomCommand: 'bothub:mobile-sync:create-room-command',
+  createRoomCommandResult: 'bothub:mobile-sync:create-room-command-result'
 } as const
 
 export interface MobileSyncedAccount {
@@ -170,6 +172,23 @@ export const MOBILE_SYNC_SNAPSHOT_PATCH_CAPABILITY = 'snapshot-patch-v1' as cons
  * snapshot patches, which could reintroduce Orca entries.
  */
 export const MOBILE_SYNC_ORCA_PLATFORM_CAPABILITY = 'orca-platform-v1' as const
+
+/**
+ * Advertised by companion builds that can create collaboration rooms on the
+ * desktop (`POST /api/mobile/v1/rooms`). The desktop echoes its supported
+ * server capabilities (`capabilities: ['room-create-v1']`) only to clients
+ * that advertise this flag, so legacy clients keep byte-identical payloads and
+ * updated phones paired with older desktops never see the flag.
+ */
+export const MOBILE_SYNC_ROOM_CREATE_CAPABILITY = 'room-create-v1' as const
+
+export const MOBILE_ROOM_MIN_MEMBERS = 2
+export const MOBILE_ROOM_MAX_MEMBERS = 6
+export const MOBILE_ROOM_MIN_TURN_LIMIT = 1
+export const MOBILE_ROOM_MAX_TURN_LIMIT = 24
+export const MOBILE_ROOM_DEFAULT_TURN_LIMIT = 8
+export const MOBILE_ROOM_TITLE_MAX_CHARS = 120
+export const MOBILE_ROOM_GOAL_MAX_CHARS = 8_000
 
 /**
  * Returns a snapshot with every Orca entry removed, for companion clients
@@ -556,6 +575,145 @@ export interface MobileRoomSendCommand {
   roomId: string
   text: string
   clientMessageId: string
+}
+
+export type MobileRoomMode = 'auto' | 'manual'
+
+export interface MobileRoomCreateCommand {
+  title?: string
+  goal?: string
+  memberIds: string[]
+  mode?: MobileRoomMode
+  turnLimit?: number
+  clientRequestId?: string
+}
+
+export type MobileRoomCreateErrorCode =
+  | 'invalid_request'
+  | 'invalid_member_count'
+  | 'unknown_bot'
+  | 'ineligible_bot'
+  | 'bot_offline'
+  | 'duplicate_request'
+  | 'unavailable'
+
+export type MobileRoomCreateResult =
+  | { ok: true; roomId: string; room?: MobileSyncedRoom }
+  | { ok: false; status: 400 | 404 | 409 | 503; code: MobileRoomCreateErrorCode; message: string }
+
+export function validateMobileRoomCreateInput(
+  raw: unknown
+):
+  | { ok: true; command: MobileRoomCreateCommand }
+  | { ok: false; code: 'invalid_request' | 'invalid_member_count'; message: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'invalid_request', message: 'JSON object expected' }
+  }
+  const body = raw as Record<string, unknown>
+
+  let title: string | undefined
+  if (body['title'] !== undefined) {
+    if (typeof body['title'] !== 'string') {
+      return { ok: false, code: 'invalid_request', message: 'Title must be a string' }
+    }
+    title = body['title'].trim()
+    if ([...title].length > MOBILE_ROOM_TITLE_MAX_CHARS) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        message: `Title must be at most ${MOBILE_ROOM_TITLE_MAX_CHARS} characters`
+      }
+    }
+  }
+
+  let goal: string | undefined
+  if (body['goal'] !== undefined) {
+    if (typeof body['goal'] !== 'string') {
+      return { ok: false, code: 'invalid_request', message: 'Goal must be a string' }
+    }
+    goal = body['goal'].trim()
+    if ([...goal].length > MOBILE_ROOM_GOAL_MAX_CHARS) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        message: `Goal must be at most ${MOBILE_ROOM_GOAL_MAX_CHARS} characters`
+      }
+    }
+  }
+
+  const rawIds = body['memberIds']
+  if (!Array.isArray(rawIds)) {
+    return { ok: false, code: 'invalid_request', message: 'memberIds must be an array of bot IDs' }
+  }
+  if (rawIds.length < MOBILE_ROOM_MIN_MEMBERS || rawIds.length > MOBILE_ROOM_MAX_MEMBERS) {
+    return {
+      ok: false,
+      code: 'invalid_member_count',
+      message: `Choose ${MOBILE_ROOM_MIN_MEMBERS}–${MOBILE_ROOM_MAX_MEMBERS} members`
+    }
+  }
+  const seen = new Set<string>()
+  const memberIds: string[] = []
+  for (const item of rawIds) {
+    if (typeof item !== 'string') {
+      return { ok: false, code: 'invalid_request', message: 'Each member ID must be a string' }
+    }
+    const id = item.trim()
+    if (!id || id.length > 128 || id !== item) {
+      return { ok: false, code: 'invalid_request', message: 'Invalid member bot ID' }
+    }
+    if (seen.has(id)) {
+      return { ok: false, code: 'invalid_request', message: 'Duplicate member bot IDs are not allowed' }
+    }
+    seen.add(id)
+    memberIds.push(id)
+  }
+
+  let mode: MobileRoomMode | undefined
+  if (body['mode'] !== undefined) {
+    if (body['mode'] !== 'auto' && body['mode'] !== 'manual') {
+      return { ok: false, code: 'invalid_request', message: 'Mode must be "auto" or "manual"' }
+    }
+    mode = body['mode']
+  }
+
+  let turnLimit: number | undefined
+  if (body['turnLimit'] !== undefined) {
+    const value = body['turnLimit']
+    if (
+      typeof value !== 'number' ||
+      !Number.isInteger(value) ||
+      value < MOBILE_ROOM_MIN_TURN_LIMIT ||
+      value > MOBILE_ROOM_MAX_TURN_LIMIT
+    ) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        message: `Turn limit must be an integer between ${MOBILE_ROOM_MIN_TURN_LIMIT} and ${MOBILE_ROOM_MAX_TURN_LIMIT}`
+      }
+    }
+    turnLimit = value
+  }
+
+  let clientRequestId: string | undefined
+  if (body['clientRequestId'] !== undefined) {
+    if (typeof body['clientRequestId'] !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(body['clientRequestId'])) {
+      return { ok: false, code: 'invalid_request', message: 'Invalid client request ID' }
+    }
+    clientRequestId = body['clientRequestId']
+  }
+
+  return {
+    ok: true,
+    command: {
+      ...(title !== undefined ? { title } : {}),
+      ...(goal !== undefined ? { goal } : {}),
+      memberIds,
+      ...(mode !== undefined ? { mode } : {}),
+      ...(turnLimit !== undefined ? { turnLimit } : {}),
+      ...(clientRequestId !== undefined ? { clientRequestId } : {})
+    }
+  }
 }
 
 export type MobileSendResult =
