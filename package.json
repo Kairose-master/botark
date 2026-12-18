@@ -21,6 +21,7 @@
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test": "vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.mts",
     "postinstall": "install-electron",
     "dist": "npm run build && electron-builder --config electron-builder.config.cjs",
     "dist:mac": "npm run build && electron-builder --config electron-builder.config.cjs --mac",
