@@ -479,7 +479,7 @@ export async function runCueOpenApi(
               })
             }
             if (event.type === 'error_message' || status === 'error') {
-              return { ok: false, status: 502, message: 'Cue 执行出错，请在 Manus 中查看会话' }
+              return { ok: false, status: 502, code: 'turn_failed', message: 'Cue 执行出错，请在 Manus 中查看会话' }
             }
             if (status === 'waiting' || status === 'stopped') {
               const finalReply = buildFinalReply(

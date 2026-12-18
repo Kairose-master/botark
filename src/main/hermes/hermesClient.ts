@@ -86,6 +86,12 @@ interface ActiveRunState {
 
 const activeRuns = new Map<string, ActiveRunState>()
 
+const HERMES_CONNECT_TIMEOUT_MS = 45_000
+const HERMES_STREAM_IDLE_TIMEOUT_MS = 90_000
+const HERMES_STREAM_MAX_TURN_MS = 10 * 60_000
+const MAX_HERMES_ERROR_BODY_BYTES = 64 * 1024
+const MAX_HERMES_JSON_BODY_BYTES = 8 * 1024 * 1024
+
 function isLoopbackUrl(urlStr: string): boolean {
   try {
     const host = new URL(urlStr).hostname.toLowerCase()
@@ -124,8 +130,85 @@ function buildAuthHeaders(apiKey?: string, extra?: Record<string, string>): Reco
   return headers
 }
 
-async function readErrorMessage(res: Response): Promise<{ message: string; code?: string; body?: unknown }> {
-  const text = await res.text().catch(() => '')
+async function readBoundedBodyText(
+  res: Response,
+  opts: { maxBytes: number; signal?: AbortSignal; startedAtMs?: number }
+): Promise<{ text: string; truncated: boolean; timedOut?: 'idle' | 'total' }> {
+  if (!res.body) return { text: '', truncated: false }
+  const contentLength = Number(res.headers.get('content-length'))
+  if (Number.isFinite(contentLength) && contentLength > opts.maxBytes) {
+    await res.body.cancel().catch(() => undefined)
+    return { text: '', truncated: true }
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  const idle = new AbortController()
+  const total = new AbortController()
+  const { signal } = opts
+  const streamSignal = signal
+    ? AbortSignal.any([signal, idle.signal, total.signal])
+    : AbortSignal.any([idle.signal, total.signal])
+  const totalTimer = setTimeout(
+    () => total.abort(),
+    Math.max(1, HERMES_STREAM_MAX_TURN_MS - (Date.now() - (opts.startedAtMs ?? Date.now())))
+  )
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const resetIdle = () => {
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => idle.abort(), HERMES_STREAM_IDLE_TIMEOUT_MS)
+  }
+  const cancel = () => { void reader.cancel().catch(() => undefined) }
+  streamSignal.addEventListener('abort', cancel, { once: true })
+  resetIdle()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  const timedOutReason = (): 'idle' | 'total' | undefined =>
+    signal?.aborted ? undefined : idle.signal.aborted ? 'idle' : total.signal.aborted ? 'total' : undefined
+  try {
+    signal?.throwIfAborted()
+    while (true) {
+      const { value, done } = await reader.read()
+      signal?.throwIfAborted()
+      const timedOut = timedOutReason()
+      if (timedOut) return { text: '', truncated: true, timedOut }
+      if (done) break
+      resetIdle()
+      if (size + value.byteLength > opts.maxBytes) {
+        chunks.push(value.subarray(0, opts.maxBytes - size))
+        let text = ''
+        for (const part of chunks) text += decoder.decode(part, { stream: true })
+        return { text: text + decoder.decode(), truncated: true }
+      }
+      chunks.push(value)
+      size += value.byteLength
+    }
+    let text = ''
+    for (const part of chunks) text += decoder.decode(part, { stream: true })
+    return { text: text + decoder.decode(), truncated: false }
+  } catch (error) {
+    signal?.throwIfAborted()
+    const timedOut = timedOutReason()
+    if (timedOut) return { text: '', truncated: true, timedOut }
+    return { text: '', truncated: false }
+  } finally {
+    clearTimeout(idleTimer)
+    clearTimeout(totalTimer)
+    streamSignal.removeEventListener('abort', cancel)
+    await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
+  }
+}
+
+async function readErrorMessage(
+  res: Response,
+  signal?: AbortSignal,
+  startedAtMs?: number
+): Promise<{ message: string; code?: string; body?: unknown }> {
+  const { text } = await readBoundedBodyText(res, {
+    maxBytes: MAX_HERMES_ERROR_BODY_BYTES,
+    signal,
+    startedAtMs
+  })
   if (!text) return { message: `Hermes HTTP ${res.status}` }
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>
@@ -181,7 +264,7 @@ async function hermesJsonRequest<T = unknown>(args: {
     )
     args.signal?.throwIfAborted()
     if (!res.ok) {
-      const err = await readErrorMessage(res)
+      const err = await readErrorMessage(res, timeoutController.signal)
       throw new HermesApiError(err.message, res.status, err.code, err.body)
     }
     const text = await res.text()
@@ -955,10 +1038,6 @@ export interface HermesSendResult {
   media?: MuseMediaPartView[]
 }
 
-const HERMES_CONNECT_TIMEOUT_MS = 45_000
-const HERMES_STREAM_IDLE_TIMEOUT_MS = 90_000
-const HERMES_STREAM_MAX_TURN_MS = 10 * 60_000
-
 async function openHermesStream(
   accountId: string,
   url: string,
@@ -1121,6 +1200,15 @@ function streamFailure(payload: Record<string, unknown>): HermesApiError {
   return new HermesApiError(summary || 'Hermes run failed', 502, 'run_failed')
 }
 
+function throwIfFinishReasonFailed(rawReason: unknown, payload: Record<string, unknown>): void {
+  if (typeof rawReason !== 'string') return
+  const reason = rawReason.trim().toLowerCase()
+  if (reason === 'error' || reason === 'failed') throw streamFailure(payload)
+  if (reason === 'cancelled' || reason === 'canceled' || reason === 'interrupted') {
+    throw new HermesApiError('Hermes 已取消运行', 0, 'aborted')
+  }
+}
+
 export async function streamNativeSessionTurn(args: {
   accountId: string
   baseUrl: string
@@ -1164,7 +1252,7 @@ export async function streamNativeSessionTurn(args: {
   signal.throwIfAborted()
   if (!res.ok) {
     if (state) state.dispatched = false
-    const err = await readErrorMessage(res)
+    const err = await readErrorMessage(res, signal, startedAtMs)
     throw new HermesApiError(err.message, res.status, err.code, err.body)
   }
 
@@ -1379,7 +1467,7 @@ export async function streamOpenAICompatTurn(args: {
   signal.throwIfAborted()
   if (!res.ok) {
     if (state) state.dispatched = false
-    const err = await readErrorMessage(res)
+    const err = await readErrorMessage(res, signal, startedAtMs)
     throw new HermesApiError(err.message, res.status, err.code, err.body)
   }
 
@@ -1395,11 +1483,32 @@ export async function streamOpenAICompatTurn(args: {
 
   // Non-streaming JSON fallback if server returned application/json
   if (contentType.includes('application/json')) {
-    const json = (await res.json()) as Record<string, unknown>
+    const { text: jsonText, truncated, timedOut } = await readBoundedBodyText(res, {
+      maxBytes: MAX_HERMES_JSON_BODY_BYTES,
+      signal,
+      startedAtMs
+    })
     signal.throwIfAborted()
+    if (timedOut) {
+      throw new HermesApiError(
+        timedOut === 'idle'
+          ? 'Hermes 流式响应超时（90 秒未收到数据），请重试'
+          : 'Hermes 运行超过 10 分钟上限，已停止等待',
+        504,
+        timedOut === 'idle' ? 'stream_idle_timeout' : 'turn_timeout'
+      )
+    }
+    if (truncated) throw new HermesApiError('Hermes JSON 响应超过大小限制', 502, 'response_too_large')
+    let json: Record<string, unknown>
+    try {
+      json = JSON.parse(jsonText) as Record<string, unknown>
+    } catch {
+      throw new HermesApiError('Hermes 返回了无效的 JSON 响应', 502, 'invalid_json')
+    }
     if (json['error']) throw streamFailure(json)
-    if (typeof json['id'] === 'string' && json['id']) messageId = `hermes_${json['id']}`
     const choices = Array.isArray(json['choices']) ? (json['choices'] as Array<Record<string, unknown>>) : []
+    throwIfFinishReasonFailed(choices[0]?.['finish_reason'], json)
+    if (typeof json['id'] === 'string' && json['id']) messageId = `hermes_${json['id']}`
     const msg = (choices[0]?.['message'] as Record<string, unknown> | undefined) ?? {}
     const rawText = contentToText(msg['content'])
     const { text, media } = extractInlineDataUrlImages(rawText)
@@ -1439,6 +1548,7 @@ export async function streamOpenAICompatTurn(args: {
       accumulated.append(delta['content'])
       args.callbacks.onDelta({ messageId, sessionId: effectiveSessionId, text: accumulated.preview(), done: false })
     }
+    throwIfFinishReasonFailed(choices[0]?.['finish_reason'], parsed)
     const finished = typeof choices[0]?.['finish_reason'] === 'string' && Boolean(choices[0]['finish_reason'])
     if (finished) terminal = true
     return finished

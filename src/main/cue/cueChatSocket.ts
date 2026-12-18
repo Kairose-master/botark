@@ -814,8 +814,7 @@ async function sendCueTurn(
   >()
   const turnTools = new Map<string, CueToolCall>()
   let latestReplyId: string | undefined
-  let seenUserEcho = false
-  let sentUserMessage = false
+  let confirmedLive = false
   let seenRunning = false
   let settled = false
   let inactivityTimer: ReturnType<typeof setTimeout> | undefined
@@ -918,12 +917,25 @@ async function sendCueTurn(
     const onSocketClosed = (error: Error) => settleErr(error)
 
     const markAccepted = () => {
-      if (!sentUserMessage || seenUserEcho) return
-      seenUserEcho = true
+      if (confirmedLive) return
+      confirmedLive = true
       if (requestId) {
         emitCueWatchEvent({ type: 'accepted', accountId, sessionId, requestId })
       }
     }
+
+    const frameTimestampMs = (payload: Record<string, unknown>, ev: Record<string, unknown>): number | null =>
+      toOptionalEpochMs(
+        ev['timestamp'] ?? ev['createdAt'] ?? ev['created_at'] ??
+        payload['timestamp'] ?? payload['createdAt'] ?? payload['created_at']
+      )
+
+    const referencesSentMessage = (payload: Record<string, unknown>, ev: Record<string, unknown>): boolean =>
+      [
+        ev['parentEventId'], ev['parent_event_id'], ev['userEventId'], ev['user_event_id'],
+        ev['replyToEventId'], ev['reply_to_event_id'], ev['sourceEventId'], ev['source_event_id'],
+        payload['parentEventId'], payload['parent_event_id'], payload['userMessageId'], payload['user_message_id']
+      ].some((value) => value === msgId)
 
     const progress = (id: string, nextText: string, final: boolean, incomingMedia: CueMediaPart[] = []) => {
       armInactivityTimeout()
@@ -975,6 +987,9 @@ async function sendCueTurn(
 
       if (!ev) return
       const evType = nonEmptyString(ev['type'])
+      const evTs = frameTimestampMs(payload, ev)
+      if (evTs !== null && evTs < sentAtMs - 5_000) return
+      const freshSignal = evTs !== null || referencesSentMessage(payload, ev)
 
       if (evType === 'chatDelta' && nonEmptyString(ev['sender']) === 'assistant') {
         const targetId = nonEmptyString(ev['targetEventId']) || latestReplyId || createCueEventId()
@@ -988,16 +1003,16 @@ async function sendCueTurn(
               ? ev['content']
               : ''
         if (!chunk) return
+        if (!freshSignal && !confirmedLive && !seenRunning && !previous) return
         markAccepted()
         progress(targetId, (previous?.text ?? '') + chunk, false)
         return
       }
 
       if (evType === 'chat' && nonEmptyString(ev['sender']) === 'assistant') {
-        const evTs = toOptionalEpochMs(ev['timestamp'] ?? ev['createdAt'] ?? ev['created_at'])
-        if (evTs !== null && evTs < sentAtMs - 5_000) return
         const id = nonEmptyString(ev['id']) || latestReplyId || createCueEventId()
         if (managed.completedMessages.has(id)) return
+        if (!freshSignal && !confirmedLive && !seenRunning && !messages.has(id)) return
         const fullText = readAssistantEventText(ev)
         const media = extractCueEventMedia(ev)
         if (fullText || media.length > 0 || messages.has(id)) {
@@ -1008,6 +1023,7 @@ async function sendCueTurn(
       }
 
       if (evType === 'liveStatus' || evType === 'toolUsed') {
+        if (!freshSignal && !confirmedLive && !seenRunning) return
         markAccepted()
         clearIdle()
         armInactivityTimeout()
@@ -1046,7 +1062,9 @@ async function sendCueTurn(
       if (evType === 'statusUpdate') {
         const agentStatus = nonEmptyString(ev['agentStatus'] ?? ev['status'])?.toLowerCase()
         if (agentStatus === 'running') {
-          markAccepted()
+          // A bare untimestamped `running` can be a `join_session` replay of an already-running
+          // session; wait for a user echo, fresh timestamp, or assistant output before accepting.
+          if (freshSignal || confirmedLive) markAccepted()
           seenRunning = true
           clearIdle()
           armInactivityTimeout()
@@ -1105,7 +1123,6 @@ async function sendCueTurn(
         ...(typeof att.size === 'number' ? { size: att.size } : {}),
         ...(att.file_url ? { url: att.file_url, file_url: att.file_url } : {})
       }))
-      sentUserMessage = true
       managed.ws.send(
         encodeSocketIoEvent('message', {
           id: msgId,

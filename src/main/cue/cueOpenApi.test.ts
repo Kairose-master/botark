@@ -224,4 +224,20 @@ describe('Cue over the official Manus API', () => {
       })
     )
   })
+
+  it.each([
+    [{ id: 'e1', type: 'error_message', error_message: { message: 'Quota exceeded' } }],
+    [{ id: 'e2', type: 'status_update', status_update: { agent_status: 'error' } }]
+  ])('tags terminal OpenAPI agent failures as non-retryable turn_failed (%o)', async (failureEvent) => {
+    request.mockResolvedValueOnce(Response.json({
+      ok: true,
+      messages: [
+        { id: 'u1', type: 'user_message', user_message: { content: 'Run' } },
+        failureEvent
+      ]
+    }))
+    await expect(runCueOpenApi({
+      accountId: 'cue-err', op: 'watchUntilReply', sessionId: 'task_err', expectedUserText: 'Run'
+    }, 'fixture-key')).resolves.toMatchObject({ ok: false, status: 502, code: 'turn_failed' })
+  })
 })

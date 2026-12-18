@@ -230,14 +230,14 @@ it('classifies post-acceptance stream failure as no-reply and post-acceptance ab
   await expect(aborting).rejects.toMatchObject({ code: 'no-reply', name: 'AbortError' })
 })
 
-it('retries transient OpenAPI watchUntilReply failures instead of abandoning an accepted turn', async () => {
+it.each([0, 429, 500, 503])('retries transient OpenAPI watchUntilReply failure (status %i) instead of abandoning an accepted turn', async (transientStatus) => {
   const rpc = vi.fn(async (req: CueRpcRequest): Promise<CueRpcResponse> => {
     if (req.op === 'sendMessage') {
       return { ok: true, data: { sessionId: 'task_1', awaitReply: true, afterMessageId: 'before_1' } }
     }
     if (req.op === 'watchUntilReply') {
       if (rpc.mock.calls.filter(([r]) => r.op === 'watchUntilReply').length === 1) {
-        return { ok: false, status: 500, message: 'fetch failed' }
+        return { ok: false, status: transientStatus, message: 'transient failure' }
       }
       return { ok: true, data: { done: true, reply: { id: 'ans_1', text: 'Recovered answer' } } }
     }
@@ -261,4 +261,79 @@ it('retries transient OpenAPI watchUntilReply failures instead of abandoning an 
   } finally {
     vi.useRealTimers()
   }
+})
+
+it.each([
+  [{ ok: false, status: 502, code: 'turn_failed', message: 'Cue 执行出错，请在 Manus 中查看会话' }],
+  [{ ok: false, status: 404, message: 'Task not found' }],
+  [{ ok: false, status: 422, message: 'Invalid task state' }]
+])('fails fast as no-reply on non-retryable OpenAPI poll failure (%o)', async (failure) => {
+  const rpc = vi.fn(async (req: CueRpcRequest): Promise<CueRpcResponse> => {
+    if (req.op === 'sendMessage') {
+      return { ok: true, data: { sessionId: 'task_fail', awaitReply: true, afterMessageId: 'before_1' } }
+    }
+    if (req.op === 'watchUntilReply') return failure as CueRpcResponse
+    return { ok: true, data: {} }
+  })
+  vi.stubGlobal('window', {
+    electron: {
+      cue: { onEvent: () => () => undefined, rpc }
+    }
+  })
+  vi.useFakeTimers()
+  try {
+    const adapter = new CueAdapter()
+    const send = adapter.sendMessage({ accountId: 'acc_fail', conversationId: 'bot', sessionId: 'task_fail', text: 'Hi' })
+    const rejected = expect(send).rejects.toMatchObject({ code: 'no-reply' })
+    await vi.advanceTimersByTimeAsync(5_000)
+    await rejected
+    expect(rpc.mock.calls.filter(([r]) => r.op === 'watchUntilReply')).toHaveLength(1)
+    expect(adapter.getStatus('acc_fail')).toBe('online')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('detects accountSlot switches even with an unchanged handle and keeps busy state on secondary window close', async () => {
+  let emit!: (event: CueTurnEvent) => void
+  const rpc = vi.fn(async (req: CueRpcRequest): Promise<CueRpcResponse> => {
+    if (req.op === 'listAgents') {
+      return { ok: true, data: [{ id: 'agent_shared_name', name: 'Agent', sessionId: 'sess_1' }] }
+    }
+    return { ok: true, data: {} }
+  })
+  vi.stubGlobal('window', {
+    electron: {
+      cue: {
+        onEvent: (listener: typeof emit) => { emit = listener; return () => undefined },
+        rpc,
+        authStatus: async () => ({
+          accountId: 'acc_slot', signedIn: true, handle: 'Cue用户', accountSlot: 'uid_alice'
+        })
+      }
+    }
+  })
+  const adapter = new CueAdapter()
+  await adapter.connect('acc_slot')
+  adapter.bindConversationAgent('bot_slot', 'agent_shared_name', 'acc_slot')
+  expect(adapter.listCachedAgents('acc_slot')).toHaveLength(1)
+
+  // Same nickname/handle, different stable user ID: must invalidate caches.
+  emit({ type: 'auth', accountId: 'acc_slot', signedIn: true, handle: 'Cue用户', accountSlot: 'uid_bob' })
+  expect(adapter.listCachedAgents('acc_slot')).toEqual([])
+  expect(adapter.getBoundAgentId('acc_slot', 'bot_slot')).toBeUndefined()
+
+  // Same accountSlot authenticating via a different handle source (email vs nickname) must NOT wipe caches.
+  await adapter.refreshAgents('acc_slot')
+  adapter.bindConversationAgent('bot_slot', 'agent_shared_name', 'acc_slot')
+  emit({ type: 'auth', accountId: 'acc_slot', signedIn: true, handle: 'bob@example.com', accountSlot: 'uid_bob' })
+  expect(adapter.listCachedAgents('acc_slot')).toHaveLength(1)
+  expect(adapter.getBoundAgentId('acc_slot', 'bot_slot')).toBe('agent_shared_name')
+
+  // Closing a secondary login window while busy must not wipe caches or flip offline.
+  emit({ type: 'activity', accountId: 'acc_slot', sessionId: 'sess_1', busy: true, activityCode: 'running' })
+  expect(adapter.getStatus('acc_slot')).toBe('busy')
+  emit({ type: 'auth', accountId: 'acc_slot', signedIn: false, windowClosed: true })
+  expect(adapter.getStatus('acc_slot')).toBe('busy')
+  expect(adapter.listCachedAgents('acc_slot')).toHaveLength(1)
 })

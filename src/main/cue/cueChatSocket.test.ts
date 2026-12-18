@@ -280,6 +280,101 @@ describe('Cue native Engine.IO / Socket.IO chat client', () => {
     }))
   })
 
+  it.each(['stale-timestamped', 'untimestamped-status'] as const)('does not mark a turn accepted or stream join_session replays (%s) before agent_error 4001', async (mode) => {
+    const wss = new WebSocketServer({ port: 0 })
+    servers.push(wss)
+    const port = (wss.address() as AddressInfo).port
+    const staleTs = Date.now() - 120_000
+
+    wss.on('connection', (ws) => {
+      ws.send('0{"sid":"eio_replay_guard"}')
+      ws.on('message', (data) => {
+        const packet = parseSocketIoPacket(data.toString())
+        if (packet.kind === 'connect') {
+          ws.send('40{"sid":"sio_replay_guard"}')
+          return
+        }
+        if (packet.kind !== 'event') return
+        const payload = packet.payload as { type: string; sessionId: string }
+        const emit = (event: object) =>
+          ws.send(encodeSocketIoEvent('message', { type: 'event', sessionId: payload.sessionId, event }))
+        if (payload.type === 'join_session') {
+          // Replays from a session already running on web/mobile, followed by historical events.
+          emit({
+            type: 'statusUpdate',
+            agentStatus: 'running',
+            ...(mode === 'stale-timestamped' ? { timestamp: staleTs } : {})
+          })
+          if (mode === 'stale-timestamped') {
+            emit({ type: 'toolUsed', id: 'replay_tool', tool: 'browser', title: 'Old tool', timestamp: staleTs })
+            emit({ type: 'toolUsed', id: 'replay_tool_unts', tool: 'browser', title: 'Untimestamped old tool' })
+            emit({ type: 'chatDelta', sender: 'assistant', targetEventId: 'replay_msg', delta: { content: 'Old delta' } })
+            emit({ type: 'chat', sender: 'assistant', id: 'replay_old_chat', content: 'Old untimestamped reply' })
+          }
+          return
+        }
+        if (payload.type === 'user_message') {
+          setTimeout(() => {
+            ws.send(encodeSocketIoEvent('message', {
+              type: 'agent_error', sessionId: payload.sessionId, code: 4001, message: 'Insufficient Cue credits'
+            }))
+          }, 10)
+        }
+      })
+    })
+
+    await expect(
+      sendCueNativeMessage({
+        accountId: 'acc_replay_guard',
+        sessionId: 'sess_replay_guard',
+        requestId: 'req_replay_guard',
+        text: 'run',
+        wsBaseUrl: `http://127.0.0.1:${port}`,
+        timeoutMs: 2_000
+      })
+    ).rejects.toThrow('Insufficient Cue credits')
+    expect(watchEvents.some((ev) => (ev as { type?: string }).type === 'accepted')).toBe(false)
+    expect(watchEvents.some((ev) => (ev as { type?: string }).type === 'stream')).toBe(false)
+  })
+
+  it('marks a fresh-timestamped post-send running frame accepted even without a user echo', async () => {
+    const wss = new WebSocketServer({ port: 0 })
+    servers.push(wss)
+    const port = (wss.address() as AddressInfo).port
+
+    wss.on('connection', (ws) => {
+      ws.send('0{}')
+      ws.on('message', (data) => {
+        const packet = parseSocketIoPacket(data.toString())
+        if (packet.kind === 'connect') {
+          ws.send('40{}')
+          return
+        }
+        if (packet.kind !== 'event') return
+        const payload = packet.payload as { type: string; sessionId: string }
+        if (payload.type !== 'user_message') return
+        const emit = (event: object) =>
+          ws.send(encodeSocketIoEvent('message', { type: 'event', sessionId: payload.sessionId, event }))
+        emit({ type: 'statusUpdate', agentStatus: 'running', timestamp: Date.now() })
+        emit({ type: 'chat', sender: 'assistant', id: 'fresh_reply', content: 'Done', timestamp: Date.now() })
+        emit({ type: 'statusUpdate', agentStatus: 'stopped', timestamp: Date.now() })
+      })
+    })
+
+    const result = await sendCueNativeMessage({
+      accountId: 'acc_fresh_ts',
+      sessionId: 'sess_fresh_ts',
+      requestId: 'req_fresh_ts',
+      text: 'hi',
+      wsBaseUrl: `http://127.0.0.1:${port}`,
+      timeoutMs: 2_000
+    })
+    expect(result.reply?.text).toBe('Done')
+    expect(watchEvents).toContainEqual(expect.objectContaining({
+      type: 'accepted', accountId: 'acc_fresh_ts', sessionId: 'sess_fresh_ts', requestId: 'req_fresh_ts'
+    }))
+  })
+
   it('registers one connection before proxy lookup and expires it when Engine.IO pings stop', async () => {
     let releaseProxy!: () => void
     createProxyAgent.mockImplementationOnce(() => new Promise((resolve) => { releaseProxy = () => resolve(undefined) }))
