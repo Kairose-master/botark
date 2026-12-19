@@ -19,7 +19,7 @@ import { watchUntilReply } from '@main/grok/grokRpc'
 import { importDotCredentialsFromRaw, getStoredDotAccount } from '@main/dot/dotClient'
 import { partitionForAccount } from '@main/webContentsViewManager'
 import { mentions, roomMarkdown, type CollabRoom } from '@/rooms/model'
-import { addRoom, setRoomAdministrator, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
+import { addRoom, flushRoomPersistence, setRoomAdministrator, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 import type { IncomingMessage, OutgoingMessage, PlatformAdapter } from '@adapters/types'
 import type { Bot } from '@/types'
@@ -836,16 +836,28 @@ describe('Area 3: Group Creation, Conversation & Single-Bot Remove/Move', () => 
     await p1
   })
 
-  it('E2E-T2-A3-07: Quota-Exhausted createSafeStorage & Post-stopRoom Late Reply Drop', async (ctx) => {
+  it('E2E-T2-A3-07: Quota-Exhausted Room Persistence & Post-stopRoom Late Reply Drop', async (ctx) => {
     const storeSource = await import('node:fs/promises').then((fs) =>
       fs.readFile(new URL('../../src/renderer/src/rooms/roomStore.ts', import.meta.url), 'utf8')
     )
     requireOrSkip(
       ctx,
       'M3',
-      storeSource.includes('createSafeStorage'),
-      'roomStore.ts must wrap Zustand persist storage in createSafeStorage'
+      storeSource.includes('createSafeStorage') || storeSource.includes('createShardedRoomStorage'),
+      'roomStore.ts must wrap Zustand persist storage in quota-safe persistence (createSafeStorage or createShardedRoomStorage)'
     )
+
+    const persisted = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      get length() { return persisted.size },
+      key: (i: number) => [...persisted.keys()][i] ?? null,
+      getItem: (k: string) => persisted.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        if (v.length > 4_096) throw new DOMException('Storage is full', 'QuotaExceededError')
+        persisted.set(k, v)
+      },
+      removeItem: (k: string) => { persisted.delete(k) }
+    })
 
     let emit!: (m: IncomingMessage) => void
     let finish!: (text: string) => void
@@ -885,5 +897,13 @@ describe('Area 3: Group Creation, Conversation & Single-Bot Remove/Move', () => 
     const after = useRooms.getState().rooms.find((r) => r.id === room.id)!
     expect(after.messages).toHaveLength(1)
     expect(after.finalId).toBeUndefined()
+
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => r.id === room.id
+        ? { ...r, messages: Array.from({ length: 40 }, (_, i) => ({ id: `q_${i}`, author: 'Muse', text: 'x'.repeat(2_000) })) }
+        : r)
+    }))
+    expect(() => flushRoomPersistence()).not.toThrow()
+    expect(persisted.get('botark-collaboration-rooms')).toContain(room.id)
   })
 })
