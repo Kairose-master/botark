@@ -104,6 +104,45 @@ describe('parseMediaParts', () => {
     })
     expect(parts).toEqual([])
   })
+
+  it('deduplicates the same generated image across tool paths, fs/raw URLs, signed URLs, and inline markdown (#169)', () => {
+    const parts = parseMediaParts({
+      display_text: '公园的照片\n![公园的照片](/fs/raw/workspace/generated/park.png)',
+      attachments: [
+        { type: 'image', path: 'https://muse.ai/fs/raw/workspace/generated/park.png?sig=abc&expires=999', image_id: 'img_park' }
+      ],
+      images: [
+        { path: '/home/muse/workspace/generated/park.png', image_id: 'img_park' },
+        { path: '/home/muse/workspace/generated/park_night.png', image_id: 'img_park_night' }
+      ],
+      result: { output_path: 'workspace/generated/park.png' }
+    })
+    expect(parts.map((p) => [p.path, p.imageId])).toEqual([
+      ['workspace/generated/park.png', 'img_park'],
+      ['workspace/generated/park_night.png', 'img_park_night']
+    ])
+  })
+
+  it('does not copy earlier assistant messages media out of a shared transcript snapshot (#169)', () => {
+    const parts = parseMediaParts({
+      message_id: 'msg_2',
+      transcript: {
+        messages: [
+          {
+            role: 'assistant',
+            message_id: 'msg_1',
+            content: [{ type: 'image', path: 'workspace/generated/first.png' }]
+          },
+          {
+            role: 'assistant',
+            message_id: 'msg_2',
+            content: [{ type: 'image', path: 'workspace/generated/second.png' }]
+          }
+        ]
+      }
+    })
+    expect(parts.map((p) => p.path)).toEqual(['workspace/generated/second.png'])
+  })
 })
 
 describe('history media stitching', () => {
@@ -171,6 +210,58 @@ describe('history media stitching', () => {
     expect(transcript[1]!.media?.map((m) => m.path)).toEqual([
       'workspace/generated/sichuan_tea.png',
       'workspace/generated/sichuan_tea_v2.png'
+    ])
+  })
+
+  it('deduplicates repeated presentation images across bubbles in one turn while allowing later turns (#169)', () => {
+    const rawHistory = {
+      ok: true,
+      result: {
+        chat_events: [
+          { event_name: 'message.user', message_id: 'u1', occurred_at_ms: 1000, payload: { display_text: '生成1张公园的照片' } },
+          {
+            event_name: 'delta.message_done',
+            message_id: 'a1',
+            occurred_at_ms: 1500,
+            payload: {
+              status: 'completed',
+              display_text: 'Magic，生成好了。',
+              attachments: [{ type: 'image', path: '/home/muse/workspace/generated/park.png', image_id: 'park-1' }]
+            }
+          },
+          {
+            event_name: 'message.assistant',
+            message_id: 'a2',
+            occurred_at_ms: 1800,
+            payload: {
+              display_text: '公园的照片',
+              attachments: [{ type: 'image', path: 'https://muse.ai/fs/raw/workspace/generated/park.png?sig=xyz&se=1', image_id: 'park-1' }]
+            }
+          },
+          { event_name: 'message.user', message_id: 'u2', occurred_at_ms: 2000, payload: { display_text: '再发一次这张图' } },
+          {
+            event_name: 'message.assistant',
+            message_id: 'a3',
+            occurred_at_ms: 2500,
+            payload: {
+              display_text: '好的',
+              attachments: [{ type: 'image', path: 'workspace/generated/park.png', image_id: 'park-1' }]
+            }
+          }
+        ]
+      }
+    }
+    const transcript = parseHistoryTranscript(rawHistory).filter((m) => m.role === 'bot')
+    expect(transcript.map((m) => m.media?.map((p) => p.path) ?? [])).toEqual([
+      ['workspace/generated/park.png'],
+      [],
+      ['workspace/generated/park.png']
+    ])
+    const assistants = historyAssistants(rawHistory)
+    expect(assistants.map((m) => [m.text, m.media?.map((p) => p.path) ?? []])).toEqual([
+      ['Magic，生成好了。', ['workspace/generated/park.png']],
+      ['公园的照片', []],
+      ['好的', ['workspace/generated/park.png']]
     ])
   })
 

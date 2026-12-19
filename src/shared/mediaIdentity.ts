@@ -70,13 +70,86 @@ export function stripUrlSignatureParams(raw: string): string {
   return url.toString()
 }
 
-/** Stable card key across signed-URL refreshes; matches by `imageId` or signed-stripped path. */
+function decodePathSafely(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function normalizeWorkspaceMediaPath(raw: string): string {
+  const noFileScheme = raw.replace(/^file:\/\//i, '')
+  const strippedFs = noFileScheme.replace(/^\/?fs\/raw\//i, '')
+  const wsIdx = strippedFs.search(/(?:^|\/)workspace\//i)
+  if (wsIdx >= 0) {
+    return strippedFs.slice(wsIdx).replace(/^\/+/, '')
+  }
+  return strippedFs.replace(/^\/+/, '')
+}
+
+export function isMuseFsRawHttpUrl(raw: string): boolean {
+  return /^https?:\/\/(?:[^/]*\.)?muse\.ai\/fs\/raw\//i.test(raw.trim())
+}
+
+/**
+ * Canonical media identity across streaming tool results, final attachments, and
+ * inline Markdown (`workspace/a.png`, `/home/muse/workspace/a.png`,
+ * `/fs/raw/workspace/a.png`, `https://muse.ai/fs/raw/workspace/a.png?sig=…`).
+ */
+export function canonicalMediaPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (/^data:/i.test(trimmed)) {
+    const comma = trimmed.indexOf(',')
+    if (comma < 0) return trimmed
+    return `${trimmed.slice(0, comma).toLowerCase()},${trimmed.slice(comma + 1).replace(/\s+/g, '')}`
+  }
+  const unsigned = stripUrlSignatureParams(trimmed)
+  if (/^https?:\/\//i.test(unsigned)) {
+    if (isMuseFsRawHttpUrl(unsigned)) {
+      try {
+        const url = new URL(unsigned)
+        return normalizeWorkspaceMediaPath(decodePathSafely(url.pathname))
+      } catch {
+        return unsigned
+      }
+    }
+    return unsigned
+  }
+  return normalizeWorkspaceMediaPath(unsigned)
+}
+
+/** Prefer a durable workspace path over a signed `muse.ai/fs/raw/` URL for the same file. */
+export function preferredMediaPath(current: string, incoming: string): string {
+  const cur = current.trim()
+  const next = incoming.trim()
+  if (!next) return current
+  const curIsData = /^data:/i.test(cur)
+  const nextIsData = /^data:/i.test(next)
+  if (curIsData !== nextIsData) return curIsData ? current : incoming
+  const curIsHttp = /^https?:\/\//i.test(cur)
+  const nextIsHttp = /^https?:\/\//i.test(next)
+  const curCanonical = canonicalMediaPath(cur)
+  const nextCanonical = canonicalMediaPath(next)
+  if (!curIsHttp && isMuseFsRawHttpUrl(next) && curCanonical === nextCanonical) {
+    return current
+  }
+  if (!nextIsHttp && /^workspace\//i.test(nextCanonical) && curCanonical === nextCanonical) {
+    return nextCanonical
+  }
+  return incoming
+}
+
+/** Stable card key across signed-URL refreshes; matches by `imageId` or canonical path. */
 export function mediaPartIdentity(part: MediaIdentityPart): string {
-  const byPath = part.path ? stripUrlSignatureParams(part.path) : ''
+  const byPath = part.path ? canonicalMediaPath(part.path) : ''
   return byPath || (part.imageId ? `id:${part.imageId}` : part.name || 'part')
 }
 
 export function isSameMediaPart(a: MediaIdentityPart, b: MediaIdentityPart): boolean {
   if (a.imageId && b.imageId && a.imageId === b.imageId) return true
-  return Boolean(a.path && b.path) && stripUrlSignatureParams(a.path) === stripUrlSignatureParams(b.path)
+  const pathA = a.path ? canonicalMediaPath(a.path) : ''
+  const pathB = b.path ? canonicalMediaPath(b.path) : ''
+  return Boolean(pathA && pathB) && pathA === pathB
 }

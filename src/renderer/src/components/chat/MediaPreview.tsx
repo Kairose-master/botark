@@ -1,7 +1,7 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useEffect, useMemo, useState } from 'react'
 import { Check, Copy, Download, FileText, Film, Image as ImageIcon, Maximize2, Music, X, ZoomIn, ZoomOut } from 'lucide-react'
-import { isSameMediaPart, mediaPartIdentity } from '@shared/mediaIdentity'
+import { isSameMediaPart, mediaPartIdentity, preferredMediaPath } from '@shared/mediaIdentity'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { formatBytes } from '@/lib/format'
@@ -193,15 +193,48 @@ function extractWorkspaceMarkdownImages(text: string): ChatMediaPart[] {
   return out
 }
 
-export function getMessageMedia({ role, media, text }: ChatMessage): ChatMediaPart[] {
+export function getMessageMedia({ role, media, text }: Pick<ChatMessage, 'role' | 'media' | 'text'>): ChatMediaPart[] {
   if (role === 'user') return []
-  const parts = media ?? []
-  const inlineImages = extractWorkspaceMarkdownImages(text)
-  if (inlineImages.length === 0) return parts
-  return [
-    ...parts,
-    ...inlineImages.filter((image) => !parts.some((part) => isSameMediaPart(part, image)))
-  ]
+  const out: ChatMediaPart[] = []
+  const candidates = [...(media ?? []), ...extractWorkspaceMarkdownImages(text)]
+  for (const part of candidates) {
+    const idx = out.findIndex((existing) => isSameMediaPart(existing, part))
+    if (idx < 0) {
+      out.push(part)
+      continue
+    }
+    const cur = out[idx]!
+    out[idx] = {
+      ...cur,
+      kind: cur.kind === 'image' || part.kind === 'image' ? 'image' : cur.kind,
+      path: preferredMediaPath(cur.path, part.path || cur.path),
+      name: cur.name || part.name,
+      imageId: cur.imageId || part.imageId,
+      mimeType: cur.mimeType || part.mimeType
+    }
+  }
+  return out
+}
+
+/** Layout classes keep image cards shrink-wrapped to the actual image instead of stretching to bubble width (#169). */
+export function mediaPreviewLayout(parts: ChatMediaPart[]): {
+  allImages: boolean
+  listClassName: string
+  itemClassName: (part: ChatMediaPart) => string
+} {
+  const allImages = parts.length >= 2 && parts.every((p) => looksLikeImage(p))
+  return {
+    allImages,
+    listClassName: cn(
+      'mb-1.5 w-fit max-w-[78%] gap-1.5',
+      allImages ? 'grid grid-cols-2' : 'flex flex-col items-start'
+    ),
+    itemClassName: (part) =>
+      cn(
+        'max-w-full overflow-hidden rounded-xl border border-line bg-surface shadow-soft',
+        looksLikeImage(part) ? 'w-fit justify-self-start' : 'w-full min-w-[min(100%,260px)]'
+      )
+  }
 }
 
 async function downloadHarkMedia(accountId: string, part: ChatMediaPart) {
@@ -537,17 +570,17 @@ export function WorkspaceImage({
   if (src) {
     return (
       <>
-        <div className="group/img relative bg-sunken/30">
+        <div className="group/img relative w-fit max-w-full bg-sunken/30">
           <button
             type="button"
             onClick={() => setLightboxOpen(true)}
-            className="block w-full cursor-zoom-in text-left"
+            className="block w-fit max-w-full cursor-zoom-in text-left"
             title={desktopCopy("点击放大查看", "Click to zoom in")}
           >
             <img
               src={src}
               alt={part.name || part.path}
-              className="max-h-72 max-w-full object-contain"
+              className="block max-h-72 max-w-full object-contain"
               onError={() => {
                 if (isHttp(src) && !triedProxy && accountId) {
                   setTriedProxy(true)
@@ -590,7 +623,7 @@ export function WorkspaceImage({
     )
   }
   return (
-    <div className="flex items-center gap-2 px-2.5 py-2 text-[12px]">
+    <div className="flex min-w-[220px] items-center gap-2 px-2.5 py-2 text-[12px]">
       <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-accent-50 text-accent-600">
         <ImageIcon className="size-4" aria-hidden />
       </span>
@@ -795,15 +828,12 @@ export const MediaPreview = memo(function MediaPreview({
     }
   }
 
-  const allImages = parts.length >= 2 && parts.every((p) => looksLikeImage(p))
+  const layout = mediaPreviewLayout(parts)
 
   return (
     <>
       <ul
-        className={cn(
-          'mb-1.5 max-w-[78%] gap-1.5',
-          allImages ? 'grid grid-cols-2' : 'flex flex-col'
-        )}
+        className={layout.listClassName}
         aria-label={t('Media')}
       >
       {parts.map((part) => {
@@ -826,7 +856,7 @@ export const MediaPreview = memo(function MediaPreview({
         return (
           <li
             key={key}
-            className="overflow-hidden rounded-xl border border-line bg-surface shadow-soft"
+            className={layout.itemClassName(part)}
           >
             {looksLikeImage(part) ? (
               <WorkspaceImage part={part} accountId={accountId} scope={scope} />

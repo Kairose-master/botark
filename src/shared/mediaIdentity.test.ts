@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { isSameMediaPart, mediaPartIdentity, stripUrlSignatureParams } from './mediaIdentity'
+import {
+  canonicalMediaPath,
+  isSameMediaPart,
+  mediaPartIdentity,
+  preferredMediaPath,
+  stripUrlSignatureParams
+} from './mediaIdentity'
 
 describe('shared/mediaIdentity', () => {
   it('ignores rotating Azure SAS / oaiusercontent signature params while keeping distinct files separate', () => {
@@ -57,5 +63,41 @@ describe('shared/mediaIdentity', () => {
     expect(isSameMediaPart(local, different)).toBe(false)
     expect(mediaPartIdentity({ path: '', imageId: 'file_123', name: 'a.html' })).toBe('id:file_123')
     expect(mediaPartIdentity({ path: '', name: 'a.html' })).toBe('a.html')
+  })
+
+  it('canonicalizes Muse workspace, fs/raw, VM home, and signed URLs to one identity (#169)', () => {
+    const variants = [
+      'workspace/generated/park.png',
+      '/workspace/generated/park.png',
+      'fs/raw/workspace/generated/park.png',
+      '/fs/raw/workspace/generated/park.png',
+      '/home/muse/workspace/generated/park.png',
+      'file:///home/muse/workspace/generated/park.png',
+      'https://muse.ai/fs/raw/workspace/generated/park.png?sig=rotated-1&expires=100',
+      'https://muse.ai/fs/raw/workspace/generated/park.png?sig=rotated-2&expires=200'
+    ]
+    for (const raw of variants) {
+      expect(canonicalMediaPath(raw)).toBe('workspace/generated/park.png')
+      expect(isSameMediaPart({ path: variants[0]! }, { path: raw })).toBe(true)
+      expect(mediaPartIdentity({ path: raw })).toBe('workspace/generated/park.png')
+    }
+    expect(isSameMediaPart({ path: 'workspace/generated/park.png' }, { path: 'workspace/generated/park-2.png' })).toBe(false)
+    expect(preferredMediaPath(variants[6]!, 'workspace/generated/park.png')).toBe('workspace/generated/park.png')
+    expect(preferredMediaPath('workspace/generated/park.png', variants[6]!)).toBe('workspace/generated/park.png')
+    expect(preferredMediaPath('https://files.oaiusercontent.com/a.html?sig=1', 'https://files.oaiusercontent.com/a.html?sig=2'))
+      .toBe('https://files.oaiusercontent.com/a.html?sig=2')
+  })
+
+  it('matches percent-encoded Muse fs/raw URLs against decoded CJK workspace paths and normalizes data URIs', () => {
+    expect(canonicalMediaPath('https://muse.ai/fs/raw/workspace/%E5%85%AC%E5%9B%AD.png?sig=s&se=1'))
+      .toBe('workspace/公园.png')
+    expect(isSameMediaPart(
+      { path: 'https://muse.ai/fs/raw/workspace/%E5%85%AC%E5%9B%AD.png?sig=s&se=1' },
+      { path: '/home/muse/workspace/公园.png' }
+    )).toBe(true)
+    expect(isSameMediaPart(
+      { path: 'data:image/png;base64,iVBORw0KGgo\nAAAA' },
+      { path: 'data:image/png;base64,iVBORw0KGgoAAAA' }
+    )).toBe(true)
   })
 })

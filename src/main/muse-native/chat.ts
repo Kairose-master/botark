@@ -27,6 +27,7 @@ import {
   historyAssistantsAfterTurn,
   isMuseIdleActivity,
   isMuseToolEvent,
+  mergeMediaPartsDedup,
   mergeMonotonic,
   mergeRichWidgets,
   museEventSessionId,
@@ -44,6 +45,7 @@ import {
   type MuseToolCall,
   type RemoteCardType
 } from './chatExtractors'
+import { isSameMediaPart } from '@shared/mediaIdentity'
 import { MuseGatewayError, type MuseNativeGateway, type SubscriptionHandle } from './gateway'
 import { abortable } from './lifecycle'
 
@@ -341,17 +343,30 @@ export async function streamChat(
   const mergeMediaList = (id: string, parts: MuseMediaPart[]): boolean => {
     if (!parts.length) return false
     const prev = media.get(id) ?? []
-    const seen = new Set(prev.map((x) => x.path))
-    const merged = [...prev]
-    let added = false
+    const accepted: MuseMediaPart[] = []
     for (const part of parts) {
-      if (seen.has(part.path)) continue
-      seen.add(part.path)
-      merged.push(part)
-      added = true
+      if (prev.some((existing) => isSameMediaPart(existing, part))) {
+        accepted.push(part)
+        continue
+      }
+      let ownedElsewhere = false
+      for (const [otherId, otherParts] of media) {
+        if (otherId !== id && otherParts.some((existing) => isSameMediaPart(existing, part))) {
+          ownedElsewhere = true
+          break
+        }
+      }
+      if (!ownedElsewhere) accepted.push(part)
     }
-    if (added) media.set(id, merged)
-    return added
+    if (!accepted.length) return false
+    const merged = mergeMediaPartsDedup(prev, accepted) ?? []
+    const changed = merged.length !== prev.length || merged.some((m, idx) => {
+      const b = prev[idx]
+      return !b || b.path !== m.path || b.kind !== m.kind || b.name !== m.name ||
+        b.imageId !== m.imageId || b.mimeType !== m.mimeType
+    })
+    if (changed) media.set(id, merged)
+    return changed
   }
 
   const ensureBubble = (id: string): void => {
@@ -415,10 +430,8 @@ export async function streamChat(
     if (!parsed.length) return false
     const target = id || order[order.length - 1] || ''
     if (!target) {
-      const seen = new Set(pendingMedia.map((x) => x.path))
       for (const part of parsed) {
-        if (!seen.has(part.path)) {
-          seen.add(part.path)
+        if (!pendingMedia.some((existing) => isSameMediaPart(existing, part))) {
           pendingMedia.push(part)
         }
       }

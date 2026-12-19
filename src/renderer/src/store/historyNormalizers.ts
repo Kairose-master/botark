@@ -1,7 +1,7 @@
 import { shallow } from 'zustand/shallow'
 import type { IncomingMessage } from '@adapters/types'
 import type { MuseHistoryMessageView } from '@shared/ipc'
-import { stripUrlSignatureParams } from '@shared/mediaIdentity'
+import { canonicalMediaPath, preferredMediaPath } from '@shared/mediaIdentity'
 import { orcaHistoryHash } from '@shared/orcaHistory'
 import { asArray, asObj, str, trimStr } from '@shared/parse'
 import type { Bot, ChatMediaPart, ChatMessage } from '@/types'
@@ -370,7 +370,7 @@ export function cueHistory(data: unknown, botId: string, accountId: string, agen
 
 function mergeMediaPart(cur: ChatMediaPart, part: ChatMediaPart): ChatMediaPart {
   const kind = cur.kind === 'image' || part.kind === 'image' ? 'image' : cur.kind
-  const path = part.path || cur.path
+  const path = preferredMediaPath(cur.path, part.path || cur.path)
   const name = cur.name || part.name
   const mimeType = cur.mimeType || part.mimeType
   const imageId = cur.imageId || part.imageId
@@ -387,7 +387,7 @@ function mergeMediaPart(cur: ChatMediaPart, part: ChatMediaPart): ChatMediaPart 
 }
 
 function mediaIndexLookup(byId: Map<string, number>, byPath: Map<string, number>, part: ChatMediaPart) {
-  const pathKey = part.path ? stripUrlSignatureParams(part.path) : ''
+  const pathKey = part.path ? canonicalMediaPath(part.path) : ''
   const idx = (part.imageId ? byId.get(part.imageId) : undefined) ?? (pathKey ? byPath.get(pathKey) : undefined)
   return { pathKey, idx }
 }
@@ -429,7 +429,7 @@ function prevMediaMerge(
   for (let i = 0; i < out.length; i += 1) {
     const part = out[i]!
     if (part.imageId) byId.set(part.imageId, i)
-    if (part.path) byPath.set(stripUrlSignatureParams(part.path), i)
+    if (part.path) byPath.set(canonicalMediaPath(part.path), i)
   }
   let changed = base !== prev
   for (const part of incoming) {

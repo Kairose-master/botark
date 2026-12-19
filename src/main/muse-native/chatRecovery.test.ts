@@ -486,6 +486,57 @@ describe('Muse turn ownership and deadline', () => {
     channel.stop()
   })
 
+  it('renders a generated image only once across tool completion and presentation carrier bubbles (#169)', async () => {
+    const fake = new FakeGateway()
+    const gateway = fake as unknown as MuseNativeGateway
+    const channel = new MuseChatChannel(gateway)
+    const accepted = deferred<void>()
+    const finalById = new Map<string, { text: string; media?: Array<{ path: string }> }>()
+    const turn = streamChat(gateway, channel, {
+      text: '生成1张公园的照片', nodeId: 'dev', sessionId: 'sess_1', onAck: () => accepted.resolve()
+    }, (u) => {
+      if (u.done) finalById.set(u.messageId, { text: u.text, media: u.media })
+    }, { settleMs: 5, timeoutMs: 2000 })
+    try {
+      await accepted.promise
+      fake.pushChatEvent('delta.message_start', { session_id: 'sess_1', message_id: 'bot_1' }, 1)
+      fake.pushChatEvent('delta.text_append', { session_id: 'sess_1', message_id: 'bot_1', text: 'Magic，生成好了。' }, 2)
+      fake.pushChatEvent('delta.message_done', { session_id: 'sess_1', message_id: 'bot_1', status: 'completed', display_text: 'Magic，生成好了。' }, 3)
+      fake.pushChatEvent('delta.tool_start', { session_id: 'sess_1', message_id: 'bot_1', tool_id: 'img_call', name: 'generate_image' }, 4)
+      fake.pushChatEvent('delta.tool_done', {
+        session_id: 'sess_1', message_id: 'bot_1', tool_id: 'img_call',
+        result: { output_path: '/home/muse/workspace/generated/park.png', image_id: 'park_1' }
+      }, 5)
+      fake.pushChatEvent('delta.placeholder', { session_id: 'sess_1', message_id: 'bot_2', text: '公园的照片' }, 6)
+      fake.pushChatEvent('delta.presentation', {
+        session_id: 'sess_1', message_id: 'bot_2', display_text: '公园的照片',
+        attachments: [{ type: 'image', path: 'https://muse.ai/fs/raw/workspace/generated/park.png?sig=live&se=9', image_id: 'park_1' }]
+      }, 7)
+      fake.pushChatEvent('delta.message_done', {
+        session_id: 'sess_1', message_id: 'bot_2', status: 'completed', display_text: '公园的照片',
+        attachments: [{ type: 'image', path: '/fs/raw/workspace/generated/park.png', image_id: 'park_1' }]
+      }, 8)
+      fake.historyPayload = {
+        events: [
+          { event_name: 'message.user', message_id: 'usr_1', occurred_at_ms: Date.now(), payload: { display_text: '生成1张公园的照片' } },
+          {
+            event_name: 'message.assistant', message_id: 'bot_1', occurred_at_ms: Date.now() + 10,
+            payload: { display_text: 'Magic，生成好了。', attachments: [{ type: 'image', path: 'workspace/generated/park.png', image_id: 'park_1' }] }
+          },
+          {
+            event_name: 'message.assistant', message_id: 'bot_2', occurred_at_ms: Date.now() + 20,
+            payload: { display_text: '公园的照片', attachments: [{ type: 'image', path: 'https://muse.ai/fs/raw/workspace/generated/park.png?sig=hist&se=10', image_id: 'park_1' }] }
+          }
+        ]
+      }
+      await turn
+      const allImages = [...finalById.values()].flatMap((row) => row.media ?? [])
+      expect(allImages.map((m) => m.path)).toEqual(['workspace/generated/park.png'])
+    } finally {
+      channel.stop()
+    }
+  })
+
   it('clears the opening promise before retrying and drops retries after disposal', async () => {
     vi.useFakeTimers()
     const fake = new FakeGateway()

@@ -1,4 +1,5 @@
 import { asObj, str, trimStr } from '@shared/parse'
+import { canonicalMediaPath, isSameMediaPart, preferredMediaPath } from '@shared/mediaIdentity'
 
 /** Muse wire text and identifiers must be strings before decoding. */
 function museString(value: unknown): string {
@@ -1021,19 +1022,40 @@ function extractInlineImageUri(o: Record<string, unknown>, fallbackMime?: string
 
 export function parseMediaParts(payload: Record<string, unknown>): MuseMediaPart[] {
   const out: MuseMediaPart[] = []
-  const seen = new Set<string>()
+  const byPath = new Map<string, number>()
+  const byImageId = new Map<string, number>()
   const push = (kind: 'image' | 'file', rawPath: string, extra?: Partial<MuseMediaPart>) => {
     const p = normalizeMediaPath(rawPath)
-    if (!p || seen.has(p)) return
-    seen.add(p)
+    if (!p) return
+    const key = canonicalMediaPath(p)
+    const imageId = extra?.imageId
+    const existingIdx = (imageId ? byImageId.get(imageId) : undefined) ?? (key ? byPath.get(key) : undefined)
     const effectiveKind: 'image' | 'file' =
       kind === 'image' || isImageHint(p, extra?.mimeType) ? 'image' : 'file'
     const name = extra?.name || (/^data:/i.test(p) ? 'image.png' : p.split('/').pop()?.split('?')[0] || p)
+    if (existingIdx !== undefined) {
+      const cur = out[existingIdx]!
+      const merged: MuseMediaPart = {
+        ...cur,
+        kind: cur.kind === 'image' || effectiveKind === 'image' ? 'image' : cur.kind,
+        path: preferredMediaPath(cur.path, p),
+        name: cur.name || name,
+        imageId: cur.imageId || imageId,
+        mimeType: cur.mimeType || extra?.mimeType
+      }
+      out[existingIdx] = merged
+      if (key) byPath.set(key, existingIdx)
+      if (merged.imageId) byImageId.set(merged.imageId, existingIdx)
+      return
+    }
+    const idx = out.length
+    if (key) byPath.set(key, idx)
+    if (imageId) byImageId.set(imageId, idx)
     out.push({
       kind: effectiveKind,
       path: p,
       name,
-      imageId: extra?.imageId,
+      imageId,
       mimeType: extra?.mimeType
     })
   }
@@ -1174,9 +1196,17 @@ export function parseMediaParts(payload: Record<string, unknown>): MuseMediaPart
 
   const transcript = asObj(payload['transcript'])
   if (transcript && Array.isArray(transcript['messages'])) {
-    for (const msg of transcript['messages'] as unknown[]) {
-      const mm = asObj(msg)
-      if (!mm || mm['role'] === 'user') continue
+    const selfId = assistantMessageId(payload)
+    const assistantMsgs = (transcript['messages'] as unknown[])
+      .map((msg) => asObj(msg))
+      .filter((mm): mm is Record<string, unknown> => Boolean(mm) && mm!['role'] !== 'user')
+    const matching = selfId
+      ? assistantMsgs.filter((mm) => {
+          const mid = museString(mm['message_id'] || mm['id'])
+          return !mid || mid === selfId
+        })
+      : assistantMsgs
+    for (const mm of (matching.length ? matching : assistantMsgs.slice(-1))) {
       inspectObject(mm, 1)
     }
   }
@@ -1395,6 +1425,22 @@ function historyRichWidgets(list: Record<string, unknown>[]): Map<string, MuseRi
   return byMessage
 }
 
+function filterTurnDuplicateMedia(
+  id: string,
+  parts: MuseMediaPart[] | undefined,
+  turnMediaById: Map<string, MuseMediaPart[]>
+): MuseMediaPart[] | undefined {
+  if (!parts?.length) return undefined
+  const filtered = parts.filter((part) => {
+    for (const [otherId, otherParts] of turnMediaById) {
+      if (otherId !== id && otherParts.some((existing) => isSameMediaPart(existing, part))) return false
+    }
+    return true
+  })
+  if (filtered.length) turnMediaById.set(id, mergeMediaPartsDedup(turnMediaById.get(id), filtered) ?? filtered)
+  return filtered.length ? filtered : undefined
+}
+
 /** Assistant rows from chat.history (`{ok,result:{events|chat_events|messages}}`), oldest first. */
 export function historyAssistants(raw: unknown): HistoryRow[] {
   const list = extractRawHistoryEvents(raw)
@@ -1402,6 +1448,7 @@ export function historyAssistants(raw: unknown): HistoryRow[] {
   const richByMessage = historyRichWidgets(list)
   const rows: Array<HistoryRow & { at: number }> = []
   let pendingToolMedia: MuseMediaPart[] = []
+  const turnMediaById = new Map<string, MuseMediaPart[]>()
   for (const e of list) {
     const p = asObj(e['payload']) ?? {}
     const name = museString(e['event_name']) || museString(e['event']) || museString(e['type'])
@@ -1409,11 +1456,14 @@ export function historyAssistants(raw: unknown): HistoryRow[] {
     const mergedPayload = { ...e, ...p }
     if ((TOOL_EVENT.test(name) || /attachment|media|artifact/i.test(name)) && !/assistant/.test(name)) {
       const tm = parseMediaParts(mergedPayload)
-      if (tm.length) pendingToolMedia.push(...tm)
+      if (tm.length) pendingToolMedia = mergeMediaPartsDedup(pendingToolMedia, tm) ?? []
       continue
     }
     if (!isAssistantHistoryEvent(name, mergedPayload)) {
-      if (/message\.user/i.test(name) || role === 'user') pendingToolMedia = []
+      if (/message\.user/i.test(name) || role === 'user') {
+        pendingToolMedia = []
+        turnMediaById.clear()
+      }
       continue
     }
     const text = assistantTextFromPayload(mergedPayload)
@@ -1422,15 +1472,10 @@ export function historyAssistants(raw: unknown): HistoryRow[] {
     const id = assistantMessageId(mergedPayload) || museString(e['id'])
     const rw = richByMessage.get(id)
     const ownMedia = parseMediaParts(mergedPayload)
-    const combinedMedia = [...pendingToolMedia, ...ownMedia]
+    const combined = mergeMediaPartsDedup(pendingToolMedia, ownMedia)
     pendingToolMedia = []
-    const dedupMedia: MuseMediaPart[] = []
-    const seen = new Set<string>()
-    for (const m of combinedMedia) {
-      if (seen.has(m.path)) continue
-      seen.add(m.path)
-      dedupMedia.push(m)
-    }
+    const dedupMedia = filterTurnDuplicateMedia(id, combined, turnMediaById) ?? []
+    if (!text && !w.length && !rw?.length && !dedupMedia.length) continue
     rows.push({
       id,
       text,
@@ -1554,29 +1599,37 @@ function userTextFromPayload(p: Record<string, unknown>, e: Record<string, unkno
   return ''
 }
 
-function mergeMediaPartsDedup(
+export function mergeMediaPartsDedup(
   a: MuseMediaPart[] | undefined,
   b: MuseMediaPart[] | undefined
 ): MuseMediaPart[] | undefined {
   if (!a?.length && !b?.length) return undefined
   const out: MuseMediaPart[] = []
   const byPath = new Map<string, number>()
+  const byImageId = new Map<string, number>()
   for (const list of [a, b]) {
     if (!list) continue
     for (const part of list) {
-      const idx = byPath.get(part.path)
+      const key = part.path ? canonicalMediaPath(part.path) : ''
+      const idx = (part.imageId ? byImageId.get(part.imageId) : undefined) ?? (key ? byPath.get(key) : undefined)
       if (idx === undefined) {
-        byPath.set(part.path, out.length)
+        const nextIdx = out.length
+        if (key) byPath.set(key, nextIdx)
+        if (part.imageId) byImageId.set(part.imageId, nextIdx)
         out.push(part)
       } else {
         const cur = out[idx]!
-        out[idx] = {
+        const merged: MuseMediaPart = {
           ...cur,
           kind: cur.kind === 'image' || part.kind === 'image' ? 'image' : cur.kind,
+          path: preferredMediaPath(cur.path, part.path || cur.path),
           name: cur.name || part.name,
           mimeType: cur.mimeType || part.mimeType,
           imageId: cur.imageId || part.imageId
         }
+        out[idx] = merged
+        if (key) byPath.set(key, idx)
+        if (merged.imageId) byImageId.set(merged.imageId, idx)
       }
     }
   }
@@ -1591,6 +1644,7 @@ export function parseHistoryTranscript(raw: unknown): MuseHistoryMessage[] {
   const byId = new Map<string, MuseHistoryMessage & { seq: number; hasRealTs: boolean }>()
   let pendingToolMedia: MuseMediaPart[] = []
   let lastBotId: string | null = null
+  const turnMediaById = new Map<string, MuseMediaPart[]>()
   const baseFallbackTs = Date.now() - (list.length + 60) * 1000
   let lastKnownTs = 0
   let idx = 0
@@ -1608,7 +1662,8 @@ export function parseHistoryTranscript(raw: unknown): MuseHistoryMessage[] {
         const rawRefId = assistantMessageId(mergedPayload)
         const existingBot = rawRefId ? byId.get(`muse_native_${rawRefId}`) : undefined
         if (existingBot && existingBot.role === 'bot') {
-          existingBot.media = mergeMediaPartsDedup(existingBot.media, extraMedia)
+          const merged = mergeMediaPartsDedup(existingBot.media, extraMedia)
+          existingBot.media = filterTurnDuplicateMedia(existingBot.id, merged, turnMediaById)
         } else {
           pendingToolMedia = mergeMediaPartsDedup(pendingToolMedia, extraMedia) ?? []
         }
@@ -1628,9 +1683,12 @@ export function parseHistoryTranscript(raw: unknown): MuseHistoryMessage[] {
       // Flush any dangling media from the previous assistant turn before resetting for the next turn
       if (pendingToolMedia.length && lastBotId) {
         const prevBot = byId.get(lastBotId)
-        if (prevBot) prevBot.media = mergeMediaPartsDedup(prevBot.media, pendingToolMedia)
+        if (prevBot) {
+          prevBot.media = filterTurnDuplicateMedia(prevBot.id, mergeMediaPartsDedup(prevBot.media, pendingToolMedia), turnMediaById)
+        }
       }
       pendingToolMedia = []
+      turnMediaById.clear()
       const text = userTextFromPayload(p, e)
       if (!text) continue
       const prev = byId.get(id)
@@ -1649,8 +1707,9 @@ export function parseHistoryTranscript(raw: unknown): MuseHistoryMessage[] {
       const ownMedia = parseMediaParts(mergedPayload)
       const combinedMedia = mergeMediaPartsDedup(pendingToolMedia, ownMedia)
       pendingToolMedia = []
-      if (!text && !w.length && !rw?.length && !combinedMedia?.length) continue
       const prev = byId.get(id)
+      const mediaForRow = filterTurnDuplicateMedia(id, mergeMediaPartsDedup(prev?.media, combinedMedia), turnMediaById)
+      if (!text && !w.length && !rw?.length && !mediaForRow?.length && !prev) continue
       byId.set(id, {
         id,
         role: 'bot',
@@ -1659,7 +1718,7 @@ export function parseHistoryTranscript(raw: unknown): MuseHistoryMessage[] {
         hasRealTs: Boolean(prev?.hasRealTs || hasRealTs),
         widgets: w.length ? w : prev?.widgets,
         richWidgets: rw,
-        media: mergeMediaPartsDedup(prev?.media, combinedMedia),
+        media: mediaForRow,
         seq: prev?.seq ?? seq
       })
       lastBotId = id
@@ -1667,7 +1726,9 @@ export function parseHistoryTranscript(raw: unknown): MuseHistoryMessage[] {
   }
   if (pendingToolMedia.length && lastBotId) {
     const prevBot = byId.get(lastBotId)
-    if (prevBot) prevBot.media = mergeMediaPartsDedup(prevBot.media, pendingToolMedia)
+    if (prevBot) {
+      prevBot.media = filterTurnDuplicateMedia(prevBot.id, mergeMediaPartsDedup(prevBot.media, pendingToolMedia), turnMediaById)
+    }
   }
   const rows = [...byId.values()]
   rows.sort((a, b) => (a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.seq - b.seq))
