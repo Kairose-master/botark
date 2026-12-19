@@ -4,10 +4,13 @@
  * AES-256-GCM wire layout matches Apple `CryptoKit.AES.GCM.SealedBox(combined:)`:
  *   combined = 12-byte nonce || ciphertext || 16-byte authentication tag (standard base64)
  */
-import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
+import { decodeBase64Url, randomToken, safeEqual, sha256Hex as sha256HexBytes } from '../crypto/primitives'
+
+export { decodeBase64Url, encodeBase64Url, randomToken, safeEqual, sha256 } from '../crypto/primitives'
 
 export function generateRandomToken(byteLength = 32): string {
-  return randomBytes(byteLength).toString('base64url')
+  return randomToken(byteLength)
 }
 
 export function generateAes256KeyBase64Url(): string {
@@ -15,7 +18,7 @@ export function generateAes256KeyBase64Url(): string {
 }
 
 export function decodeBase64UrlKey(keyBase64Url: string): Buffer {
-  const buf = Buffer.from(keyBase64Url.trim(), 'base64url')
+  const buf = Buffer.from(decodeBase64Url(keyBase64Url))
   if (buf.length !== 32) {
     throw new Error(`Invalid AES-256 key length: expected 32 bytes, got ${buf.length}`)
   }
@@ -29,7 +32,7 @@ export function deriveKeyFromPassphrase(passphrase: string, salt: Buffer): Buffe
 }
 
 export function sha256Hex(input: string): string {
-  return createHash('sha256').update(input, 'utf8').digest('hex')
+  return sha256HexBytes(input)
 }
 
 export function fingerprintFromKey(keyBase64Url: string): string {
@@ -37,10 +40,7 @@ export function fingerprintFromKey(keyBase64Url: string): string {
 }
 
 export function safeEqualText(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8')
-  const bufB = Buffer.from(b, 'utf8')
-  if (bufA.length !== bufB.length) return false
-  return timingSafeEqual(bufA, bufB)
+  return safeEqual(a, b)
 }
 
 /**

@@ -44,6 +44,7 @@ import {
   type MobileSendResult,
   type MobileSyncStateView
 } from '@shared/mobileSync'
+import { PEER_SYNC_CHANNELS, type PeerSyncStateView } from '@shared/peerSync'
 
 const bridge: BotHubBridge = {
   platform: process.platform,
@@ -363,6 +364,20 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.createRoomCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.createRoomCommand, handler)
+    }
+  },
+  peerSync: {
+    getState: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.getState),
+    setEnabled: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setEnabled, input),
+    createInvite: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.createInvite),
+    acceptInvite: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.acceptInvite, input),
+    confirmSas: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.confirmSas, input),
+    rejectSas: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.rejectSas, input),
+    revoke: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revoke, input),
+    onStateChanged: (listener) => {
+      const handler = (_event: unknown, payload: PeerSyncStateView) => listener(payload)
+      ipcRenderer.on(PEER_SYNC_CHANNELS.stateChanged, handler)
+      return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.stateChanged, handler)
     }
   },
   vault: {

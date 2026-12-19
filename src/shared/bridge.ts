@@ -100,6 +100,12 @@ import type {
   MobileSyncStateView,
   MobileWorkspaceSnapshot
 } from './mobileSync'
+import type {
+  PeerSyncInviteInput,
+  PeerSyncPeerInput,
+  PeerSyncSetEnabledInput,
+  PeerSyncStateView
+} from './peerSync'
 
 /** Controls embedded platform web sessions (Electron WebContentsView). */
 export interface WebViewBridge {
@@ -336,6 +342,17 @@ export interface MobileSyncBridge {
   onCreateRoomCommand?(listener: (command: MobileRoomCreateCommand) => MobileRoomCreateResult): () => void
 }
 
+export interface PeerSyncBridge {
+  getState(): Promise<PeerSyncStateView>
+  setEnabled(input: PeerSyncSetEnabledInput): Promise<PeerSyncStateView>
+  createInvite(): Promise<PeerSyncStateView>
+  acceptInvite(input: PeerSyncInviteInput): Promise<PeerSyncStateView>
+  confirmSas(input: PeerSyncPeerInput): Promise<PeerSyncStateView>
+  rejectSas(input: PeerSyncPeerInput): Promise<PeerSyncStateView>
+  revoke(input: PeerSyncPeerInput): Promise<PeerSyncStateView>
+  onStateChanged(listener: (state: PeerSyncStateView) => void): () => void
+}
+
 export interface VaultBridge {
   status(request?: VaultStatusRequest): Promise<SecurityVaultStatus>
   getSecret(key: string): Promise<string | null>
@@ -369,6 +386,7 @@ export interface BotHubBridge {
   readonly dsBot?: DsBotBridge
   readonly orca?: OrcaBridge
   readonly mobileSync?: MobileSyncBridge
+  readonly peerSync?: PeerSyncBridge
   readonly slack?: SlackBridge
   readonly workspace?: WorkspaceBridge
   readonly workspacePortal?: PortalBridge

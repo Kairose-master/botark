@@ -1,6 +1,6 @@
 # PeerSync: BotArk-to-BotArk messaging
 
-**Status:** design draft (PR 1). No runtime code.
+**Status:** PR 2a adds the crypto foundation, identity, invite store, and the pairing socket (`/peer/v1`, Noise IK, mutual SAS). Human DM envelopes are still PR 2b.
 **Upstream:** [qybaihe/botark#175](https://github.com/qybaihe/botark/issues/175) and the maintainer note on that issue.
 
 Two BotArk profiles pair and exchange human DMs. Later, each owner can dispatch **their own** local bots into a shared room. Platform logins never leave the machine that holds them. Review items are in [Questions](#questions-for-maintainer-review); each has a proposed default.
@@ -33,8 +33,8 @@ Two BotArk profiles pair and exchange human DMs. Later, each owner can dispatch 
 | PR | Lands | Behavior |
 | --- | --- | --- |
 | 1 | This doc | None |
-| 2a | `src/main/crypto/`, identity, invite, peer store | No socket |
-| 2b | WebSocket, Noise session, envelope, outbox/ack, human DM UI | `dm.v1` only |
+| 2a | `src/main/crypto/`, identity, invite, peer store, pairing socket | Noise IK + mutual SAS. No `dm` |
+| 2b | envelope, outbox/ack, human DM UI | `dm.v1` only |
 | 3a | Group rooms | Roster, fan-out, ordering |
 | 3b | Bot dispatch and guardrails | Owner-scoped bots |
 | 4 | Optional self-hosted micro-relay | Ciphertext only |
@@ -49,20 +49,21 @@ Mobile sync treats a paired phone as the same user. `POST /api/mobile/v1/pair` m
 | IPC | `bothub:mobile-sync:*` | `bothub:peer-sync:*` via `registerPeerSyncIpc()` beside `registerMobileSyncIpc()` in `src/main/index.ts` |
 | Secrets | Device token hashes on disk | Private `idKey` in `securityVault` |
 | Other state | — | `userData/peer-sync/` |
-| Listener | `19472`, `0.0.0.0`, `/api/mobile/v1/ws` | Other port, private/Tailscale bind, other path |
+| Listener | `19472`, `0.0.0.0`, `/api/mobile/v1/ws` | `19552`, loopback plus LAN/Tailscale (never `0.0.0.0`), `/peer/v1` |
 
 **What exists today.** `src/main/muse-native/noise.ts` is a `Noise_XX_25519_AESGCM_SHA256` **initiator only**: exported `CipherState` and `NoiseXXInitiator`, private `SymmetricState`. AES-GCM with AAD, nonce = big-endian u64 at IV bytes 4..11, keys from its HMAC-SHA256 `hkdf2` and `split()`. The prologue is empty (`mixHash` of an empty buffer). Pattern: `-> e` / `<- e, ee, s, es` / `-> s, se`. `gateway.ts` builds `NoiseXXInitiator`; `methodsAndGateway.test.ts` uses `CipherState`. Leave `src/main/dsbot/dsBotNoise.ts` alone: that is `Noise_IK_25519_ChaChaPoly_SHA256` for DS Bot, a different cipher.
 
 **Lift (PR 2a).** `src/main/crypto/noise/` exports `CipherState`, `SymmetricState`, and `HandshakeState` for XX and IK, each as initiator or responder. `src/main/muse-native/noise.ts` re-exports the XX initiator and `CipherState` so Muse’s bytes do not change (empty prologue, XX only).
 
-**PeerSync pattern.** `Noise_IK_25519_AESGCM_SHA256`: `-> e, es, s, ss` / `<- e, ee, se`. The invite already holds the responder’s static public key, so IK is the match. Ephemeral DH gives forward secrecy. The prologue is the canonical protocol version and header bytes (Muse keeps the empty prologue). Session keys come from Noise `split()`, not from a hand-rolled X25519 plus `hkdfSync` plus a header copied into the plaintext. After the handshake, the JSON payload rides inside Noise transport. `hkdfSync` is used only to turn the handshake hash into a 6-digit SAS for the Accept screen. `peerId` (hash of the static public key) is the long-term name; the SAS is only the pairing check.
+**PeerSync pattern.** `Noise_IK_25519_AESGCM_SHA256`: `-> e, es, s, ss` / `<- e, ee, se`. The invite already holds the responder’s static public key, so IK is the match. Ephemeral DH gives forward secrecy. The prologue is the UTF-8 label `botark-peersync` followed by the byte `0x01` (Muse keeps the empty prologue). Session keys come from Noise `split()`, not from a hand-rolled X25519 plus `hkdfSync` plus a header copied into the plaintext. After the handshake, `pair.accept` and `pair.revoke` ride inside Noise transport. `hkdfSync` is used only to turn the handshake hash into a 6-digit SAS for the Accept screen (`info = "botark-peer-sas-v1"`, first 4 bytes as uint32 mod 10^6). `peerId` is the first 26 characters of `base32(sha256(idKey.pub))`; the SAS is only the pairing check.
 
-**Primitives.** `src/main/crypto/primitives.ts` holds `randomToken`, `sha256`, `safeEqual`, and base64url. PR 2a does not edit `mobileSyncCrypto.ts`: its exports and the CryptoKit combined layout (12-byte IV ‖ ciphertext ‖ 16-byte tag) stay as they are. PeerSync does not call `deriveKeyFromPassphrase` or `fingerprintFromKey` (8 hex chars, 32 bits).
+**Primitives.** `src/main/crypto/primitives.ts` holds `randomToken`, `sha256`, `safeEqual`, and base64url. `mobileSyncCrypto.ts` re-exports those helpers. Its existing exports and the CryptoKit combined layout (12-byte IV ‖ ciphertext ‖ 16-byte tag) stay as they are. PeerSync does not call `deriveKeyFromPassphrase` or `fingerprintFromKey` (8 hex chars, 32 bits).
 
-**Keys and files.** One seed: `setVaultSecret('internal.peer-sync.idKey', …)`. `securityVault.ts` writes `bothub-vault.json` through Electron `safeStorage` and refuses renderer IPC for `internal.*`. Derive the X25519 static key and an Ed25519 signing key from that seed. On disk, only public peer state:
+**Keys and files.** One vault entry: `setVaultSecret('internal.peer-sync.idKey', …)`. `securityVault.ts` writes `bothub-vault.json` through Electron `safeStorage` and refuses renderer IPC for `internal.*`. The entry holds an Ed25519 signing seed and an X25519 static seed. If `safeStorage` is unavailable, PeerSync stays off and Settings shows why; nothing falls back to plaintext. On disk, only public peer state:
 
 ```
-userData/peer-sync/peers.json        peerId, static pub, status, accepted SAS
+userData/peer-sync/peers.json        peerId, public keys, status, safety number, deny list
+userData/peer-sync/invites.json      token hash, expiry, failure count
 userData/peer-sync/transcripts/      DM and, later, room messages
 userData/peer-sync/outbox.json       PR 2b unacked envelopes
 ```
@@ -84,7 +85,7 @@ Inside the Noise transport the payload is JSON, not a second AES layer:
 { "v": 1, "id": "…", "type": "dm", "from": "<peerId>", "body": "…" }
 ```
 
-Pending invite (memory only, until accept or drop):
+Pending invite (the raw token stays in memory for the copyable link; only the hash is written to `userData/peer-sync/invites.json`):
 
 | Field | Rule |
 | --- | --- |
@@ -107,7 +108,7 @@ PR 2b handles `dm` and `ack` only. A `roster` or `bot-reply` arriving then is an
 
 PR 2 advertises **`dm.v1` only**. It does not advertise `room.v1`, `bot_dispatch.v1`, `attachments.v1`, or `relay.v1`. Unknown types are parsed and ignored. Mobile caps (`snapshot-patch-v1`, `orca-platform-v1`, `room-create-v1`) are a different vocabulary.
 
-IPC uses the same shape as `MOBILE_SYNC_CHANNELS`, under `bothub:peer-sync:`: `get-state`, `start`, `stop`, `rotate-invite`, `accept`, `decline`, `revoke`, `send`, `state-changed`, `inbound`. Mutations use the desktop-window sender check from `registerWorkspaceIpc`.
+IPC uses the same shape as `MOBILE_SYNC_CHANNELS`, under `bothub:peer-sync:`. PR 2a registers `get-state`, `set-enabled`, `create-invite`, `accept-invite`, `confirm-sas`, `reject-sas`, `revoke`, and `state-changed`. `send` and `inbound` wait for PR 2b. Mutations use the desktop-window sender check from `registerWorkspaceIpc` and reject webview frames.
 
 **Relay (PR 4 only).** A process with no accounts and no vault. It reads an outer recipient id, forwards the opaque Noise frame (64 KiB cap), and forgets it. It cannot finish IK. Direct sockets stay the default when a LAN or Tailscale address is reachable.
 
