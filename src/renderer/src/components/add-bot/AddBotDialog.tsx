@@ -1,4 +1,4 @@
-import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { desktopCopy, desktopNotice, desktopPair, useDesktopLocale } from '@/lib/desktopCopy'
 import { GeminiConnectForm } from '@/components/gemini/GeminiConnectForm'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react'
 import { getPlatform } from '@adapters/platforms'
@@ -809,8 +809,7 @@ export function LoginWaiting({
   const actionRef = useRef<HTMLButtonElement>(null)
   const importInstructionsId = useId()
   const t = useT()
-  const locale = usePrefsStore((s) => s.locale)
-  const tr = (zh: string, en: string) => (locale === 'en' ? en : zh)
+  const tr = desktopPair
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [rawInput, setRawInput] = useState('')
@@ -1234,8 +1233,7 @@ function NameStep({
   const inputRef = useRef<HTMLInputElement>(null)
   const finalName = name.trim() || defaultName
   const t = useT()
-  const locale = usePrefsStore((s) => s.locale)
-  const tr = (zh: string, en: string) => (locale === 'en' ? en : zh)
+  const tr = desktopPair
   const isDuplicateName = takenNames.some(
     (existing) => existing.trim().toLowerCase() === finalName.toLowerCase()
   )
