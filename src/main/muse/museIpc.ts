@@ -1,5 +1,12 @@
 import { ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
-import { MUSE_CHANNELS, type MuseEnsureRequest, type MuseRpcRequest, type WebViewBounds } from '@shared/ipc'
+import {
+  MUSE_CHANNELS,
+  type MuseEnsureRequest,
+  type MuseRpcRequest,
+  type MuseWorkspaceDownloadRequest,
+  type MuseWorkspaceFileRequestOptions,
+  type WebViewBounds
+} from '@shared/ipc'
 import { WebContentsViewManager } from '../webContentsViewManager'
 import { MuseSessionManager } from './museSessionManager'
 import {
@@ -75,6 +82,25 @@ function parseEnsure(value: unknown): MuseEnsureRequest {
     show: v['show'] === true,
     bounds: v['bounds'] as WebViewBounds | undefined
   }
+}
+
+function parseFileRequestOptions(value: unknown): MuseWorkspaceFileRequestOptions | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Invalid file request options')
+  const v = value as Record<string, unknown>
+  for (const key of ['artifactId', 'name', 'sessionId', 'mimeType', 'path'] as const) {
+    if (v[key] !== undefined && typeof v[key] !== 'string') throw new TypeError(`Invalid file request ${key}`)
+  }
+  return value as MuseWorkspaceFileRequestOptions
+}
+
+function parseDownloadRequest(value: unknown): MuseWorkspaceDownloadRequest {
+  const opts = parseFileRequestOptions(value) as MuseWorkspaceDownloadRequest | undefined
+  if (!opts) throw new TypeError('Invalid workspace download request')
+  if (!opts.path?.trim() && !opts.artifactId?.trim() && !opts.name?.trim()) {
+    throw new TypeError('Workspace download requires a path, artifactId, or name')
+  }
+  return opts
 }
 
 let registered = false
@@ -230,9 +256,14 @@ export function registerMuseIpc(): void {
   })
 
 
-  ipcMain.handle(MUSE_CHANNELS.previewWorkspaceFile, async (event, accountId: unknown, path: unknown) => {
+  ipcMain.handle(MUSE_CHANNELS.previewWorkspaceFile, async (event, accountId: unknown, path: unknown, options?: unknown) => {
     if (typeof accountId !== 'string' || typeof path !== 'string') throw new TypeError('Invalid preview request')
-    return managerFor(event).previewWorkspaceFile(accountId, path)
+    return managerFor(event).previewWorkspaceFile(accountId, path, parseFileRequestOptions(options))
+  })
+
+  ipcMain.handle(MUSE_CHANNELS.downloadWorkspaceFile, async (event, accountId: unknown, request: unknown) => {
+    if (typeof accountId !== 'string') throw new TypeError('Invalid accountId')
+    return managerFor(event).downloadWorkspaceFile(accountId, parseDownloadRequest(request))
   })
 
   ipcMain.handle(MUSE_CHANNELS.uploadWorkspaceFile, async (event, accountId: unknown, args: unknown) => {

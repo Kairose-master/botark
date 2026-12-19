@@ -1196,7 +1196,12 @@ export const MessageBubble = memo(function MessageBubble({
       {/* 4. Media / File / Artifact cards below message text */}
       {!mine && media.length > 0 && (
         <div className={cn('w-full', message.text && 'mt-2')}>
-          <MediaPreview parts={media} accountId={message.accountId} onOpenDoc={openDocument} />
+          <MediaPreview
+            parts={media}
+            accountId={message.accountId}
+            scope={{ agentId: message.agentId ?? botMeta?.selectedAgentId, sessionId: botMeta?.activeSessionId }}
+            onOpenDoc={openDocument}
+          />
         </div>
       )}
 

@@ -113,8 +113,10 @@ const bridge: BotHubBridge = {
     openExternal: (url) => ipcRenderer.invoke(MUSE_CHANNELS.openExternal, url),
     openHttps: (url) => ipcRenderer.invoke(MUSE_CHANNELS.openHttps, url),
     selectOption: (request) => ipcRenderer.invoke(MUSE_CHANNELS.selectOption, request),
-    previewWorkspaceFile: (accountId, path) =>
-      ipcRenderer.invoke(MUSE_CHANNELS.previewWorkspaceFile, accountId, path),
+    previewWorkspaceFile: (accountId, path, options) =>
+      ipcRenderer.invoke(MUSE_CHANNELS.previewWorkspaceFile, accountId, path, options),
+    downloadWorkspaceFile: (accountId, request) =>
+      ipcRenderer.invoke(MUSE_CHANNELS.downloadWorkspaceFile, accountId, request),
     uploadWorkspaceFile: (accountId, args) =>
       ipcRenderer.invoke(MUSE_CHANNELS.uploadWorkspaceFile, accountId, args),
     syncIdentity: (accountId) => ipcRenderer.invoke(MUSE_CHANNELS.syncIdentity, accountId),

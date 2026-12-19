@@ -1238,6 +1238,7 @@ export const ES: Record<string, string> = {
   "Muse connection is updating. Try again shortly.": "La conexión con Muse se está actualizando. Inténtalo de nuevo en unos instantes.",
   "Muse connection unavailable": "Conexión con Muse no disponible",
   "Muse did not accept this email": "Muse no ha aceptado este correo electrónico",
+  "Muse does not expose downloadable file bytes for artifact “{0}” yet. Open the built-in web session or Muse on the web to get the file.": "Muse todavía no ofrece los datos descargables del archivo para el artefacto “{0}”. Abre la sesión web integrada o Muse en la web para obtener el archivo.",
   "Muse has no Grok-style cloud computer yet. This tab is a shell for future parity — nothing to show.": "Muse todavía no tiene un ordenador en la nube al estilo de Grok. Esta pestaña es un marcador de posición para una futura paridad: no hay nada que mostrar.",
   "Muse login done in the popup window": "Inicio de sesión de Muse completado en la ventana emergente",
   "Muse memory": "Memoria de Muse",

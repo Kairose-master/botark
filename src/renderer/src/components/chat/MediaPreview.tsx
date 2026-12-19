@@ -1,4 +1,4 @@
-import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useEffect, useMemo, useState } from 'react'
 import { Check, Copy, Download, FileText, Film, Image as ImageIcon, Maximize2, Music, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { isSameMediaPart, mediaPartIdentity, preferredMediaPath } from '@shared/mediaIdentity'
@@ -52,6 +52,7 @@ function isMuseMedia(accountId: string | undefined, path: string): boolean {
   const owner = accountId ? useBotStore.getState().accounts[accountId]?.platformId : undefined
   if (owner) return owner === 'meta-muse'
   return /^\/?(?:fs\/raw\/)?workspace\//i.test(trimmed) ||
+    /^muse-artifact:\/\//i.test(trimmed) ||
     /^https?:\/\/(?:[^/]*\.)?muse\.ai\//i.test(trimmed)
 }
 
@@ -352,7 +353,11 @@ export async function fetchPlatformMediaBytes(
   if (isMuseMedia(accountId, rawPath)) {
     const muse = getBridge()?.muse
     if (muse?.previewWorkspaceFile) {
-      const preview = await muse.previewWorkspaceFile(accountId, rawPath)
+      const preview = await muse.previewWorkspaceFile(accountId, rawPath, {
+        artifactId: part.imageId,
+        name: part.name,
+        sessionId: scope?.sessionId
+      })
       return { dataBase64: preview.dataBase64, mimeType: preview.mimeType, filename: part.name }
     }
   }
@@ -774,6 +779,146 @@ function WorkspaceAV({
   )
 }
 
+const TEXT_PREVIEW_EXT = /\.(txt|md|markdown|csv|tsv|json|jsonl|log|py|ts|tsx|js|jsx|sh|sql|yaml|yml|toml|xml|html?|css)(?:[?#].*)?$/i
+const BINARY_FILE_EXT = /\.(zip|tar|gz|7z|rar|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|mp3|wav|mp4|mov|webm|exe|dmg|bin)(?:[?#].*)?$/i
+
+export function shouldAutoPreviewFile(part: ChatMediaPart): boolean {
+  const mime = (part.mimeType || '').toLowerCase()
+  if (mime.startsWith('text/') || /json|xml|javascript|yaml/.test(mime)) return true
+  const target = `${part.name || ''} ${part.path || ''}`
+  if (TEXT_PREVIEW_EXT.test(target)) return true
+  if (BINARY_FILE_EXT.test(target)) return false
+  return /^muse-artifact:\/\//i.test(part.path || '') && !/\.[a-z0-9]{2,5}$/i.test(part.name || '')
+}
+
+export function isMuseArtifactRef(path: string): boolean {
+  return /^muse-artifact:\/\//i.test(path.trim())
+}
+
+function decodeUtf8Snippet(dataBase64: string, maxChars = 1200): { text: string; truncated: boolean } {
+  const bytes = base64ToBytes(dataBase64)
+  const decoded = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+  const lines = decoded.split(/\r?\n/)
+  const head = lines.slice(0, 5).join('\n')
+  const truncated = lines.length > 5 || head.length > maxChars
+  return { text: head.slice(0, maxChars), truncated }
+}
+
+function WorkspaceFileCard({
+  part,
+  accountId,
+  scope,
+  downloading,
+  onOpen,
+  onDownload
+}: {
+  part: ChatMediaPart
+  accountId?: string
+  scope?: MediaScope
+  downloading: boolean
+  onOpen: () => void
+  onDownload: () => void
+}) {
+  useDesktopLocale()
+  const [snippet, setSnippet] = useState<{ text: string; truncated: boolean } | null>(null)
+  const [previewError, setPreviewError] = useState<string | null>(null)
+  const [retryNonce, setRetryNonce] = useState(0)
+  const autoPreview = shouldAutoPreviewFile(part)
+
+  useEffect(() => {
+    setSnippet(null)
+    setPreviewError(null)
+    if (!autoPreview || !accountId) return
+    let cancelled = false
+    void (async () => {
+      try {
+        const fetched = await fetchPlatformMediaBytes(accountId, part, scope)
+        if (cancelled) return
+        if (fetched?.dataBase64) {
+          const mime = (fetched.mimeType || part.mimeType || '').toLowerCase()
+          if (!mime || mime.startsWith('text/') || /json|xml|javascript|yaml|markdown|csv/.test(mime) || TEXT_PREVIEW_EXT.test(part.name || part.path)) {
+            const next = decodeUtf8Snippet(fetched.dataBase64)
+            if (next.text.trim()) setSnippet(next)
+          }
+        }
+      } catch (error) {
+        if (!cancelled) setPreviewError(error instanceof Error ? error.message : String(error))
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [accountId, part, scope, autoPreview, retryNonce])
+
+  const isHttpUrl = isHttp(part.path)
+  const isArtifactRef = isMuseArtifactRef(part.path)
+  const subtitle = isArtifactRef
+    ? part.mimeType || desktopCopy("对话产物 · 可预览 / 下载", "Conversation artifact · Preview or download")
+    : isHttpUrl
+      ? part.mimeType || desktopCopy("可预览 / 下载文件", "Files you can preview or download")
+      : part.path
+
+  return (
+    <div className="flex w-full flex-col gap-1.5 px-3 py-2 text-left text-[12px]">
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={onOpen}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left hover:opacity-85"
+        >
+          <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-accent-50 text-accent-600">
+            <FileText className="size-4" aria-hidden />
+          </span>
+          <span className="min-w-0">
+            <span className="block max-w-56 truncate font-medium text-ink">
+              {part.name || (!isArtifactRef ? part.path : desktopCopy("对话产物", "Conversation artifact"))}
+            </span>
+            <span className="block truncate text-caption text-ink-muted" title={subtitle}>
+              {subtitle}
+            </span>
+          </span>
+        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={onOpen}
+            className="inline-flex items-center gap-1 rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-accent-600 hover:bg-active"
+          >
+            <Maximize2 className="size-3" />{desktopCopy(" 预览", " Preview")}</button>
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={onDownload}
+            className="inline-flex items-center gap-1 rounded-full bg-accent-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-accent-700 disabled:opacity-50"
+          >
+            <Download className="size-3" /> {downloading ? desktopCopy("下载中…", "Downloading…") : desktopCopy("下载", "Download")}
+          </button>
+        </div>
+      </div>
+      {snippet && (
+        <pre
+          onClick={onOpen}
+          className="max-h-32 cursor-pointer overflow-hidden rounded-lg bg-sunken/60 px-2.5 py-1.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-ink-secondary"
+        >
+          {snippet.text}{snippet.truncated ? '\n…' : ''}
+        </pre>
+      )}
+      {previewError && !snippet && (
+        <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
+          <span className="min-w-0 truncate" title={desktopNotice(previewError)}>
+            {desktopNotice(previewError)}
+          </span>
+          <button
+            type="button"
+            onClick={() => setRetryNonce((n) => n + 1)}
+            className="shrink-0 font-medium text-accent-600 hover:underline"
+          >{desktopCopy("重试", "Try again")}</button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export const MediaPreview = memo(function MediaPreview({
   parts,
   accountId,
@@ -798,6 +943,17 @@ export const MediaPreview = memo(function MediaPreview({
     try {
       const rawPath = (part.path || '').trim()
       const isHttpUrl = /^https?:\/\//i.test(rawPath)
+      const muse = getBridge()?.muse
+      if (isMuseMedia(accountId, rawPath) && muse?.downloadWorkspaceFile) {
+        await muse.downloadWorkspaceFile(accountId, {
+          path: rawPath,
+          artifactId: part.imageId,
+          name: part.name,
+          mimeType: part.mimeType,
+          sessionId: scope?.sessionId
+        })
+        return
+      }
       const fetched = await fetchPlatformMediaBytes(accountId, part, scope)
 
       const dataBase64 = fetched?.dataBase64 || ''
@@ -838,16 +994,17 @@ export const MediaPreview = memo(function MediaPreview({
       >
       {parts.map((part) => {
         const isHttpUrl = isHttp(part.path)
-        const subtitle = isHttpUrl
-          ? part.mimeType || desktopCopy("可预览 / 下载文件", "Files you can preview or download")
-          : part.path
         const key = mediaPartIdentity(part)
         const openPart = () => {
           if (!accountId || !onOpenDoc) return
+          const title = part.name ||
+            (!isHttpUrl && !isMuseArtifactRef(part.path) ? part.path.split('/').pop() : undefined) ||
+            desktopCopy("对话产物", "Conversation artifact")
           onOpenDoc({
             accountId,
-            title: part.name || (!isHttpUrl ? part.path.split('/').pop() : undefined) || 'Document',
+            title,
             path: part.path,
+            artifactId: part.imageId,
             mimeType: part.mimeType,
             agentId: scope?.agentId,
             sessionId: scope?.sessionId
@@ -865,47 +1022,20 @@ export const MediaPreview = memo(function MediaPreview({
             ) : looksLikeVideo(part) ? (
               <WorkspaceAV part={part} accountId={accountId} scope={scope} kind="video" />
             ) : (
-              <div className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px]">
-                <button
-                  type="button"
-                  onClick={openPart}
-                  className="flex min-w-0 flex-1 items-center gap-2 text-left hover:opacity-85"
-                >
-                  <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-accent-50 text-accent-600">
-                    <FileText className="size-4" aria-hidden />
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block max-w-56 truncate font-medium text-ink">
-                      {part.name || part.path}
-                    </span>
-                    <span className="block truncate text-caption text-ink-muted" title={subtitle}>
-                      {subtitle}
-                    </span>
-                  </span>
-                </button>
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={openPart}
-                    className="inline-flex items-center gap-1 rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-accent-600 hover:bg-active"
-                  >
-                    <Maximize2 className="size-3" />{desktopCopy(" 预览", " Preview")}</button>
-                  <button
-                    type="button"
-                    disabled={downloadingKey === key}
-                    onClick={() => void handleDirectDownload(part)}
-                    className="inline-flex items-center gap-1 rounded-full bg-accent-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-accent-700 disabled:opacity-50"
-                  >
-                    <Download className="size-3" /> {downloadingKey === key ? desktopCopy("下载中…", "Downloading…") : desktopCopy("下载", "Download")}
-                  </button>
-                </div>
-              </div>
+              <WorkspaceFileCard
+                part={part}
+                accountId={accountId}
+                scope={scope}
+                downloading={downloadingKey === key}
+                onOpen={openPart}
+                onDownload={() => void handleDirectDownload(part)}
+              />
             )}
           </li>
         )
       })}
       </ul>
-      {downloadError && <p className="mb-1.5 text-[12px] text-status-error-ink">{downloadError}</p>}
+      {downloadError && <p role="alert" className="mb-1.5 max-w-[78%] text-[12px] text-status-error-ink">{desktopNotice(downloadError)}</p>}
     </>
   )
 })

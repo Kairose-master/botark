@@ -1,5 +1,6 @@
 import { asObj, str, trimStr } from '@shared/parse'
 import { canonicalMediaPath, isSameMediaPart, preferredMediaPath } from '@shared/mediaIdentity'
+import { buildMuseArtifactUri } from './artifacts'
 
 /** Muse wire text and identifiers must be strings before decoding. */
 function museString(value: unknown): string {
@@ -601,12 +602,12 @@ function parsePresentationWidgets(payload: Record<string, unknown>): MuseRichWid
           data['text'] ||
           data['body'] ||
           w['markdown'] ||
-          w['content'] ||
-          w['display_text']
+          w['content']
       )
       const path = museString(data['path'] || data['file_path'] || w['path']) || undefined
       const title = museString(data['title'] || data['label'] || data['filename'] || w['title']) || undefined
-      if (md.trim() || path) {
+      // Pathless file artifacts without inline document content are surfaced as downloadable file MediaParts (#166).
+      if (md.trim() || (kind !== 'artifact' && path)) {
         out.push({
           kind: 'markdown',
           widgetId,
@@ -1060,7 +1061,7 @@ export function parseMediaParts(payload: Record<string, unknown>): MuseMediaPart
     })
   }
 
-  const inspectObject = (raw: unknown, depth = 0) => {
+  const inspectObject = (raw: unknown, depth = 0, inheritedType = '') => {
     if (depth > 4 || !raw) return
     if (typeof raw === 'string') {
       if (IMAGE_EXT_RE.test(raw) && (/^https?:\/\//i.test(raw) || raw.includes('/'))) {
@@ -1069,13 +1070,13 @@ export function parseMediaParts(payload: Record<string, unknown>): MuseMediaPart
       return
     }
     if (Array.isArray(raw)) {
-      for (const item of raw) inspectObject(item, depth + 1)
+      for (const item of raw) inspectObject(item, depth + 1, inheritedType)
       return
     }
     const c = asObj(raw)
     if (!c) return
 
-    const typ = museString(c['type'] || c['kind'] || c['widget_kind'] || c['widgetKind']).toLowerCase()
+    const typ = (museString(c['type'] || c['kind'] || c['widget_kind'] || c['widgetKind']) || inheritedType).toLowerCase()
     // Rich widgets that render their own images in RichWidgets shouldn't duplicate as standalone MediaParts.
     if (
       typ === 'shopping_results' ||
@@ -1087,9 +1088,40 @@ export function parseMediaParts(payload: Record<string, unknown>): MuseMediaPart
     ) {
       return
     }
-    const mime = museString(c['mime_type'] || c['mimeType'] || c['media_type'] || c['content_type']) || undefined
-    const name = museString(c['filename'] || c['file_name'] || c['name'] || c['label'] || c['title']) || undefined
-    const imageId = museString(c['image_id'] || c['imageId']) || undefined
+    const nestedData = asObj(c['data'])
+    const field = (...keys: string[]): string => {
+      for (const key of keys) {
+        const v = museString(c[key])
+        if (v) return v
+      }
+      if (nestedData) {
+        for (const key of keys) {
+          const v = museString(nestedData[key])
+          if (v) return v
+        }
+      }
+      return ''
+    }
+    const mime = field('mime_type', 'mimeType', 'media_type', 'content_type') || undefined
+    const name = field('filename', 'file_name', 'name', 'label', 'title', 'display_text') || undefined
+    const imageId = field('image_id', 'imageId') || undefined
+    const artifactObj = asObj(c['artifact'])
+    const fileArtifactType =
+      typ === 'file' ||
+      typ === 'file_ref' ||
+      typ === 'attachment' ||
+      typ === 'artifact' ||
+      typ === 'file_artifact' ||
+      typ === 'generated_file' ||
+      typ === 'audio' ||
+      typ === 'video'
+    const inlineDocText = field('markdown', 'content', 'text', 'body')
+    const artifactId =
+      field('artifact_id', 'artifactId', 'file_id', 'fileId') ||
+      museString(artifactObj?.['artifact_id'] || artifactObj?.['id']) ||
+      ((fileArtifactType || ((typ === 'document' || typ === 'text_document') && !inlineDocText))
+        ? field('id')
+        : '') || undefined
 
     // Explicit image / attachment / file objects
     const sourceObj = asObj(c['source'])
@@ -1102,9 +1134,10 @@ export function parseMediaParts(payload: Record<string, unknown>): MuseMediaPart
       ? museString(fileRefObj['path'] || fileRefObj['file_path'] || fileRefObj['url'])
       : ''
     const directPath =
-      museString(c['path'] || c['file_path'] || c['filePath'] || c['image_path'] || c['imagePath'] || c['output_path'] || c['outputPath'] || c['artifact_path']) ||
+      field('path', 'file_path', 'filePath', 'image_path', 'imagePath', 'output_path', 'outputPath', 'artifact_path') ||
       fileRefPath ||
-      museString(c['image_url'] || c['imageUrl'] || c['url'] || c['uri'] || c['src']) ||
+      field('image_url', 'imageUrl', 'download_url', 'downloadUrl', 'signed_url', 'signedUrl', 'url', 'uri', 'src') ||
+      museString(artifactObj?.['path'] || artifactObj?.['file_path'] || artifactObj?.['download_url'] || artifactObj?.['url']) ||
       sourcePath ||
       extractInlineImageUri(c, mime)
 
@@ -1120,18 +1153,16 @@ export function parseMediaParts(payload: Record<string, unknown>): MuseMediaPart
       const p = directPath || nestedUrl
       if (p) push('image', p, { imageId, mimeType: sourceMime, name })
     } else if (
-      typ === 'file' ||
-      typ === 'file_ref' ||
-      typ === 'attachment' ||
-      typ === 'artifact' ||
-      typ === 'audio' ||
-      typ === 'video'
+      fileArtifactType ||
+      ((typ === 'document' || typ === 'text_document') && !inlineDocText)
     ) {
-      const p = directPath || museString(c['filename'])
+      const effMime =
+        sourceMime || (typ === 'audio' ? 'audio/*' : typ === 'video' ? 'video/*' : undefined)
+      const fallbackName = name || museString(c['filename']) || artifactId
+      const p = directPath || buildMuseArtifactUri({ artifactId, name: fallbackName })
       if (p) {
-        const effMime =
-          sourceMime || (typ === 'audio' ? 'audio/*' : typ === 'video' ? 'video/*' : undefined)
-        push(isImageHint(p, effMime, typ) ? 'image' : 'file', p, { name, mimeType: effMime, imageId })
+        const isImg = Boolean(directPath && isImageHint(directPath, effMime, typ))
+        push(isImg ? 'image' : 'file', p, { name: fallbackName, mimeType: effMime, imageId: imageId || artifactId })
       }
     } else if (directPath && (isImageHint(directPath, sourceMime, typ) || museString(c['file_type']) === 'image')) {
       // Untyped attachment/image object carrying an image path/URL (e.g. inside images[] or attachments[])
@@ -1160,6 +1191,7 @@ export function parseMediaParts(payload: Record<string, unknown>): MuseMediaPart
       'files',
       'media',
       'artifacts',
+      'artifact',
       'resources',
       'image',
       'file',
@@ -1176,7 +1208,7 @@ export function parseMediaParts(payload: Record<string, unknown>): MuseMediaPart
       'metadata'
     ]) {
       if (c[key] !== undefined && c[key] !== null && typeof c[key] === 'object') {
-        inspectObject(c[key], depth + 1)
+        inspectObject(c[key], depth + 1, key === 'data' || key === 'artifact' ? typ : '')
       }
     }
 

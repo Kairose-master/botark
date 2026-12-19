@@ -176,8 +176,13 @@ export interface MuseBridge {
   }): Promise<unknown>
   previewWorkspaceFile(
     accountId: string,
-    path: string
-  ): Promise<{ path: string; mimeType: string; dataBase64: string; byteLength: number }>
+    path: string,
+    options?: import('./ipc').MuseWorkspaceFileRequestOptions
+  ): Promise<{ path: string; mimeType: string; dataBase64: string; byteLength: number; truncated?: boolean }>
+  downloadWorkspaceFile?(
+    accountId: string,
+    request: import('./ipc').MuseWorkspaceDownloadRequest
+  ): Promise<import('./ipc').MuseWorkspaceDownloadResult>
   uploadWorkspaceFile(
     accountId: string,
     args: { filename: string; mimeType: string; dataBase64: string }

@@ -92,6 +92,8 @@ export const MUSE_CHANNELS = {
   selectOption: 'bothub:muse:select-option',
   /** fs.raw preview for workspace image/file paths. */
   previewWorkspaceFile: 'bothub:muse:files:preview',
+  /** Full artifact/file download with native save dialog. */
+  downloadWorkspaceFile: 'bothub:muse:files:download',
   /** Chunked fs.write eager upload → file_ref path. */
   uploadWorkspaceFile: 'bothub:muse:files:upload',
   /** Fetch Muse virtual avatar & persona identity (identity / peers.avatar / IDENTITY.md). */
@@ -157,6 +159,21 @@ export interface MuseMediaPartView {
   imageId?: string
   mimeType?: string
 }
+
+export interface MuseWorkspaceFileRequestOptions {
+  artifactId?: string
+  name?: string
+  sessionId?: string
+}
+
+export interface MuseWorkspaceDownloadRequest extends MuseWorkspaceFileRequestOptions {
+  path?: string
+  mimeType?: string
+}
+
+export type MuseWorkspaceDownloadResult =
+  | { ok: true; canceled: true }
+  | { ok: true; canceled: false; filePath: string; filename: string; byteLength: number }
 
 export type MuseRichWidgetView =
   | {

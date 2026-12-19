@@ -1238,6 +1238,7 @@ export const JA: Record<string, string> = {
   "Muse connection is updating. Try again shortly.": "Muse 接続を更新しています。しばらくしてから再試行してください。",
   "Muse connection unavailable": "Muse に接続できません",
   "Muse did not accept this email": "Muse がこのメールアドレスを受け付けませんでした",
+  "Muse does not expose downloadable file bytes for artifact “{0}” yet. Open the built-in web session or Muse on the web to get the file.": "Muse では、まだ生成物「{0}」のダウンロード可能なファイルデータが公開されていません。内蔵 Web セッションまたは Web 版の Muse からファイルを取得してください。",
   "Muse has no Grok-style cloud computer yet. This tab is a shell for future parity — nothing to show.": "Muse にはまだ Grok のようなクラウドコンピュータがありません。このタブは将来の機能対応用のプレースホルダーで、表示する内容はありません。",
   "Muse login done in the popup window": "ポップアップウィンドウで Muse ログインが完了しました",
   "Muse memory": "Muse メモリ",

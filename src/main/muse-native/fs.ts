@@ -205,15 +205,15 @@ function checkFullResponse(status: number, received: number, length?: number, tr
   }
 }
 
-export async function fetchFsRawPreview(gw: MuseNativeGateway, path: string): Promise<MuseWorkspaceFile> {
+export async function fetchFsRawPreview(gw: Pick<MuseNativeGateway, 'requestBinary'>, path: string): Promise<MuseWorkspaceFile> {
   return fetchFsRaw(gw, path, false)
 }
 
-export async function downloadFsRawFile(gw: MuseNativeGateway, path: string): Promise<MuseWorkspaceFile> {
+export async function downloadFsRawFile(gw: Pick<MuseNativeGateway, 'requestBinary'>, path: string): Promise<MuseWorkspaceFile> {
   return fetchFsRaw(gw, path, true)
 }
 
-async function fetchFsRaw(gw: MuseNativeGateway, path: string, download: boolean): Promise<MuseWorkspaceFile> {
+async function fetchFsRaw(gw: Pick<MuseNativeGateway, 'requestBinary'>, path: string, download: boolean): Promise<MuseWorkspaceFile> {
   const p = normalizeFsPath(path)
   const maxBytes = previewLimit(p)
   const fetch = (filePath: string) => gw.requestBinary('fs.raw', download ? { path: filePath } : {
@@ -229,6 +229,9 @@ async function fetchFsRaw(gw: MuseNativeGateway, path: string, download: boolean
     res = await fetch(resolvedPath)
   }
   const { body, contentType, status, contentLength } = res
+  if (status < 200 || status >= 300) {
+    throw Object.assign(new Error(`HTTP ${status} reading Muse file`), { status })
+  }
   if (download) {
     checkFullResponse(status, body.length, contentLength, res.truncated)
     return formatWorkspaceFile(resolvedPath, body, contentType, false)
@@ -295,7 +298,7 @@ export async function fetchHttpWorkspaceFile(
   return formatWorkspaceFile(url, body, contentType, truncated || (contentLength !== undefined && contentLength > received))
 }
 
-function guessMime(path: string): string | undefined {
+export function guessMime(path: string): string | undefined {
   const lower = path.toLowerCase()
   if (lower.endsWith('.png')) return 'image/png'
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'

@@ -85,12 +85,14 @@ function InlineFilePreview({ accountId, file }: { accountId: string; file: MuseF
   const [err, setErr] = useState<string>()
   const [downloading, setDownloading] = useState(false)
   const [downloadError, setDownloadError] = useState<string>()
+  const artifactId = file.source === 'artifact' ? file.id : undefined
   const path = file.path || (file.id.includes('/') ? file.id : '')
+  const previewRef = path || (artifactId ? `muse-artifact://${encodeURIComponent(artifactId)}` : `muse-artifact://by-name/${encodeURIComponent(file.name)}`)
 
   const load = useCallback(async () => {
     const muse = getBridge()?.muse
     if (!muse) return
-    if (!path) {
+    if (!path && !artifactId && !file.name) {
       setErr(t('Preview unavailable'))
       return
     }
@@ -98,7 +100,7 @@ function InlineFilePreview({ accountId, file }: { accountId: string; file: MuseF
     setErr(undefined)
     try {
       if (muse.previewWorkspaceFile) {
-        const res: Awaited<ReturnType<typeof muse.previewWorkspaceFile>> & { truncated?: boolean } = await muse.previewWorkspaceFile(accountId, path)
+        const res: Awaited<ReturnType<typeof muse.previewWorkspaceFile>> & { truncated?: boolean } = await muse.previewWorkspaceFile(accountId, previewRef, { artifactId, name: file.name })
         const mt = (res.mimeType || file.mimeType || '').toLowerCase()
         const isText =
           mt.startsWith('text/') ||
@@ -133,7 +135,7 @@ function InlineFilePreview({ accountId, file }: { accountId: string; file: MuseF
     } finally {
       setLoading(false)
     }
-  }, [accountId, file.mimeType, file.name, path])
+  }, [accountId, artifactId, file.mimeType, file.name, path, previewRef])
 
   useEffect(() => {
     void load()
@@ -141,11 +143,24 @@ function InlineFilePreview({ accountId, file }: { accountId: string; file: MuseF
 
   const downloadFile = async () => {
     const muse = getBridge()?.muse
-    if (!muse?.rpc || !path) return
+    if (!muse?.rpc || (!path && !artifactId && !file.name)) return
     setDownloading(true)
     setDownloadError(undefined)
     try {
-      const fileData = await muse.rpc({ accountId, method: 'workspace.download', params: { path } }) as MuseWorkspaceFile
+      if (muse.downloadWorkspaceFile) {
+        await muse.downloadWorkspaceFile(accountId, {
+          path: path || undefined,
+          artifactId,
+          name: file.name,
+          mimeType: file.mimeType || undefined
+        })
+        return
+      }
+      const fileData = await muse.rpc({
+        accountId,
+        method: 'workspace.download',
+        params: { path: path || previewRef, artifactId, name: file.name }
+      }) as MuseWorkspaceFile
       if (!fileData || fileData.truncated !== false || typeof fileData.dataBase64 !== 'string' ||
           !Number.isSafeInteger(fileData.byteLength) || fileData.byteLength < 0) {
         throw new Error('Muse did not return the complete file')
@@ -193,7 +208,7 @@ function InlineFilePreview({ accountId, file }: { accountId: string; file: MuseF
           >{desktopCopy("画布打开", "Canvas is open")}</button>}
           <button
             type="button"
-            disabled={downloading || !path}
+            disabled={downloading || (!path && !artifactId && !file.name)}
             onClick={() => void downloadFile()}
             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-accent-600 hover:bg-surface"
           >
@@ -201,7 +216,7 @@ function InlineFilePreview({ accountId, file }: { accountId: string; file: MuseF
           </button>
         </div>
       </div>
-      {downloadError && <p className="text-status-error" role="alert">{downloadError}</p>}
+      {downloadError && <p className="text-status-error" role="alert">{desktopNotice(downloadError)}</p>}
       {preview?.truncated && <p className="text-ink-muted">{t('Preview truncated. Download the full file.')}</p>}
       {loading ? (
         <p className="text-ink-muted">{t('Loading preview…')}</p>

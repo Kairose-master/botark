@@ -153,6 +153,7 @@ export const desktopNotices: Record<string, string> = {
   "MCP 配置根节点必须是 JSON 对象": "MCP configuration root node must be a JSON object",
   "Meta 个人智能体 · 对话、连接器与安全审批": "Meta personal agent · Chat, connectors, and security approvals",
   "Muse 已收到消息，但等待超时仍没有回复": "Muse received the message, but no reply arrived before the timeout.",
+  "Muse 暂未提供产物「{0}」的文件内容下载接口，请在内置网页会话或 Muse 网页端获取": "Muse does not expose downloadable file bytes for artifact “{0}” yet. Open the built-in web session or Muse on the web to get the file.",
   "Noise 加密中继": "Encrypted Noise relay",
   "Nous 开源智能体 · 直连本机或远程网关，支持流式与审批": "Open-source agent from Nous · Connect directly to a local or remote gateway for streaming chat and approvals",
   "OpenAI 个人 AI · 长期记忆、Orbit 角色与页面库": "OpenAI personal AI · Long-term memory, Orbit roles, and a page library",
