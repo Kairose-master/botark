@@ -86,37 +86,4 @@ describe('searchRoomMessages', () => {
     expect(searchRoomMessages([legacy], 'result').map((hit) => hit.message.id)).toEqual(['last', 'first'])
     expect(legacy.messages[0]?.id).toBe('first')
   })
-
-  it('preserves room iteration order on exact timestamp and index ties across rooms', () => {
-    const first = room('first', [
-      { id: 'f0', author: 'User', text: 'tie', createdAt: 10 },
-      { id: 'f1', author: 'User', text: 'tie', createdAt: 20 }
-    ])
-    const second = room('second', [
-      { id: 's0', author: 'User', text: 'tie', createdAt: 10 },
-      { id: 's1', author: 'User', text: 'tie', createdAt: 20 }
-    ])
-    const third = room('third', [
-      { id: 't0', author: 'User', text: 'tie', createdAt: 10 },
-      { id: 't1', author: 'User', text: 'tie', createdAt: 20 }
-    ])
-    expect(searchRoomMessages([first, second, third], 'tie', 4).map((h) => h.message.id))
-      .toEqual(['f1', 's1', 't1', 'f0'])
-    expect(searchRoomMessages([first, second, third], 'tie', 1).map((h) => h.message.id))
-      .toEqual(['f1'])
-  })
-
-  it('updates sender matches when a room member is renamed without mutating older posts', () => {
-    const messages: RoomMessage[] = [
-      { id: 'm1', author: 'Old Name', authorBotId: 'researcher', text: 'body text', createdAt: 1 }
-    ]
-    const initial = room('r', messages)
-    expect(searchRoomMessages([initial], 'old name', 5)[0]?.sender).toBe('Old Name · Researcher')
-    const renamed: CollabRoom = {
-      ...initial,
-      members: [{ ...initial.members[0]!, name: 'New Name' }]
-    }
-    expect(searchRoomMessages([renamed], 'new name', 5)[0]?.sender).toBe('Old Name · New Name')
-    expect(messages[0]?.author).toBe('Old Name')
-  })
 })

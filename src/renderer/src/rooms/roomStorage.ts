@@ -233,6 +233,15 @@ export function createShardedRoomStorage(opts: {
     return keys
   }
 
+  const shardRoomId = (key: string): string => {
+    const encoded = key.slice(shardPrefix.length)
+    try {
+      return decodeURIComponent(encoded)
+    } catch {
+      return encoded
+    }
+  }
+
   const writeRoomShard = (
     store: StorageLike,
     room: CollabRoom,
@@ -349,7 +358,7 @@ export function createShardedRoomStorage(opts: {
             rewritten.set(entry.room.id, writeRoomShard(store, entry.room, messages, tier))
           }
           for (const key of listShardKeys(store)) {
-            const roomId = decodeURIComponent(key.slice(shardPrefix.length))
+            const roomId = shardRoomId(key)
             if (!rewritten.get(roomId)?.count) {
               try { store.removeItem(key) } catch { /* best effort */ }
             }
@@ -368,7 +377,7 @@ export function createShardedRoomStorage(opts: {
     // Phase 2: prune shards for deleted or emptied rooms (and any orphans on first flush).
     if (!prunedOrphans) {
       for (const key of listShardKeys(store)) {
-        const roomId = decodeURIComponent(key.slice(shardPrefix.length))
+        const roomId = shardRoomId(key)
         if (!nextShards.get(roomId)?.count) {
           try { store.removeItem(key) } catch { /* best effort */ }
         }
