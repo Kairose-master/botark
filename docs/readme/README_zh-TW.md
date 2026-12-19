@@ -18,7 +18,7 @@
 </p>
 
 <h4>
-  <a href="https://qybaihe.github.io/botark/">🌐 官方網站</a>
+  <a href="https://botark.space/">🌐 官方網站</a>
   &nbsp;·&nbsp;
   <a href="https://github.com/qybaihe/botark/releases/latest">🍎 下載 macOS 版 (Apple 晶片)</a>
   &nbsp;·&nbsp;
