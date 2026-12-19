@@ -97,43 +97,40 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
       (a.status === 'online' || a.status === 'busy' || a.status === 'attention')
   )
 
-  // If opened with `initialPlatform === 'grok'` (e.g. from onboarding or CLI `--open-grok-login`),
-  // jump straight into Grok login or account picker automatically!
+  const handlePickPlatform = (platformId: PlatformId) => {
+    if (platformId === 'grok' && liveGrokAccounts.length > 0) {
+      setGrokAccountChoiceOpen(true)
+      return
+    }
+    if (platformId === 'gemini') {
+      setGeminiOpen(true)
+      return
+    }
+    if (platformId === 'hermes') {
+      setHermesConnectOpen(true)
+      return
+    }
+    if (platformId === 'ds-bot') {
+      setDsBotConnectOpen(true)
+      return
+    }
+    if (platformId === 'orca') {
+      setOrcaConnectOpen(true)
+      return
+    }
+    login.start(platformId)
+  }
+
+  // If opened with an `initialPlatform` (e.g. from onboarding or CLI `--open-grok-login`),
+  // jump straight into that platform's login or account picker automatically!
   const autoStartedRef = useRef(false)
   useEffect(() => () => {
     autoStartedRef.current = false
   }, [])
   useEffect(() => {
     if (!open || !isCurrentWizard() || autoStartedRef.current || !initialPlatform) return
-    if (initialPlatform === 'grok') {
-      autoStartedRef.current = true
-      if (liveGrokAccounts.length > 0) {
-        setGrokAccountChoiceOpen(true)
-      } else {
-        login.start('grok')
-      }
-    } else if (initialPlatform === 'gemini') {
-      autoStartedRef.current = true
-      setGeminiOpen(true)
-    } else if (initialPlatform === 'hermes') {
-      autoStartedRef.current = true
-      setHermesConnectOpen(true)
-    } else if (initialPlatform === 'antigravity') {
-      autoStartedRef.current = true
-      login.start('antigravity')
-    } else if (initialPlatform === 'gemini-web') {
-      autoStartedRef.current = true
-      login.start('gemini-web')
-    } else if (initialPlatform === 'cue') {
-      autoStartedRef.current = true
-      login.start('cue')
-    } else if (initialPlatform === 'ds-bot') {
-      autoStartedRef.current = true
-      setDsBotConnectOpen(true)
-    } else if (initialPlatform === 'orca') {
-      autoStartedRef.current = true
-      setOrcaConnectOpen(true)
-    }
+    autoStartedRef.current = true
+    handlePickPlatform(initialPlatform)
   }, [open, initialPlatform, isCurrentWizard, liveGrokAccounts.length])
 
   // Grok Bot: 1 account = many server-side Bots. As soon as sign-in completes,
@@ -176,30 +173,6 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
     }
     login.discard()
     onClose()
-  }
-
-  const handlePickPlatform = (platformId: PlatformId) => {
-    if (platformId === 'grok' && liveGrokAccounts.length > 0) {
-      setGrokAccountChoiceOpen(true)
-      return
-    }
-    if (platformId === 'gemini') {
-      setGeminiOpen(true)
-      return
-    }
-    if (platformId === 'hermes') {
-      setHermesConnectOpen(true)
-      return
-    }
-    if (platformId === 'ds-bot') {
-      setDsBotConnectOpen(true)
-      return
-    }
-    if (platformId === 'orca') {
-      setOrcaConnectOpen(true)
-      return
-    }
-    login.start(platformId)
   }
 
   const finish = (platformId: PlatformId, name: string, avatar: string | undefined) => {

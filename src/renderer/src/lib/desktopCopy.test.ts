@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { usePrefsStore } from '@/store/prefsStore'
-import { desktopCopy, desktopNotice } from './desktopCopy'
+import { desktopCopy, desktopNotice, desktopPair } from './desktopCopy'
 
 afterEach(() => usePrefsStore.getState().setLocale('en'))
 
@@ -66,6 +66,11 @@ describe('desktop localization', () => {
     expect(desktopCopy('第 {0}/{1} 轮', 'Turn {0}/{1}', [2, 4])).toBe('2/4 ターン目')
     expect(desktopCopy('代码', 'Code')).toBe('コード')
     expect(desktopCopy('未收到回复', 'No reply')).toBe('返信なし')
+    expect(desktopCopy('已加密保存：{0}', 'Saved encrypted: {0}', ['API_KEY, TOKEN'])).toBe('暗号化して保存: API_KEY, TOKEN')
+    usePrefsStore.getState().setLocale('zh')
+    expect(desktopCopy('已加密保存：{0}', 'Saved encrypted: {0}', ['API_KEY, TOKEN'])).toBe('已加密保存：API_KEY, TOKEN')
+    usePrefsStore.getState().setLocale('en')
+    expect(desktopCopy('已加密保存：{0}', 'Saved encrypted: {0}', ['API_KEY, TOKEN'])).toBe('Saved encrypted: API_KEY, TOKEN')
   })
 
   it('translates static and parameterized notices into Spanish while preserving brand names and values', () => {
@@ -117,5 +122,25 @@ describe('desktop localization', () => {
     expect(desktopCopy('第 {0}/{1} 轮', 'Turn {0}/{1}', [2, 4])).toBe('턴 2/4')
     expect(desktopCopy('代码', 'Code')).toBe('코드')
     expect(desktopCopy('未收到回复', 'No reply')).toBe('답장 없음')
+  })
+
+  it('falls back to English rather than Chinese for unknown desktopPair keys in ja, es, and ko', () => {
+    const unknown = () => desktopPair('未翻译提示「{0}」', 'Untranslated hint "{0}"', ['demo'])
+    usePrefsStore.getState().setLocale('zh')
+    expect(unknown()).toBe('未翻译提示「demo」')
+    expect(desktopPair('默认浏览器授权', 'Sign in with your browser')).toBe('默认浏览器授权')
+    usePrefsStore.getState().setLocale('en')
+    expect(unknown()).toBe('Untranslated hint "demo"')
+    usePrefsStore.getState().setLocale('ja')
+    expect(desktopPair('默认浏览器授权', 'Sign in with your browser')).toBe('ブラウザでサインイン')
+    expect(desktopPair('已加密保存：{0}', 'Saved encrypted: {0}', ['API_KEY'])).toBe('暗号化して保存: API_KEY')
+    expect(unknown()).toBe('Untranslated hint "demo"')
+    usePrefsStore.getState().setLocale('es')
+    expect(desktopPair('默认浏览器授权', 'Sign in with your browser')).toBe('Iniciar sesión con tu navegador')
+    expect(unknown()).toBe('Untranslated hint "demo"')
+    usePrefsStore.getState().setLocale('ko')
+    expect(desktopPair('默认浏览器授权', 'Sign in with your browser')).toBe('브라우저로 로그인')
+    expect(desktopPair('已加密保存：{0}', 'Saved encrypted: {0}', ['API_KEY'])).toBe('암호화해 저장함: API_KEY')
+    expect(unknown()).toBe('Untranslated hint "demo"')
   })
 })

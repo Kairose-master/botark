@@ -1,11 +1,11 @@
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Copy, Pencil, Pin, PinOff, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { Dialog } from '@/components/ui/Dialog'
 import { IconButton } from '@/components/ui/IconButton'
-import { useT } from '@/lib/i18n'
-import { expandPromptTemplate, exportPromptTemplatesJson, filterPromptTemplates, usePromptStore, type PromptTemplate } from '@/store/promptStore'
+import { useLocale, useT } from '@/lib/i18n'
+import { expandPromptTemplate, exportPromptTemplatesJson, filterPromptTemplates, localizePromptTemplate, usePromptStore, type PromptTemplate } from '@/store/promptStore'
 
 type Form = Pick<PromptTemplate, 'title' | 'category' | 'trigger' | 'content'> & { id?: string }
 const blank: Form = { title: '', trigger: '', category: '', content: '' }
@@ -74,7 +74,12 @@ function TemplateEditor({ initial, onDone }: { initial: Form; onDone: () => void
 function LibraryBody() {
   useDesktopLocale()
   const t = useT()
-  const templates = usePromptStore((s) => s.templates)
+  const locale = useLocale()
+  const storedTemplates = usePromptStore((s) => s.templates)
+  const templates = useMemo(
+    () => storedTemplates.map((item) => localizePromptTemplate(item, locale)),
+    [storedTemplates, locale]
+  )
   const [form, setForm] = useState<Form | null>(null)
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
@@ -85,9 +90,13 @@ function LibraryBody() {
   const selectedCategory = categories.includes(category) ? category : ''
   const filtered = filterPromptTemplates(templates, query).filter((item) => !selectedCategory || item.category === selectedCategory)
   const edit = (draft: Form) => { setConfirm(null); setFeedback(''); setForm(draft) }
+  const editStored = (id: string) => {
+    const raw = storedTemplates.find((item) => item.id === id)
+    if (raw) edit(raw)
+  }
 
   const exportJson = () => {
-    const blob = new Blob([exportPromptTemplatesJson(templates)], { type: 'application/json' })
+    const blob = new Blob([exportPromptTemplatesJson(storedTemplates)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
@@ -111,18 +120,20 @@ function LibraryBody() {
       <ul className="divide-y divide-line rounded-xl border border-line bg-surface">
         {filtered.map((item) => (
           <li key={item.id} className="flex flex-wrap items-center gap-1 p-2">
-            <button className="min-w-28 flex-1 rounded-lg px-2 py-1 text-left hover:bg-hover" onClick={() => edit(item)}>
+            <button className="min-w-28 flex-1 rounded-lg px-2 py-1 text-left hover:bg-hover" onClick={() => editStored(item.id)}>
               <span className="block truncate text-[13px] font-medium text-ink">{item.title}</span>
               <span className="block truncate text-xs text-ink-muted">/{item.trigger} {item.category && ' · ' + item.category}</span>
             </button>
             <IconButton size="sm" label={t(item.pinned ? 'Unpin template' : 'Pin template')} active={item.pinned}
               onClick={() => usePromptStore.getState().togglePin(item.id)}>{item.pinned ? <PinOff /> : <Pin />}</IconButton>
-            <IconButton size="sm" label={t('Edit template')} onClick={() => edit(item)}><Pencil /></IconButton>
+            <IconButton size="sm" label={t('Edit template')} onClick={() => editStored(item.id)}><Pencil /></IconButton>
             <IconButton size="sm" label={t('Duplicate template')} onClick={() => {
-              const base = item.trigger + '-copy'
+              const raw = storedTemplates.find((other) => other.id === item.id)
+              if (!raw) return
+              const base = raw.trigger + '-copy'
               let trigger = base
-              for (let n = 2; templates.some((other) => other.trigger === trigger); n++) trigger = base + '-' + n
-              edit({ ...item, id: undefined, trigger, title: t('{title} (copy)', { title: item.title }) })
+              for (let n = 2; storedTemplates.some((other) => other.trigger === trigger); n++) trigger = base + '-' + n
+              edit({ ...raw, id: undefined, trigger, title: t('{title} (copy)', { title: raw.title }) })
             }}><Copy /></IconButton>
             {confirm?.action === 'delete' && confirm.id === item.id
               ? <Button size="sm" variant="danger-confirm" onClick={() => {

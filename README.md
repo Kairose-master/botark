@@ -18,7 +18,7 @@ Run **Grok Bot**, **Google Antigravity**, **ChatGPT Dot**, **Meta Muse**, **Hark
 </p>
 
 <h4>
-  <a href="https://qybaihe.github.io/botark/">🌐 Official Website</a>
+  <a href="https://botark.space/">🌐 Official Website</a>
   &nbsp;·&nbsp;
   <a href="https://github.com/qybaihe/botark/releases/latest">🍎 Download for Mac (Apple Silicon)</a>
   &nbsp;·&nbsp;
