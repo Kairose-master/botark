@@ -5,7 +5,7 @@ import { MessageList } from '@/components/chat/MessageList'
 import { MarkdownText } from '@/components/chat/MarkdownText'
 import { BotListItem } from '@/components/sidebar/BotListItem'
 import type { CollabRoom, RoomMember, RoomMessage } from '@/rooms/model'
-import { useRooms } from '@/rooms/roomStore'
+import { clearRoomPersistence, flushRoomPersistence, useRooms } from '@/rooms/roomStore'
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 
@@ -225,6 +225,99 @@ async function benchWorkspacePersist(flushes: number): Promise<{ ms: number; byt
   return { ms, bytesWritten, rehydrateMs, restoredMessages: restoredCount }
 }
 
+function buildRooms(roomCount: number, msgsPerRoom: number): CollabRoom[] {
+  const base = 1_760_000_000_000
+  const body = buildMarkdownReport(1)
+  return Array.from({ length: roomCount }, (_, r) => {
+    const members: RoomMember[] = Array.from({ length: 4 }, (_, k) => ({
+      botId: `bot_room_${r}_${k}`,
+      accountId: `acc_room_${r}_${k}`,
+      platform: 'hermes',
+      name: `Agent ${r}-${k}`,
+      sessionId: `sess_${r}_${k}`,
+      cursor: msgsPerRoom
+    }))
+    const messages: RoomMessage[] = Array.from({ length: msgsPerRoom }, (_, m) => {
+      if (m % 25 === 0) {
+        return { id: `rm_${r}_${m}`, author: 'User', text: `@${members[0]!.name} review milestone ${m}\n\n${body}`, createdAt: base + m * 60_000 }
+      }
+      const author = members[m % members.length]!
+      const target = members[(m + 1) % members.length]!
+      const isFinal = m === msgsPerRoom - 1
+      return {
+        id: `rm_${r}_${m}`,
+        author: author.name,
+        authorBotId: author.botId,
+        text: isFinal ? `[FINAL]\n# Final ${r}\n\n${body}` : `@${target.name} check item ${m}\n\n${body}`,
+        ...(isFinal ? { final: true } : {}),
+        createdAt: base + m * 60_000
+      }
+    })
+    return {
+      id: `room_${r}`,
+      title: `Release Room ${r}`,
+      members,
+      messages,
+      mode: 'auto',
+      limit: 8,
+      brief: `Coordinate release ${r}`,
+      coordinatorId: members[0]!.botId,
+      finalId: messages.at(-1)?.id,
+      createdAt: base
+    }
+  })
+}
+
+async function benchRoomPersist(flushes: number): Promise<{ ms: number; bytesWritten: number; rehydrateMs: number; restoredMessages: number }> {
+  clearRoomPersistence()
+  const rooms = buildRooms(10, 300)
+  useRooms.setState({ rooms, speakers: {}, liveReplies: {}, turnProgress: {}, errors: {} })
+  flushRoomPersistence()
+
+  const reply = buildMarkdownReport(2)
+  const originalSetItem = Storage.prototype.setItem
+  let bytesWritten = 0
+  Storage.prototype.setItem = function (key: string, value: string) {
+    bytesWritten += key.length + value.length
+    return originalSetItem.call(this, key, value)
+  }
+  let ms = 0
+  try {
+    const start = performance.now()
+    for (let i = 0; i < flushes; i++) {
+      const post: RoomMessage = {
+        id: `turn_post_${i}`,
+        author: 'Agent 0-0',
+        authorBotId: 'bot_room_0_0',
+        text: `${reply}\n\nTurn ${i} completed.`,
+        final: true,
+        createdAt: 1_761_000_000_000 + i
+      }
+      useRooms.setState((s) => ({
+        rooms: s.rooms.map((r) => r.id === 'room_0'
+          ? {
+              ...r,
+              finalId: post.id,
+              messages: [...r.messages, post],
+              members: r.members.map((m, idx) => idx === 0 ? { ...m, cursor: r.messages.length + 1 } : m)
+            }
+          : r)
+      }))
+      flushRoomPersistence()
+    }
+    ms = performance.now() - start
+  } finally {
+    Storage.prototype.setItem = originalSetItem
+  }
+
+  const rehydrateStart = performance.now()
+  await useRooms.persist.rehydrate()
+  const rehydrateMs = performance.now() - rehydrateStart
+  const restoredMessages = useRooms.getState().rooms.reduce((sum, r) => sum + r.messages.length, 0)
+  clearRoomPersistence()
+  return { ms, bytesWritten, rehydrateMs, restoredMessages }
+}
+
 function benchWorkspaceCanvas(steps: number): { ms: number; textLength: number } {
   const bots = Array.from({ length: 15 }, (_, i) => ({
     ...bot,
@@ -304,13 +397,15 @@ async function runAll(rounds: number) {
   benchChatWithSidebar(20)
   benchWorkspaceCanvas(20)
   await benchWorkspacePersist(2)
+  await benchRoomPersist(2)
   for (let r = 0; r < rounds; r++) {
     const ml = benchMessageList(steps)
     const md = benchMarkdown(steps)
     const chat = benchChatWithSidebar(steps)
     const canvas = benchWorkspaceCanvas(steps)
     const persist = await benchWorkspacePersist(50)
-    if (!ml.textLength || !md.textLength || !chat.textLength || !canvas.textLength || persist.restoredMessages < 6_000 || !persistedWorkspaceBytes()) {
+    const roomPersist = await benchRoomPersist(50)
+    if (!ml.textLength || !md.textLength || !chat.textLength || !canvas.textLength || persist.restoredMessages < 6_000 || !persistedWorkspaceBytes() || roomPersist.restoredMessages !== 3_050) {
       throw new Error('empty render or lost messages')
     }
     ;(results['client_messagelist_500msg_200deltas_ms'] ??= []).push(ml.ms)
@@ -320,6 +415,9 @@ async function runAll(rounds: number) {
     ;(results['client_workspace_persist_15bots_50flushes_ms'] ??= []).push(persist.ms)
     ;(results['client_workspace_mib_written_50flushes'] ??= []).push(persist.bytesWritten / (1024 * 1024))
     ;(results['client_workspace_rehydrate_15bots_ms'] ??= []).push(persist.rehydrateMs)
+    ;(results['client_room_persist_10rooms_50flushes_ms'] ??= []).push(roomPersist.ms)
+    ;(results['client_room_persist_mib_written_50flushes'] ??= []).push(roomPersist.bytesWritten / (1024 * 1024))
+    ;(results['client_room_rehydrate_10rooms_ms'] ??= []).push(roomPersist.rehydrateMs)
     await new Promise((resolve) => setTimeout(resolve, 30))
   }
   const summary: Record<string, { medianMs: number; minMs: number; maxMs: number; runs: number }> = {}

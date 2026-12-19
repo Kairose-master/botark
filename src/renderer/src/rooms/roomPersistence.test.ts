@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import type { CollabRoom } from './model'
+import type { CollabRoom, RoomMessage } from './model'
 import {
   clearRoomPersistence,
   flushRoomPersistence,
@@ -80,4 +80,145 @@ it('cancels any queued room write when persistence is cleared', () => {
   vi.advanceTimersByTime(1000)
   expect(storage.setItem).not.toHaveBeenCalled()
   expect(storage.getItem(KEY)).toBeNull()
+})
+
+it('round-trips every room and message field in order across flush and rehydrate', async () => {
+  const rooms: CollabRoom[] = [
+    {
+      id: 'room/full-1',
+      title: 'Release coordination',
+      pinned: true,
+      members: [
+        { botId: 'bot-a', accountId: 'acc-a', platform: 'hermes', name: 'Alice', agentId: 'agent-a', sessionId: 'sess-a', hermesSessionKey: 'hk-a', cursor: 2 },
+        { botId: 'bot-b', accountId: 'acc-b', platform: 'grok', name: 'Bob', cursor: 1 }
+      ],
+      mode: 'auto',
+      limit: 12,
+      brief: 'Ship the release',
+      coordinatorId: 'bot-a',
+      finalId: 'm-final',
+      createdAt: 1_760_000_000_000,
+      messages: [
+        {
+          id: 'm-user',
+          author: 'User',
+          text: '@Alice please review',
+          createdAt: 1_760_000_000_100,
+          references: [{ label: 'Spec', text: 'Release checklist' }]
+        },
+        {
+          id: 'm-handoff',
+          author: 'Alice',
+          authorBotId: 'bot-a',
+          text: '@Bob check protocol',
+          handoffBotIds: ['bot-b'],
+          createdAt: 1_760_000_000_200
+        },
+        {
+          id: 'm-final',
+          author: 'Bob',
+          authorBotId: 'bot-b',
+          text: '[FINAL]\nDone',
+          final: true,
+          localOnly: true,
+          media: [{ path: '/tmp/chart.png', mimeType: 'image/png' }],
+          mediaSource: { accountId: 'acc-b', platform: 'grok', agentId: 'agent-b', sessionId: 'sess-b' },
+          createdAt: 1_760_000_000_300
+        },
+        { id: 'm-notice', author: 'BotArk', notice: true, text: 'Notice', createdAt: 1_760_000_000_400 }
+      ]
+    },
+    {
+      id: 'room-slack-child',
+      title: 'Slack thread',
+      members: [{ botId: 'bot-c', accountId: 'acc-c', platform: 'dot', name: 'Dot', cursor: 0 }],
+      mode: 'manual',
+      limit: 4,
+      brief: '',
+      slackParent: 'room-parent',
+      slackChannel: 'C123',
+      slackThread: '1700000000.0001',
+      messages: []
+    }
+  ]
+  useRooms.setState({ rooms })
+  flushRoomPersistence()
+
+  await useRooms.persist.rehydrate()
+  expect(useRooms.getState().rooms).toEqual(rooms)
+  expect(useRooms.getState().rooms[0]).not.toBe(rooms[0])
+})
+
+it('loads legacy single-key snapshots with defaults and preserves all rooms across later edits', async () => {
+  const legacyRooms = [
+    {
+      id: 'legacy-a',
+      title: '  ',
+      finalId: 'msg-2',
+      messages: [
+        { id: 'msg-1', author: 'User', text: 'hello' },
+        { id: 'msg-2', author: 'Bot', text: '[FINAL] answer' }
+      ]
+    },
+    null,
+    { id: 42 },
+    { id: 'legacy-b', title: 'Second', mode: 'manual', limit: -3, messages: 'bad' }
+  ]
+  flushRoomPersistence()
+  storage.setItem(KEY, JSON.stringify({ state: { rooms: legacyRooms }, version: 0 }))
+
+  await useRooms.persist.rehydrate()
+  expect(useRooms.getState().rooms).toEqual([
+    {
+      id: 'legacy-a',
+      title: '协作讨论',
+      pinned: undefined,
+      members: [],
+      messages: [
+        { id: 'msg-1', author: 'User', text: 'hello' },
+        { id: 'msg-2', author: 'Bot', text: '[FINAL] answer', final: true }
+      ],
+      mode: 'auto',
+      limit: 6,
+      brief: '',
+      coordinatorId: undefined,
+      slackParent: undefined,
+      slackChannel: undefined,
+      slackThread: undefined,
+      finalId: 'msg-2',
+      createdAt: undefined
+    },
+    {
+      id: 'legacy-b',
+      title: 'Second',
+      pinned: undefined,
+      members: [],
+      messages: [],
+      mode: 'manual',
+      limit: 6,
+      brief: '',
+      coordinatorId: undefined,
+      slackParent: undefined,
+      slackChannel: undefined,
+      slackThread: undefined,
+      finalId: undefined,
+      createdAt: undefined
+    }
+  ])
+
+  renameRoom('legacy-b', 'Renamed second')
+  const added: RoomMessage = { id: 'msg-3', author: 'User', text: 'follow up', createdAt: 123 }
+  useRooms.setState((s) => ({
+    rooms: s.rooms.map((r) => r.id === 'legacy-a' ? { ...r, messages: [...r.messages, added] } : r)
+  }))
+  flushRoomPersistence()
+
+  await useRooms.persist.rehydrate()
+  expect(useRooms.getState().rooms.map((r) => r.id)).toEqual(['legacy-a', 'legacy-b'])
+  expect(useRooms.getState().rooms[0]?.messages).toEqual([
+    { id: 'msg-1', author: 'User', text: 'hello' },
+    { id: 'msg-2', author: 'Bot', text: '[FINAL] answer', final: true },
+    added
+  ])
+  expect(useRooms.getState().rooms[1]?.title).toBe('Renamed second')
 })

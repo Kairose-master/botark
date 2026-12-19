@@ -289,6 +289,28 @@ it('bench: applies 200 streaming deltas to a 2,000-message transcript across 100
   record('store_stream_2000msg_200deltas_ms', elapsed, steps * finalList.length, errors, { messages: finalList.length, bots: 100, deltas: steps })
 })
 
+it('bench: runs open transcript search over 2,000 messages across 200 streaming deltas', () => {
+  const messages = buildTranscript('bot_search_2k', 'acc_search_2k', 2_000)
+  const replyText = buildMarkdownReport(20)
+  const steps = 200
+  let errors = 0
+  let hits = 0
+  const start = performance.now()
+  for (let step = 1; step <= steps; step++) {
+    const list = messages.slice()
+    list[list.length - 1] = { ...list[list.length - 1]!, text: replyText.slice(0, Math.ceil((replyText.length * step) / steps)) }
+    try {
+      hits = findMessageMatchIds(list, 'adapter 42').length
+    } catch {
+      errors++
+    }
+  }
+  const elapsed = performance.now() - start
+  expect(errors).toBe(0)
+  expect(hits).toBeGreaterThan(0)
+  record('transcript_search_2000msg_200deltas_ms', elapsed, steps * messages.length, errors, { messages: messages.length, deltas: steps })
+})
+
 it('bench: persists and rehydrates a 15-bot workspace (6,000 messages) across 50 streaming flushes', async () => {
   const map = new Map<string, string>()
   let bytesWritten = 0
