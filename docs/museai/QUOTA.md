@@ -105,6 +105,12 @@ BotArk **第一版只接 `fetchSubscriptionAction`（只读额度）**；购买/
 
 实现注意：hash 变更时可用「登录态下打开 Settings → Usage，抓 `Next-Action`」热更新；或优先封装「用 Electron session 的 cookie 打开 `/` 后调用与网页相同的 server action 通道」。
 
+2026-12 实测补充：
+- `muse.ai` 几乎每日重新部署，`Next-Action` hash（Next 16 Turbopack 为 42 位 hex）会失效；需从已登录 HTML（`/`、`/settings`、`/aymh`）及嵌套 chunk 收集**全部候选**并逐个用真实 POST 校验，优先带 `fetchSubscriptionAction` 的 `createServerReference` 精确匹配。
+- HTML `<html data-dpl-id="dpl_...">` 需透传为 `x-deployment-id`（非 immutable 静态资源附 `?dpl=`），避免 Vercel 滚动发布期间 404。
+- Meta 边缘网关要求浏览器一致的 `Sec-Fetch-Site: same-origin` + `Sec-Fetch-Dest: empty`（POST 另需 `Origin: https://muse.ai` + `Sec-Fetch-Mode: cors`），缺失时直接返回 `403 {"error":"Forbidden"}`；注意与登录失效的 `401 {"error":"Authentication required"}` / `hatchAdmissionInvalidated` 区分。Electron 45 `session.fetch` 在 GET 上覆盖 `Sec-Fetch-Mode` 且不带 `Origin` 会抛 `ERR_INVALID_ARGUMENT`。
+- 未登录访问 `/` 返回 `200` 但带 `x-matched-path: /oidc/logged-out`（营销落地页，无订阅 chunk），应直接判定未登录，避免空抓上百个公开 chunk。
+
 ---
 
 ## 3. 控制面 HTTPS（cookie）

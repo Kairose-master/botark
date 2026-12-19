@@ -385,12 +385,16 @@ export type MuseMainEvent =
   | { type: 'identity'; accountId: string; identity: MuseIdentityView }
 
 /** Renderer-safe quota snapshot (no cookies/tokens). */
+export type MuseQuotaErrorCode = 'signed_out' | 'action_not_found' | 'parse' | 'http' | 'challenge' | 'timeout' | 'aborted'
+
 export interface MuseQuotaSnapshot {
   fetchedAt: number
   stale: boolean
   success: boolean
   subscription: MuseSubscriptionView | null
   error?: string
+  errorCode?: MuseQuotaErrorCode
+  errorStatus?: number
   inviteUsesRemaining?: number | null
 }
 

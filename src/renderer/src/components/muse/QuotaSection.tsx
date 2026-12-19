@@ -1,11 +1,16 @@
-import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
-import { useCallback, useEffect, useState } from 'react'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ExternalLink } from 'lucide-react'
-import type { MuseQuotaSnapshot } from '@shared/ipc'
 import { EmptyLine, Section } from '@/components/info/Section'
 import { RefreshButton } from '@/components/muse/RefreshButton'
+import {
+  createQuotaRequestGate,
+  describeMuseQuotaError,
+  resolveQuotaView,
+  type QuotaViewState
+} from '@/components/muse/quotaDisplay'
 import { getBridge } from '@/lib/bridge'
-import { cleanSidebarError, isOnlineAccountStatus } from '@/lib/sidebarCompat'
+import { isOnlineAccountStatus } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
 
@@ -26,26 +31,56 @@ function ProgressBar({ value }: { value: number }) {
 
 export function QuotaSection({ accountId }: { accountId: string }) {
   useDesktopLocale()
-  const [snap, setSnap] = useState<MuseQuotaSnapshot | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string>()
+  const [view, setView] = useState<QuotaViewState>({ accountId, snap: null })
+  const [loadingAccount, setLoadingAccount] = useState<string | null>(null)
+  const gateRef = useRef<ReturnType<typeof createQuotaRequestGate> | null>(null)
+  gateRef.current ??= createQuotaRequestGate()
+  const gate = gateRef.current
   const status = useBotStore((s) => s.accounts[accountId]?.status)
 
   const refresh = useCallback(async () => {
     const muse = getBridge()?.muse
     if (!muse?.refreshQuota) return
-    setLoading(true)
-    setError(undefined)
+    const token = gate.begin()
+    setLoadingAccount(accountId)
+    setView((prev) => (
+      prev.accountId === accountId
+        ? { ...prev, error: undefined }
+        : { accountId, snap: null }
+    ))
     try {
       const next = await muse.refreshQuota(accountId)
-      setSnap(next)
-      if (next.error) setError(cleanSidebarError(next.error))
+      if (!gate.isCurrent(token)) return
+      setView({ accountId, snap: next, error: describeMuseQuotaError(next) })
     } catch (err) {
-      setError(cleanSidebarError(err))
+      if (!gate.isCurrent(token)) return
+      setView((prev) => ({
+        accountId,
+        snap: prev.accountId === accountId ? prev.snap : null,
+        error: describeMuseQuotaError(err)
+      }))
     } finally {
-      setLoading(false)
+      if (gate.isCurrent(token)) setLoadingAccount(null)
     }
-  }, [accountId])
+  }, [accountId, gate])
+
+  useEffect(() => {
+    gate.invalidate()
+    setLoadingAccount(null)
+    setView({ accountId, snap: null })
+    let cancelled = false
+    const muse = getBridge()?.muse
+    if (muse?.getQuota) {
+      void muse.getQuota(accountId).then((cached) => {
+        if (cancelled || !cached) return
+        setView((prev) => {
+          if (prev.accountId !== accountId || prev.snap) return prev
+          return { accountId, snap: cached, error: describeMuseQuotaError(cached) }
+        })
+      }).catch(() => undefined)
+    }
+    return () => { cancelled = true }
+  }, [accountId, gate])
 
   useEffect(() => {
     if (isOnlineAccountStatus(status)) void refresh()
@@ -56,12 +91,13 @@ export function QuotaSection({ accountId }: { accountId: string }) {
     if (!muse?.onEvent) return
     return muse.onEvent((event) => {
       if (event.type === 'quota' && event.accountId === accountId) {
-        setSnap(event.snapshot)
-        setError(event.snapshot.error ? cleanSidebarError(event.snapshot.error) : undefined)
+        setView({ accountId, snap: event.snapshot, error: describeMuseQuotaError(event.snapshot) })
       }
     })
   }, [accountId])
 
+  const { snap, error } = resolveQuotaView(view, accountId)
+  const loading = loadingAccount === accountId
   const sub = snap?.subscription
   const online = isOnlineAccountStatus(status)
   const openMuseWeb = () => {
@@ -70,7 +106,7 @@ export function QuotaSection({ accountId }: { accountId: string }) {
 
   return (
     <Section title={desktopCopy("额度管理", "Manage quotas")} action={<RefreshButton loading={loading} onClick={() => void refresh()} />}>
-      {error && <p className="pb-1 text-[12px] text-status-error">{desktopNotice(error)}</p>}
+      {error && <p className="pb-1 text-[12px] text-status-error">{error}</p>}
       {!sub ? (
         <div className="flex items-center justify-between gap-2">
           <EmptyLine>{loading ? t('Loading usage…') : online ? t('Usage unavailable') : desktopCopy("请先登录 Muse 账号", "Sign in to Muse first.")}</EmptyLine>
