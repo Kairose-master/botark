@@ -81,10 +81,21 @@ export class CipherState {
       const cipher = createCipheriv('aes-256-gcm', this.key, nonce)
       cipher.setAAD(Buffer.alloc(0))
       const body = Buffer.concat([cipher.update(Buffer.alloc(32)), cipher.final()])
-      this.key = new Uint8Array(body.subarray(0, 32))
+      const next = new Uint8Array(body.subarray(0, 32))
+      this.key.fill(0)
+      this.key = next
     } catch (error) {
       this.poisoned = true
       throw error
+    }
+  }
+
+  /** Drop the AES key. Matches the DS Bot cipher teardown: poison, then zero-fill. */
+  destroy(): void {
+    this.poisoned = true
+    if (this.key) {
+      this.key.fill(0)
+      this.key = null
     }
   }
 }

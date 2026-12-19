@@ -11,6 +11,7 @@ import {
   type PeerErrorCode
 } from '@shared/peerSync'
 import { base32, normalizeDisplayName } from './identity'
+import { cleanRoomBody } from './rooms/body'
 import { SealedLog } from './sealedLog'
 import { SEEN_CAP, SEEN_TTL_MS, featureForType } from './session'
 
@@ -102,6 +103,7 @@ function cleanBody(type: string, body: unknown): Record<string, unknown> | null 
     if (typeof rec.detail === 'string') cleaned.detail = rec.detail
     return cleaned
   }
+  if (type.startsWith('room.')) return cleanRoomBody(type, rec)
   return null
 }
 
@@ -122,7 +124,7 @@ export function parseEnvelope(input: unknown, options: ParseOptions = {}): Envel
       }
     } else if (input instanceof Uint8Array) {
       try {
-        value = JSON.parse(new TextDecoder().decode(input)) as unknown
+        value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(input)) as unknown
       } catch {
         return { ok: false, error: 'schema' }
       }

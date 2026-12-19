@@ -60,6 +60,13 @@ describe('peerSync IPC', () => {
     await expect(invoke(PEER_SYNC_CHANNELS.setEnabled, { enabled: 'yes' })).rejects.toThrow(/boolean/)
     await expect(invoke(PEER_SYNC_CHANNELS.acceptInvite, { uri: '' })).rejects.toThrow(/Invite link/)
     await expect(invoke(PEER_SYNC_CHANNELS.revoke, { peerId: 'not-a-peer' })).rejects.toThrow(/peerId/)
+    const createRoom = handlers.get(PEER_SYNC_CHANNELS.createRoom)!
+    await expect(createRoom(webview, { name: 'Pod', peerIds: [] })).rejects.toThrow(/Desktop window required/)
+    await expect(invoke(PEER_SYNC_CHANNELS.createRoom, { name: '', peerIds: [] })).rejects.toThrow(/Room name/)
+    await expect(invoke(PEER_SYNC_CHANNELS.createRoom, { name: 'Pod', peerIds: ['nope'] })).rejects.toThrow(/peerIds/)
+    await expect(invoke(PEER_SYNC_CHANNELS.inviteRoom, { roomId: 'not-a-room', peerId: 'A'.repeat(26) })).rejects.toThrow(/roomId/)
+    await expect(invoke(PEER_SYNC_CHANNELS.sendRoom, { roomId: 'A'.repeat(26), text: '' })).rejects.toThrow(/Message text/)
+    await expect(invoke(PEER_SYNC_CHANNELS.muteRoom, { roomId: 'A'.repeat(26), enabled: 'yes' })).rejects.toThrow(/boolean/)
   })
 
   it('stays off by default and refuses to enable without the keychain', async () => {

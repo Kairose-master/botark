@@ -143,6 +143,16 @@ export function verifySigned(idPub: Uint8Array, fields: Record<string, string | 
   }
 }
 
+/** Verify an Ed25519 signature over already-canonical bytes. */
+export function verifyBytes(idPub: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
+  try {
+    if (idPub.length !== 32 || signature.length !== 64) return false
+    return verify(null, message, publicKey(idPub), signature)
+  } catch {
+    return false
+  }
+}
+
 export function readIdentityDocument(value: unknown): IdentityDocument | null {
   if (!value || typeof value !== 'object') return null
   const rec = value as Record<string, unknown>

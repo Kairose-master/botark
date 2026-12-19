@@ -19,6 +19,7 @@ export interface PeerRecord {
   lastAddr?: string
   presenceAddrs?: string[]
   inviteHosts?: string[]
+  createdAt?: number
 }
 
 interface PeersFile {
@@ -74,6 +75,7 @@ function sanitizePeer(peer: PeerRecord): PeerRecord {
   if (Array.isArray(peer.inviteHosts)) {
     next.inviteHosts = peer.inviteHosts.filter((item) => typeof item === 'string' && item.length > 0 && item.length <= 200).slice(0, 8)
   }
+  if (typeof peer.createdAt === 'number' && Number.isFinite(peer.createdAt)) next.createdAt = peer.createdAt
   return next
 }
 
@@ -152,6 +154,13 @@ export class PeerStore {
     if (patch.lastAddr) peer.lastAddr = patch.lastAddr
     if (patch.presenceAddrs) peer.presenceAddrs = patch.presenceAddrs.slice(0, 8)
     if (patch.inviteHosts) peer.inviteHosts = patch.inviteHosts.slice(0, 8)
+    this.flushPeers()
+  }
+
+  noteIdentity(peerId: string, createdAt: number): void {
+    const peer = this.peers.find((item) => item.peerId === peerId)
+    if (!peer || peer.createdAt || !Number.isFinite(createdAt)) return
+    peer.createdAt = createdAt
     this.flushPeers()
   }
 

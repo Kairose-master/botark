@@ -1,6 +1,6 @@
 # PeerSync: BotArk-to-BotArk messaging
 
-**Status:** PR 2a adds the crypto foundation, identity, invite store, and the pairing socket (`/peer/v1`, Noise IK, mutual SAS). Human DM envelopes are still PR 2b.
+**Status:** PR 3a adds human-only group rooms on the paired Noise sessions. Bot dispatch is still PR 3b. PeerSync stays experimental and off until the owner enables it.
 **Upstream:** [qybaihe/botark#175](https://github.com/qybaihe/botark/issues/175) and the maintainer note on that issue.
 
 Two BotArk profiles pair and exchange human DMs. Later, each owner can dispatch **their own** local bots into a shared room. Platform logins never leave the machine that holds them. Review items are in [Questions](#questions-for-maintainer-review); each has a proposed default.
@@ -106,7 +106,7 @@ Pending invite (the raw token stays in memory for the copyable link; only the ha
 
 PR 2b handles `dm` and `ack` only. A `roster` or `bot-reply` arriving then is an unknown type: parsed, not stored as a room, not dispatched.
 
-PR 2 advertises **`dm.v1` only**. It does not advertise `room.v1`, `bot_dispatch.v1`, `attachments.v1`, or `relay.v1`. Unknown types are parsed and ignored. Mobile caps (`snapshot-patch-v1`, `orca-platform-v1`, `room-create-v1`) are a different vocabulary.
+PR 3a advertises **`dm.v1` and `room.v1`**. It does not advertise `bot.v1`, `attachments.v1`, or `relay.v1`. Unknown types are parsed and ignored. Mobile caps (`snapshot-patch-v1`, `orca-platform-v1`, `room-create-v1`) are a different vocabulary.
 
 IPC uses the same shape as `MOBILE_SYNC_CHANNELS`, under `bothub:peer-sync:`. PR 2a registers `get-state`, `set-enabled`, `create-invite`, `accept-invite`, `confirm-sas`, `reject-sas`, `revoke`, and `state-changed`. `send` and `inbound` wait for PR 2b. Mutations use the desktop-window sender check from `registerWorkspaceIpc` and reject webview frames.
 
@@ -116,7 +116,7 @@ IPC uses the same shape as `MOBILE_SYNC_CHANNELS`, under `bothub:peer-sync:`. PR
 
 Not a `CollabRoom`. Do not call `addMemberToRoom`, `submitBrief`, or mobile room-create. Those trust the local user or the paired phone.
 
-**PR 3a — `RoomRoster`.** Signed by the admin’s Ed25519 key. A member stores the new epoch only when `prevHash` equals the hash of the roster they already hold (epoch 1 uses an all-zero previous hash).
+**PR 3a — `RoomRoster`.** Signed by the previous admin’s Ed25519 key (epoch 1 is signed by the named admin and uses `prevHash: null`). A member stores the new epoch only when `epoch` is exactly one higher, `prevHash` equals sha256 of the roster they already hold, and the signature verifies. A second valid signature for the same epoch with a different hash is equivocation and is rejected. Every `room.*` frame also carries the author’s signature over `(roomId, epoch, lamport, from, id, certId?, body)`.
 
 - `roomId`, `epoch`, `prevHash`, `title`
 - `members[]`: `peerId`, `role: 'admin' | 'member'`, `joinedEpoch`

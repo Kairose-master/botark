@@ -8,6 +8,10 @@ import {
   PEER_SYNC_PORT,
   PEER_SYNC_UNAVAILABLE,
   type PeerDmView,
+  type PeerEnvelope,
+  type PeerRoomMessageView,
+  type PeerRoomSummary,
+  type PeerRoomView,
   type PeerSyncStateView
 } from '@shared/peerSync'
 import {
@@ -20,6 +24,7 @@ import { INVITE_TTL_SEC, buildInviteUri, parseInviteUri, tokenHash } from './inv
 import { PeerMailbox } from './mailbox'
 import { PeerStore } from './peerStore'
 import { PeerSyncError } from './errors'
+import { RoomManager } from './rooms/roomManager'
 import { addressCandidates, backoffMs } from './session'
 import { PeerSyncTransport, rankPeerHosts } from './transport'
 
@@ -37,6 +42,7 @@ export interface PeerSyncServiceOptions {
   autoReconnect?: boolean
   onState?: (state: PeerSyncStateView) => void
   onDm?: (peerId: string) => void
+  onRoom?: (roomId: string) => void
 }
 
 export class PeerSyncService {
@@ -51,7 +57,10 @@ export class PeerSyncService {
   private readonly autoReconnect: boolean
   private readonly onState: ((state: PeerSyncStateView) => void) | undefined
   private readonly onDm: ((peerId: string) => void) | undefined
+  private readonly onRoom: ((roomId: string) => void) | undefined
   private readonly mailbox: PeerMailbox
+  private readonly rooms: RoomManager
+  private readonly roomFaults: string[] = []
   private identity: LocalIdentity | null = null
   private transport: PeerSyncTransport | null = null
   private advertised: string[] = []
@@ -77,6 +86,33 @@ export class PeerSyncService {
     this.autoReconnect = options.autoReconnect !== false
     this.onState = options.onState
     this.onDm = options.onDm
+    this.onRoom = options.onRoom
+    this.rooms = new RoomManager({
+      directory: options.dataDir,
+      vault: options.vault,
+      now: this.now,
+      self: () => this.identity,
+      readReceipts: () => this.store.readReceipts,
+      peer: (peerId) => {
+        const peer = this.store.peers.find((item) => item.peerId === peerId)
+        if (!peer || peer.status !== 'paired' || this.store.isDenied(peerId)) return null
+        return {
+          peerId: peer.peerId,
+          idPub: peer.idPub,
+          staticPub: peer.staticPub,
+          displayName: peer.displayName,
+          createdAt: peer.createdAt,
+          updatedAt: peer.updatedAt
+        }
+      },
+      send: (peerId, envelope) => this.transport?.sendEnvelope(peerId, envelope) ?? Promise.resolve(false),
+      isOnline: (peerId) => this.transport?.hasLiveSession(peerId) ?? false,
+      featuresOf: (peerId) => this.transport?.featuresOf(peerId) ?? [],
+      onRoom: (roomId) => this.onRoom?.(roomId),
+      onFault: (_roomId, reason) => {
+        this.roomFaults.push(reason)
+      }
+    })
     this.mailbox = new PeerMailbox({
       directory: options.dataDir,
       vault: options.vault,
@@ -89,6 +125,7 @@ export class PeerSyncService {
       isOnline: (peerId) => this.transport?.hasLiveSession(peerId) ?? false,
       featuresOf: (peerId) => this.transport?.featuresOf(peerId) ?? [],
       onDm: (peerId) => this.onDm?.(peerId),
+      onRoom: (peerId, envelope) => this.rooms.handle(peerId, envelope),
       notePresence: (peerId, addrs, displayName) => {
         this.store.noteContact(peerId, { presenceAddrs: addrs })
         this.store.renamePeer(peerId, displayName)
@@ -270,6 +307,78 @@ export class PeerSyncService {
     return this.mailbox.markRead(peerId)
   }
 
+  async listRooms(): Promise<PeerRoomSummary[]> {
+    await this.ensureLoaded()
+    if (!this.identity) return []
+    return this.rooms.list()
+  }
+
+  async getRoom(roomId: string): Promise<PeerRoomView | null> {
+    await this.ensureLoaded()
+    if (!this.identity) return null
+    return this.rooms.get(roomId)
+  }
+
+  async createRoom(name: string, peerIds: readonly string[]): Promise<PeerRoomView> {
+    this.requireEnabled()
+    for (const peerId of peerIds) this.requirePairable(peerId)
+    return this.rooms.create(name, peerIds)
+  }
+
+  renameRoom(roomId: string, name: string): Promise<PeerRoomView> {
+    this.requireEnabled()
+    return this.rooms.rename(roomId, name)
+  }
+
+  inviteToRoom(roomId: string, peerId: string): Promise<PeerRoomView> {
+    this.requireEnabled()
+    this.requirePairable(peerId)
+    return this.rooms.invite(roomId, peerId)
+  }
+
+  kickFromRoom(roomId: string, peerId: string): Promise<PeerRoomView> {
+    this.requireEnabled()
+    return this.rooms.kick(roomId, peerId)
+  }
+
+  leaveRoom(roomId: string, successor?: string): Promise<PeerRoomView> {
+    this.requireEnabled()
+    return this.rooms.leave(roomId, successor)
+  }
+
+  proposeRoom(roomId: string, peerId: string): Promise<void> {
+    this.requireEnabled()
+    return this.rooms.propose(roomId, peerId)
+  }
+
+  sendRoom(roomId: string, text: string, options?: { replyTo?: string; forwardId?: string }): Promise<PeerRoomMessageView> {
+    this.requireEnabled()
+    return this.rooms.sendText(roomId, text, options)
+  }
+
+  setRoomMuted(roomId: string, muted: boolean): Promise<PeerRoomView> {
+    this.requireEnabled()
+    return this.rooms.setMuted(roomId, muted)
+  }
+
+  setRoomArchived(roomId: string, archived: boolean): Promise<PeerRoomView> {
+    this.requireEnabled()
+    return this.rooms.setArchived(roomId, archived)
+  }
+
+  markRoomRead(roomId: string): Promise<void> {
+    return this.rooms.markRead(roomId)
+  }
+
+  /** Test seam. Sends an already-built envelope on a paired Noise session. */
+  sendRaw(peerId: string, envelope: PeerEnvelope): Promise<boolean> {
+    return this.transport?.sendEnvelope(peerId, envelope) ?? Promise.resolve(false)
+  }
+
+  drainRoomFaults(): string[] {
+    return this.roomFaults.splice(0)
+  }
+
   hasLiveSession(peerId: string): boolean {
     return this.transport?.hasLiveSession(peerId) ?? false
   }
@@ -299,6 +408,10 @@ export class PeerSyncService {
     this.clearSweep()
     await this.transport?.stop()
     this.transport = null
+  }
+
+  private requireEnabled(): void {
+    if (!this.transport || !this.store.enabled || !this.identity) throw new PeerSyncError('PeerSync is off', 'disabled')
   }
 
   private requirePairable(peerId: string): void {
@@ -348,6 +461,7 @@ export class PeerSyncService {
         this.reconnectAttempts.delete(peerId)
         this.clearReconnect(peerId)
         void this.mailbox.onLive(peerId).catch(() => undefined)
+        void this.rooms.onPeerLive(peerId).catch(() => undefined)
         this.emit()
       },
       onOffline: (peerId) => {

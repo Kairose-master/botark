@@ -20,10 +20,11 @@ import {
 } from './session'
 
 describe('peer session policy', () => {
-  it('advertises dm.v1 only and keeps the smaller initiator', () => {
-    expect(ADVERTISED_CAPS).toEqual({ proto: 1, features: ['dm.v1'] })
-    expect(negotiateFeatures(['room.v1', 'bot.v1', 'dm.v1', 'dm.v1'])).toEqual(['dm.v1'])
-    expect(negotiateFeatures(['room.v1', 'bot.v1'])).toEqual([])
+  it('advertises dm.v1 and room.v1 and keeps the smaller initiator', () => {
+    expect(ADVERTISED_CAPS).toEqual({ proto: 1, features: ['dm.v1', 'room.v1'] })
+    expect(negotiateFeatures(['room.v1', 'bot.v1', 'dm.v1', 'dm.v1'])).toEqual(['room.v1', 'dm.v1'])
+    expect(negotiateFeatures(['bot.v1'])).toEqual([])
+    expect(negotiateFeatures(['room.v1', 'bot.v1'])).toEqual(['room.v1'])
     expect(tieBreak('AAAA', 'BBBB')).toBe('existing')
     expect(tieBreak('BBBB', 'AAAA')).toBe('incoming')
     expect(tieBreak('AAAA', 'AAAA')).toBe('existing')

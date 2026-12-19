@@ -155,7 +155,7 @@ const BotRow = memo(function BotRow({ bot, layout }: { bot: Bot; layout: 'collap
   const activity = useBotStore((s) => s.activity[bot.activeAccountId])
   const last = useBotStore((s) => layout === 'expanded' && !typing && !activity?.busy
     ? lastMessage(s.messages[bot.id]) : undefined)
-  const peerChat = usePeerUi((s) => s.selectedPeerId !== null)
+  const peerChat = usePeerUi((s) => s.selectedPeerId !== null || s.selectedRoomId !== null)
   const selected = useBotStore((s) => s.selectedBotId === bot.id && !s.settingsOpen && !s.canvasOpen) && !peerChat
   const selectBot = useBotStore((s) => s.selectBot)
   return (

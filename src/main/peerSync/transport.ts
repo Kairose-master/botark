@@ -25,12 +25,14 @@ import {
 import { INVITE_TOKEN_BYTES, type ParsedInvite } from './invite'
 import type { PeerStore } from './peerStore'
 import { deriveSas } from './sas'
+import { decodePeerUtf8 } from './taint'
 import {
   ADVERTISED_CAPS,
   HANDSHAKE_TIMEOUT_MS,
   HEARTBEAT_MS,
   MAX_ENVELOPE_BYTES,
   MAX_FRAME_BYTES,
+  MAX_PEER_BUFFERED_BYTES,
   NONCE_LIMIT,
   REKEY_AGE_MS,
   REKEY_EVERY,
@@ -40,6 +42,7 @@ import {
   negotiateFeatures,
   normalizeIp,
   parseDialTarget,
+  peerSendCongested,
   peerWsAgentFor,
   tieBreak
 } from './session'
@@ -90,6 +93,7 @@ interface OpenFields {
   initiatedBy: string
   features: string[]
   lastAddr?: string
+  createdAt?: number
 }
 
 interface HelloMessage {
@@ -195,7 +199,7 @@ function readFeatures(value: unknown): string[] {
 function parseHello(bytes: Uint8Array, requireToken: boolean): HelloMessage {
   let parsed: unknown
   try {
-    parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown
+    parsed = JSON.parse(decodePeerUtf8(bytes)) as unknown
   } catch {
     throw new PeerSyncError('Handshake payload was not JSON', 'handshake')
   }
@@ -605,7 +609,7 @@ export class PeerSyncTransport {
       throw noted(new PeerSyncError('Invite token was rejected', 'invite'))
     }
     const reply = hs.writeMessage(encodeHello(this.identity))
-    ws.send(Buffer.from(reply))
+    ws.send(Buffer.from(reply), { binary: true })
     const [incoming, outgoing] = hs.split()
     return this.openSession(ws, {
       peerId,
@@ -617,7 +621,8 @@ export class PeerSyncTransport {
       handshakeHash: hs.handshakeHash(),
       resume: false,
       initiatedBy: peerId,
-      features: hello.features
+      features: hello.features,
+      createdAt: hello.doc.createdAt
     })
   }
 
@@ -650,7 +655,7 @@ export class PeerSyncTransport {
       this.dropSession(existing)
     }
     const reply = hs.writeMessage(encodeHello(this.identity, undefined, 'resume.hello'))
-    ws.send(Buffer.from(reply))
+    ws.send(Buffer.from(reply), { binary: true })
     const [incoming, outgoing] = hs.split()
     this.store.renamePeer(peerId, hello.doc.displayName)
     return this.openSession(ws, {
@@ -663,7 +668,8 @@ export class PeerSyncTransport {
       handshakeHash: hs.handshakeHash(),
       resume: true,
       initiatedBy: peerId,
-      features: hello.features
+      features: hello.features,
+      createdAt: hello.doc.createdAt
     })
   }
 
@@ -675,7 +681,7 @@ export class PeerSyncTransport {
       staticKey: this.identity.staticKey,
       remoteStatic: invite.staticPub
     })
-    ws.send(Buffer.from(hs.writeMessage(encodeHello(this.identity, invite.token))))
+    ws.send(Buffer.from(hs.writeMessage(encodeHello(this.identity, invite.token))), { binary: true })
     const reply = await nextFrame(ws, this.handshakeTimeoutMs)
     let payload: Uint8Array
     try {
@@ -707,7 +713,8 @@ export class PeerSyncTransport {
       resume: false,
       initiatedBy: this.identity.peerId,
       features: hello.features,
-      lastAddr
+      lastAddr,
+      createdAt: hello.doc.createdAt
     })
     if (!session) throw new PeerSyncError('Duplicate session closed', 'handshake')
     this.store.noteContact(peerId, {
@@ -725,7 +732,7 @@ export class PeerSyncTransport {
       staticKey: this.identity.staticKey,
       remoteStatic: staticPub
     })
-    ws.send(Buffer.from(hs.writeMessage(encodeHello(this.identity, undefined, 'resume.hello'))))
+    ws.send(Buffer.from(hs.writeMessage(encodeHello(this.identity, undefined, 'resume.hello'))), { binary: true })
     const reply = await nextFrame(ws, Math.min(this.handshakeTimeoutMs, 3_000))
     let payload: Uint8Array
     try {
@@ -759,7 +766,8 @@ export class PeerSyncTransport {
       resume: true,
       initiatedBy: this.identity.peerId,
       features: hello.features,
-      lastAddr
+      lastAddr,
+      createdAt: hello.doc.createdAt
     })
     if (!session) {
       try { ws.close() } catch { /* ignore */ }
@@ -815,10 +823,14 @@ export class PeerSyncTransport {
         idPub: encodeBase64Url(fields.idPub),
         staticPub: encodeBase64Url(fields.staticPub),
         displayName: fields.displayName,
-        safetyNumber: safety
+        safetyNumber: safety,
+        createdAt: fields.createdAt
       })
       this.store.transition(fields.peerId, 'awaiting_sas')
-    } else if (this.store.statusOf(fields.peerId) !== 'paired' || this.store.isDenied(fields.peerId)) {
+    } else if (fields.createdAt) {
+      this.store.noteIdentity(fields.peerId, fields.createdAt)
+    }
+    if (fields.resume && (this.store.statusOf(fields.peerId) !== 'paired' || this.store.isDenied(fields.peerId))) {
       try { ws.close() } catch { /* ignore */ }
       return null
     }
@@ -964,8 +976,14 @@ export class PeerSyncTransport {
   }
 
   private transmit(session: LiveSession, frame: Uint8Array): Promise<void> {
+    if (session.ws.readyState !== WebSocket.OPEN || peerSendCongested(session.ws.bufferedAmount)) {
+      return Promise.reject(new PeerSyncError('Peer socket is congested', 'unavailable'))
+    }
+    if (session.ws.bufferedAmount + frame.byteLength > MAX_PEER_BUFFERED_BYTES && session.ws.bufferedAmount > 0) {
+      return Promise.reject(new PeerSyncError('Peer socket is congested', 'unavailable'))
+    }
     return new Promise((resolve, reject) => {
-      session.ws.send(Buffer.from(frame), (error) => (error ? reject(error) : resolve()))
+      session.ws.send(Buffer.from(frame), { binary: true }, (error) => (error ? reject(error) : resolve()))
     })
   }
 
@@ -986,7 +1004,7 @@ export class PeerSyncTransport {
     if (session.recv && this.rekeyEvery > 0 && session.recvCount % this.rekeyEvery === 0) session.recv.rekey()
     let json: unknown = null
     try {
-      json = JSON.parse(new TextDecoder().decode(plain)) as unknown
+      json = JSON.parse(decodePeerUtf8(plain)) as unknown
     } catch {
       json = null
     }
@@ -1016,7 +1034,7 @@ export class PeerSyncTransport {
     })
     session.heartbeat = setInterval(() => {
       if (session.done || this.sessions.get(session.peerId) !== session) return
-      if (session.ws.readyState !== WebSocket.OPEN || session.awaitingPong) {
+      if (session.ws.readyState !== WebSocket.OPEN || session.awaitingPong || peerSendCongested(session.ws.bufferedAmount)) {
         this.lose(session)
         return
       }
@@ -1054,8 +1072,11 @@ export class PeerSyncTransport {
     session.done = true
     if (session.acceptTimer) clearTimeout(session.acceptTimer)
     if (session.heartbeat) clearInterval(session.heartbeat)
+    session.send?.destroy()
+    session.recv?.destroy()
     session.send = null
     session.recv = null
+    session.handshakeHash.fill(0)
     if (this.sessions.get(session.peerId) === session) this.sessions.delete(session.peerId)
     try { session.ws.close() } catch { /* ignore */ }
   }

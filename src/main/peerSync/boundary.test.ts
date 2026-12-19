@@ -34,7 +34,12 @@ describe('PeerSync module boundary', () => {
     expect(importSpecifiers(shared)).not.toMatch(/mobileSync/)
     const peersDir = join(root, 'src/renderer/src/components/peers')
     for (const file of files(peersDir)) {
-      expect(importSpecifiers(readFileSync(file, 'utf8')), file).not.toMatch(/mobile-sync|mobileSync/)
+      const source = readFileSync(file, 'utf8')
+      expect(importSpecifiers(source), file).not.toMatch(/mobile-sync|mobileSync/)
+      expect(source, file).not.toMatch(/useRooms|botark-collaboration-rooms|rooms\/roomStore/)
+    }
+    for (const file of peerFiles.filter((path) => !path.endsWith('.test.ts'))) {
+      expect(readFileSync(file, 'utf8'), file).not.toMatch(/botark-collaboration-rooms|renderer\/src\/rooms/)
     }
   })
 })
