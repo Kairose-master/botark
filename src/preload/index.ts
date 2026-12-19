@@ -44,7 +44,7 @@ import {
   type MobileSendResult,
   type MobileSyncStateView
 } from '@shared/mobileSync'
-import { PEER_SYNC_CHANNELS, type PeerDmChanged, type PeerSyncStateView } from '@shared/peerSync'
+import { PEER_SYNC_CHANNELS, type PeerDmChanged, type PeerRoomChanged, type PeerSyncStateView } from '@shared/peerSync'
 
 const bridge: BotHubBridge = {
   platform: process.platform,
@@ -388,6 +388,23 @@ const bridge: BotHubBridge = {
       const handler = (_event: unknown, payload: PeerDmChanged) => listener(payload)
       ipcRenderer.on(PEER_SYNC_CHANNELS.dmChanged, handler)
       return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.dmChanged, handler)
+    },
+    listRooms: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.listRooms),
+    getRoom: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.getRoom, input),
+    createRoom: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.createRoom, input),
+    renameRoom: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.renameRoom, input),
+    inviteRoom: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.inviteRoom, input),
+    kickRoom: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.kickRoom, input),
+    leaveRoom: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.leaveRoom, input),
+    proposeRoom: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.proposeRoom, input),
+    sendRoom: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.sendRoom, input),
+    muteRoom: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.muteRoom, input),
+    archiveRoom: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.archiveRoom, input),
+    markRoomRead: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.markRoomRead, input),
+    onRoomChanged: (listener) => {
+      const handler = (_event: unknown, payload: PeerRoomChanged) => listener(payload)
+      ipcRenderer.on(PEER_SYNC_CHANNELS.roomChanged, handler)
+      return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.roomChanged, handler)
     }
   },
   vault: {

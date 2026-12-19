@@ -1123,6 +1123,7 @@ export const useBotStore = create<BotHubState>()(
 
     selectBot: (botId) => {
       usePeerUi.getState().selectPeer(null)
+      usePeerUi.getState().selectRoom(null)
       const prevBotId = get().selectedBotId
       const prevWebOpen = get().webSessionOpen
       set((state) => {

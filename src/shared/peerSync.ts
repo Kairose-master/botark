@@ -12,7 +12,20 @@ export const PEER_SYNC_CHANNELS = {
   retryDm: 'bothub:peer-sync:retry-dm',
   markRead: 'bothub:peer-sync:mark-read',
   setReadReceipts: 'bothub:peer-sync:set-read-receipts',
-  dmChanged: 'bothub:peer-sync:dm-changed'
+  dmChanged: 'bothub:peer-sync:dm-changed',
+  createRoom: 'bothub:peer-sync:room-create',
+  listRooms: 'bothub:peer-sync:room-list',
+  getRoom: 'bothub:peer-sync:room-get',
+  renameRoom: 'bothub:peer-sync:room-rename',
+  inviteRoom: 'bothub:peer-sync:room-invite',
+  kickRoom: 'bothub:peer-sync:room-kick',
+  leaveRoom: 'bothub:peer-sync:room-leave',
+  sendRoom: 'bothub:peer-sync:room-send',
+  proposeRoom: 'bothub:peer-sync:room-propose',
+  muteRoom: 'bothub:peer-sync:room-mute',
+  archiveRoom: 'bothub:peer-sync:room-archive',
+  markRoomRead: 'bothub:peer-sync:room-mark-read',
+  roomChanged: 'bothub:peer-sync:room-changed'
 } as const
 
 export const PEER_SYNC_PORT = 19552
@@ -68,9 +81,13 @@ export interface PeerSyncPeerInput {
   peerId: string
 }
 
-/** PR 2b advertises this feature only. `room.v1` and `bot.v1` stay unadvertised. */
+/** PR 3a advertises human DMs and human rooms. `bot.v1` stays unadvertised. */
 export const PEER_DM_FEATURE = 'dm.v1'
+export const PEER_ROOM_FEATURE = 'room.v1'
 export const PEER_DM_TEXT_MAX = 8000
+export const PEER_ROOM_TEXT_MAX = PEER_DM_TEXT_MAX
+/** Humans plus a later bot slot. PR 3a stores no bots, so this caps members. */
+export const PEER_ROOM_MEMBER_MAX = 16
 export const PEER_ENVELOPE_MAX_BYTES = 48 * 1024
 
 export const PEER_ERROR_CODES = ['unsupported', 'too_large', 'rate_limited', 'schema', 'denied'] as const
@@ -83,7 +100,7 @@ export interface PeerCaps {
 
 /**
  * One Noise transport payload. Unknown properties are stripped by the parser.
- * `sig` is reserved for a later owner signature; PR 2b does not require it.
+ * `sig` is the author's Ed25519 signature on `room.*` frames. DM frames omit it.
  */
 export interface PeerEnvelope {
   v: 1
@@ -136,4 +153,119 @@ export interface PeerDmChanged {
 
 export interface PeerReadReceiptsInput {
   enabled: boolean
+}
+
+export type PeerTrust = 'direct' | 'via_admin'
+export type PeerRoomOrigin = 'local_user' | 'remote_peer'
+
+export interface PeerRoomMemberView {
+  peerId: string
+  displayName: string
+  joinedEpoch: number
+  admin: boolean
+  self: boolean
+  trust: PeerTrust
+}
+
+export interface PeerRoomForwardView {
+  origin: PeerRoomOrigin
+  tainted: true
+  from: string
+  fromName: string
+  id: string
+  text: string
+}
+
+export interface PeerRoomMessageView {
+  id: string
+  roomId: string
+  epoch: number
+  lamport: number
+  from: string
+  senderName: string
+  text: string
+  ts: number
+  replyTo?: string
+  forwardedFrom?: PeerRoomForwardView
+  origin: PeerRoomOrigin
+  tainted: boolean
+  trust: PeerTrust
+  mine: boolean
+  status: 'sent' | 'read' | 'failed'
+}
+
+export interface PeerRoomProposalView {
+  id: string
+  from: string
+  fromName: string
+  peerId: string
+  ts: number
+}
+
+/** Renderer DTO. Roster signatures and identity keys stay in the main process. */
+export interface PeerRoomView {
+  roomId: string
+  name: string
+  epoch: number
+  adminPeerId: string
+  selfAdmin: boolean
+  joinedEpoch: number
+  members: PeerRoomMemberView[]
+  messages: PeerRoomMessageView[]
+  proposals: PeerRoomProposalView[]
+  muted: boolean
+  archived: boolean
+  left: boolean
+  equivocated: boolean
+}
+
+export interface PeerRoomSummary {
+  roomId: string
+  name: string
+  epoch: number
+  memberCount: number
+  muted: boolean
+  archived: boolean
+  left: boolean
+  equivocated: boolean
+}
+
+export interface PeerRoomCreateInput {
+  name: string
+  peerIds: string[]
+}
+
+export interface PeerRoomIdInput {
+  roomId: string
+}
+
+export interface PeerRoomRenameInput {
+  roomId: string
+  name: string
+}
+
+export interface PeerRoomPeerInput {
+  roomId: string
+  peerId: string
+}
+
+export interface PeerRoomLeaveInput {
+  roomId: string
+  successor?: string
+}
+
+export interface PeerRoomSendInput {
+  roomId: string
+  text: string
+  replyTo?: string
+  forwardId?: string
+}
+
+export interface PeerRoomFlagInput {
+  roomId: string
+  enabled: boolean
+}
+
+export interface PeerRoomChanged {
+  roomId: string
 }

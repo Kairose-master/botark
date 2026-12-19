@@ -2,17 +2,17 @@
  * Human 1:1 delivery. Local bots never see these records. Every inbound row
  * is stored as origin `remote_peer` and tainted.
  */
-import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
-import { PEER_DM_FEATURE, PEER_DM_TEXT_MAX, PEER_ENVELOPE_MAX_BYTES, type PeerDmView, type PeerEnvelope, type PeerErrorCode } from '@shared/peerSync'
-import { decodeBase64Url, encodeBase64Url } from '../crypto/primitives'
+import { PEER_DM_FEATURE, PEER_DM_TEXT_MAX, type PeerDmView, type PeerEnvelope, type PeerErrorCode } from '@shared/peerSync'
 import { DmStore, inboundRecord, toDmView, type DmRecord } from './dm'
 import { PeerSyncError } from './errors'
-import { SeenLog, buildEnvelope, errorBody, parseEnvelope } from './envelope'
-import { PEER_SYNC_DM_KEY, type IdentityVault } from './identity'
+import { SeenLog, buildEnvelope, errorBody } from './envelope'
+import { type IdentityVault } from './identity'
+import { loadPeerLogKey } from './logKey'
 import { Outbox, type OutboxItem } from './outbox'
 import { SealedLog } from './sealedLog'
 import { ACK_TIMEOUT_MS, OUTBOX_TTL_MS } from './session'
+import { ingestPeerEnvelope, unwrapTaintedText, type TaintedPeerEnvelope } from './taint'
 
 export interface MailboxDeps {
   directory: string
@@ -27,6 +27,7 @@ export interface MailboxDeps {
   featuresOf: (peerId: string) => readonly string[]
   onDm: (peerId: string) => void
   notePresence: (peerId: string, addrs: string[], displayName: string) => void
+  onRoom?: (peerId: string, envelope: TaintedPeerEnvelope) => Promise<void>
   ackTimeoutMs?: number
   expireMs?: number
 }
@@ -128,27 +129,19 @@ export class PeerMailbox {
 
   handle(peerId: string, plain: Uint8Array): Promise<void> {
     return this.enqueue(async () => {
-      if (plain.byteLength > PEER_ENVELOPE_MAX_BYTES) {
-        await this.reply(peerId, 'too_large')
-        return
-      }
-      let value: unknown
-      try {
-        value = JSON.parse(new TextDecoder().decode(plain)) as unknown
-      } catch {
-        return
-      }
-      const parsed = parseEnvelope(value, {
-        features: this.deps.featuresOf(peerId),
-        rawBytes: plain.byteLength
-      })
+      const parsed = ingestPeerEnvelope(plain, { features: this.deps.featuresOf(peerId) })
       if (!parsed.ok) {
         if (parsed.id && this.seenLog().has(peerId, parsed.id)) return
         if (parsed.id) this.seenLog().remember(peerId, parsed.id)
         if (parsed.from === peerId || parsed.error === 'too_large') await this.reply(peerId, parsed.error, parsed.id)
         return
       }
-      const env = parsed.envelope
+      const tainted = parsed.envelope
+      const env = tainted.envelope
+      if (env.type.startsWith('room.') || (env.type === 'ack' && env.room)) {
+        await this.deps.onRoom?.(peerId, tainted)
+        return
+      }
       if (env.from !== peerId || env.sender !== env.from) return
       if (env.type === 'error') return
       if (env.type === 'dm.msg' && !this.allowInbound(peerId)) {
@@ -160,7 +153,8 @@ export class PeerMailbox {
         return
       }
       if (env.type === 'dm.msg') {
-        const text = String(env.body.text ?? '')
+        if (!tainted.text) return
+        const text = unwrapTaintedText(tainted.text)
         this.store().append(inboundRecord(peerId, env.id, text, env.ts, this.deps.now()))
         await this.sendAck(peerId, [env.id], 'delivered')
         this.deps.onDm(peerId)
@@ -330,19 +324,8 @@ export class PeerMailbox {
     this.dm = new DmStore(this.deps.directory, key)
   }
 
-  private async loadKey(): Promise<Uint8Array> {
-    const existing = await this.deps.vault.get(PEER_SYNC_DM_KEY)
-    if (existing) {
-      try {
-        const bytes = decodeBase64Url(existing)
-        if (bytes.length === 32) return bytes
-      } catch {
-        /* replace an unreadable key rather than writing plaintext */
-      }
-    }
-    const fresh = new Uint8Array(randomBytes(32))
-    await this.deps.vault.set(PEER_SYNC_DM_KEY, encodeBase64Url(fresh))
-    return fresh
+  private loadKey(): Promise<Uint8Array> {
+    return loadPeerLogKey(this.deps.vault)
   }
 }
 

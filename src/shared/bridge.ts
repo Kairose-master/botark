@@ -105,6 +105,15 @@ import type {
   PeerDmRetryInput,
   PeerDmView,
   PeerReadReceiptsInput,
+  PeerRoomCreateInput,
+  PeerRoomFlagInput,
+  PeerRoomLeaveInput,
+  PeerRoomMessageView,
+  PeerRoomPeerInput,
+  PeerRoomRenameInput,
+  PeerRoomSendInput,
+  PeerRoomSummary,
+  PeerRoomView,
   PeerSyncInviteInput,
   PeerSyncPeerInput,
   PeerSyncSetEnabledInput,
@@ -361,6 +370,19 @@ export interface PeerSyncBridge {
   setReadReceipts(input: PeerReadReceiptsInput): Promise<PeerSyncStateView>
   onStateChanged(listener: (state: PeerSyncStateView) => void): () => void
   onDmChanged(listener: (event: { peerId: string }) => void): () => void
+  listRooms(): Promise<PeerRoomSummary[]>
+  getRoom(input: { roomId: string }): Promise<PeerRoomView | null>
+  createRoom(input: PeerRoomCreateInput): Promise<PeerRoomView>
+  renameRoom(input: PeerRoomRenameInput): Promise<PeerRoomView>
+  inviteRoom(input: PeerRoomPeerInput): Promise<PeerRoomView>
+  kickRoom(input: PeerRoomPeerInput): Promise<PeerRoomView>
+  leaveRoom(input: PeerRoomLeaveInput): Promise<PeerRoomView>
+  proposeRoom(input: PeerRoomPeerInput): Promise<{ ok: true }>
+  sendRoom(input: PeerRoomSendInput): Promise<PeerRoomMessageView>
+  muteRoom(input: PeerRoomFlagInput): Promise<PeerRoomView>
+  archiveRoom(input: PeerRoomFlagInput): Promise<PeerRoomView>
+  markRoomRead(input: { roomId: string }): Promise<{ ok: true }>
+  onRoomChanged(listener: (event: { roomId: string }) => void): () => void
 }
 
 export interface VaultBridge {

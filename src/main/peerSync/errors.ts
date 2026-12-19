@@ -7,6 +7,7 @@ export type PeerSyncErrorCode =
   | 'disabled'
   | 'unavailable'
   | 'envelope'
+  | 'room'
 
 export class PeerSyncError extends Error {
   readonly code: PeerSyncErrorCode

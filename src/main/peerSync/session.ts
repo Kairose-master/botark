@@ -3,7 +3,7 @@
  * tie-break, rekey, heartbeat, and proxy bypass. No sockets live here.
  */
 import type { Agent } from 'node:http'
-import { PEER_DM_FEATURE } from '@shared/peerSync'
+import { PEER_DM_FEATURE, PEER_ROOM_FEATURE } from '@shared/peerSync'
 import { proxyWsAgent } from '../proxyTransport'
 
 export const MAX_FRAME_BYTES = 64 * 1024
@@ -23,7 +23,10 @@ export const OUTBOX_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const SEEN_TTL_MS = OUTBOX_TTL_MS
 export const SEEN_CAP = 10_000
 
-export const ADVERTISED_CAPS = { proto: 1 as const, features: [PEER_DM_FEATURE] }
+/** PR 3a speaks human DMs and human rooms. `bot.v1` stays unadvertised until PR 3b. */
+export const ADVERTISED_CAPS = { proto: 1 as const, features: [PEER_DM_FEATURE, PEER_ROOM_FEATURE] }
+/** Stop queueing ciphertext once the socket is already holding this much. */
+export const MAX_PEER_BUFFERED_BYTES = 1024 * 1024
 
 const HANDSHAKE_WINDOW_MS = 60_000
 
@@ -37,9 +40,21 @@ export function negotiateFeatures(remote: readonly string[]): string[] {
   return out
 }
 
-export function featureForType(type: string): typeof PEER_DM_FEATURE | null {
+export function featureForType(type: string): typeof PEER_DM_FEATURE | typeof PEER_ROOM_FEATURE | null {
   if (type === 'dm.msg' || type === 'ack' || type === 'presence' || type === 'error') return PEER_DM_FEATURE
+  if (
+    type === 'room.msg'
+    || type === 'room.roster'
+    || type === 'room.propose'
+    || type === 'room.leave'
+    || type === 'room.sync'
+  ) return PEER_ROOM_FEATURE
   return null
+}
+
+/** True when the socket should refuse another send instead of growing the kernel buffer. */
+export function peerSendCongested(bufferedAmount: number): boolean {
+  return !Number.isFinite(bufferedAmount) || bufferedAmount < 0 || bufferedAmount >= MAX_PEER_BUFFERED_BYTES
 }
 
 /** Keep the socket whose Noise initiator has the lexicographically smaller peer id. */
