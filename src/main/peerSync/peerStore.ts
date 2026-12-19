@@ -16,6 +16,9 @@ export interface PeerRecord {
   status: PeerStatus
   safetyNumber: string
   updatedAt: number
+  lastAddr?: string
+  presenceAddrs?: string[]
+  inviteHosts?: string[]
 }
 
 interface PeersFile {
@@ -24,6 +27,7 @@ interface PeersFile {
   displayName: string
   deny: string[]
   peers: PeerRecord[]
+  readReceipts?: boolean
 }
 
 interface InvitesFile {
@@ -53,6 +57,26 @@ function isPeer(value: unknown): value is PeerRecord {
     && typeof rec.updatedAt === 'number'
 }
 
+function sanitizePeer(peer: PeerRecord): PeerRecord {
+  const next: PeerRecord = {
+    peerId: peer.peerId,
+    idPub: peer.idPub,
+    staticPub: peer.staticPub,
+    displayName: peer.displayName,
+    status: peer.status,
+    safetyNumber: peer.safetyNumber,
+    updatedAt: peer.updatedAt
+  }
+  if (typeof peer.lastAddr === 'string' && peer.lastAddr.length > 0 && peer.lastAddr.length <= 200) next.lastAddr = peer.lastAddr
+  if (Array.isArray(peer.presenceAddrs)) {
+    next.presenceAddrs = peer.presenceAddrs.filter((item) => typeof item === 'string' && item.length > 0 && item.length <= 200).slice(0, 8)
+  }
+  if (Array.isArray(peer.inviteHosts)) {
+    next.inviteHosts = peer.inviteHosts.filter((item) => typeof item === 'string' && item.length > 0 && item.length <= 200).slice(0, 8)
+  }
+  return next
+}
+
 function isInvite(value: unknown): value is StoredInvite {
   if (!value || typeof value !== 'object') return false
   const rec = value as StoredInvite
@@ -67,6 +91,8 @@ export class PeerStore {
   readonly invitesPath: string
   enabled = false
   displayName = 'BotArk'
+  /** Read receipts are off until the owner opts in. */
+  readReceipts = false
   deny: string[] = []
   peers: PeerRecord[] = []
   invites: StoredInvite[] = []
@@ -96,8 +122,9 @@ export class PeerStore {
     })
     this.enabled = peers.enabled
     this.displayName = peers.displayName || 'BotArk'
+    this.readReceipts = peers.readReceipts === true
     this.deny = peers.deny.filter((id) => typeof id === 'string')
-    const kept = peers.peers.filter(isPeer).filter((peer) => peer.status !== 'handshaking' && peer.status !== 'awaiting_sas')
+    const kept = peers.peers.filter(isPeer).filter((peer) => peer.status !== 'handshaking' && peer.status !== 'awaiting_sas').map(sanitizePeer)
     const dropped = kept.length !== peers.peers.filter(isPeer).length
     this.peers = kept
     this.invites = invites.invites.filter(isInvite)
@@ -111,6 +138,28 @@ export class PeerStore {
 
   setDisplayName(name: string): void {
     this.displayName = name
+    this.flushPeers()
+  }
+
+  setReadReceipts(enabled: boolean): void {
+    this.readReceipts = enabled
+    this.flushPeers()
+  }
+
+  noteContact(peerId: string, patch: { lastAddr?: string; presenceAddrs?: string[]; inviteHosts?: string[] }): void {
+    const peer = this.peers.find((item) => item.peerId === peerId)
+    if (!peer) return
+    if (patch.lastAddr) peer.lastAddr = patch.lastAddr
+    if (patch.presenceAddrs) peer.presenceAddrs = patch.presenceAddrs.slice(0, 8)
+    if (patch.inviteHosts) peer.inviteHosts = patch.inviteHosts.slice(0, 8)
+    this.flushPeers()
+  }
+
+  renamePeer(peerId: string, displayName: string): void {
+    const peer = this.peers.find((item) => item.peerId === peerId)
+    if (!peer || peer.displayName === displayName) return
+    peer.displayName = displayName
+    peer.updatedAt = Date.now()
     this.flushPeers()
   }
 
@@ -219,6 +268,7 @@ export class PeerStore {
       v: 1,
       enabled: this.enabled,
       displayName: this.displayName,
+      readReceipts: this.readReceipts,
       deny: this.deny,
       peers: this.peers
     }

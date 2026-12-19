@@ -9,6 +9,8 @@ import { decodeBase64Url, encodeBase64Url, randomToken, sha256, safeEqual } from
 import { x25519FromPrivate, type X25519KeyPair } from '../crypto/noise'
 
 export const PEER_SYNC_VAULT_KEY = 'internal.peer-sync.idKey'
+/** AES-256-GCM key for DM, outbox, and seen logs. Renderer IPC cannot read `internal.*`. */
+export const PEER_SYNC_DM_KEY = 'internal.peer-sync.dmKey'
 export { PEER_SYNC_UNAVAILABLE }
 
 const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'

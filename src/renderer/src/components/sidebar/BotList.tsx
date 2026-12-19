@@ -8,6 +8,7 @@ import { cn } from '@/lib/cn'
 import { useOverlayLock } from '@/lib/overlay'
 import { getBotStatus, lastMessage } from '@/lib/selectors'
 import { useBotStore } from '@/store/botStore'
+import { usePeerUi } from '@/store/peerUiStore'
 import { applyDropOutOfRoom, BOT_DRAG_MIME, isRoomMemberDrag, showRoomDndNotice } from '@/rooms/roomDnd'
 import type { Bot, BotGroup } from '@/types'
 import { BotListItem } from './BotListItem'
@@ -154,7 +155,8 @@ const BotRow = memo(function BotRow({ bot, layout }: { bot: Bot; layout: 'collap
   const activity = useBotStore((s) => s.activity[bot.activeAccountId])
   const last = useBotStore((s) => layout === 'expanded' && !typing && !activity?.busy
     ? lastMessage(s.messages[bot.id]) : undefined)
-  const selected = useBotStore((s) => s.selectedBotId === bot.id && !s.settingsOpen && !s.canvasOpen)
+  const peerChat = usePeerUi((s) => s.selectedPeerId !== null)
+  const selected = useBotStore((s) => s.selectedBotId === bot.id && !s.settingsOpen && !s.canvasOpen) && !peerChat
   const selectBot = useBotStore((s) => s.selectBot)
   return (
     <BotListItem bot={bot} layout={layout} status={status} last={last} typing={typing}

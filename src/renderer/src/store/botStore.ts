@@ -8,6 +8,7 @@ import { createId } from '@shared/id'
 import type { MobileSendCommand, MobileSendResult } from '@shared/mobileSync'
 import { asObj, trimStr } from '@shared/parse'
 import { createSeed } from '@/data/seed'
+import { usePeerUi } from '@/store/peerUiStore'
 import { t } from '@/lib/i18n'
 import type { AccountDraft, Bot, BotAccount, BotGroup, ChatMessage, ChatReplyTarget, NewBotInput } from '@/types'
 import { getEventBot } from '@/services/sessionEvents'
@@ -1121,6 +1122,7 @@ export const useBotStore = create<BotHubState>()(
       }),
 
     selectBot: (botId) => {
+      usePeerUi.getState().selectPeer(null)
       const prevBotId = get().selectedBotId
       const prevWebOpen = get().webSessionOpen
       set((state) => {

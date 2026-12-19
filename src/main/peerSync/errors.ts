@@ -6,6 +6,7 @@ export type PeerSyncErrorCode =
   | 'timeout'
   | 'disabled'
   | 'unavailable'
+  | 'envelope'
 
 export class PeerSyncError extends Error {
   readonly code: PeerSyncErrorCode

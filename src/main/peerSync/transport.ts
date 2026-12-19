@@ -1,8 +1,10 @@
 /**
- * Minimal pairing transport. Noise IK on `/peer/v1`, then only `pair.accept`
- * and `pair.revoke`. Bind addresses are explicit: never `0.0.0.0`.
+ * PeerSync transport. Noise IK on `/peer/v1`.
+ * Pairing carries `pair.accept` / `pair.revoke`. After both owners accept,
+ * the same socket carries human envelopes. Paired peers resume with Noise IK;
+ * revoked and denied peers are rejected. Bind addresses are never wildcards.
  */
-import { createServer, type Server } from 'node:http'
+import { createServer, type Agent, type Server } from 'node:http'
 import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
 import WebSocket, { WebSocketServer, type RawData } from 'ws'
 import { PEER_SYNC_PATH } from '@shared/peerSync'
@@ -17,14 +19,32 @@ import {
   safetyNumber,
   verifyIdentityDocument,
   verifySigned,
+  type IdentityDocument,
   type LocalIdentity
 } from './identity'
 import { INVITE_TOKEN_BYTES, type ParsedInvite } from './invite'
 import type { PeerStore } from './peerStore'
 import { deriveSas } from './sas'
+import {
+  ADVERTISED_CAPS,
+  HANDSHAKE_TIMEOUT_MS,
+  HEARTBEAT_MS,
+  MAX_ENVELOPE_BYTES,
+  MAX_FRAME_BYTES,
+  NONCE_LIMIT,
+  REKEY_AGE_MS,
+  REKEY_EVERY,
+  PreAuthLimiter,
+  addressCandidates,
+  ambientProxyUrl,
+  negotiateFeatures,
+  normalizeIp,
+  parseDialTarget,
+  peerWsAgentFor,
+  tieBreak
+} from './session'
 
-export const MAX_FRAME_BYTES = 64 * 1024
-export const HANDSHAKE_TIMEOUT_MS = 10_000
+export { HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES }
 export const ACCEPT_TIMEOUT_MS = 5 * 60 * 1000
 const EMPTY = new Uint8Array(0)
 
@@ -48,7 +68,36 @@ interface LiveSession extends LiveSessionView {
   remoteAccepted: boolean
   paired: boolean
   done: boolean
-  acceptTimer: ReturnType<typeof setTimeout>
+  acceptTimer?: ReturnType<typeof setTimeout>
+  heartbeat?: ReturnType<typeof setInterval>
+  initiatedBy: string
+  features: string[]
+  sendCount: number
+  recvCount: number
+  timeRekeyed: boolean
+  awaitingPong: boolean
+}
+
+interface OpenFields {
+  peerId: string
+  displayName: string
+  idPub: Uint8Array
+  staticPub: Uint8Array
+  send: CipherState
+  recv: CipherState
+  handshakeHash: Uint8Array
+  resume: boolean
+  initiatedBy: string
+  features: string[]
+  lastAddr?: string
+}
+
+interface HelloMessage {
+  kind: 'pair.hello' | 'resume.hello'
+  doc: IdentityDocument
+  sig: Uint8Array
+  token: Uint8Array | null
+  features: string[]
 }
 
 export interface TransportOptions {
@@ -59,7 +108,16 @@ export interface TransportOptions {
   now: () => number
   handshakeTimeoutMs?: number
   acceptTimeoutMs?: number
+  heartbeatMs?: number
+  rekeyEvery?: number
+  rekeyAgeMs?: number
+  nonceLimit?: number
+  /** `null` forces a direct socket. `undefined` uses HTTPS_PROXY / HTTP_PROXY. */
+  proxyUrl?: string | null
   onChange?: () => void
+  onPlain?: (peerId: string, plain: Uint8Array) => void
+  onLive?: (peerId: string) => void
+  onOffline?: (peerId: string) => void
 }
 
 export function assertBindableHost(host: string): void {
@@ -115,18 +173,26 @@ function withinAcceptWindow(at: number, establishedAt: number, now: number, wind
   return true
 }
 
-function encodeHello(identity: LocalIdentity, token?: Uint8Array): Uint8Array {
+function encodeHello(identity: LocalIdentity, token?: Uint8Array, kind: HelloMessage['kind'] = 'pair.hello'): Uint8Array {
   const body: Record<string, unknown> = {
     v: 1,
-    type: 'pair.hello',
+    type: kind,
     identity: identity.document,
-    sig: encodeBase64Url(identity.sign(canonicalIdentityBytes(identity.document)))
+    sig: encodeBase64Url(identity.sign(canonicalIdentityBytes(identity.document))),
+    caps: ADVERTISED_CAPS
   }
-  if (token) body.token = encodeBase64Url(token)
+  if (token && kind === 'pair.hello') body.token = encodeBase64Url(token)
   return new TextEncoder().encode(JSON.stringify(body))
 }
 
-function parseHello(bytes: Uint8Array, requireToken: boolean): { doc: NonNullable<ReturnType<typeof readIdentityDocument>>; sig: Uint8Array; token: Uint8Array | null } {
+function readFeatures(value: unknown): string[] {
+  if (!value || typeof value !== 'object') return []
+  const rec = value as Record<string, unknown>
+  if (rec.proto !== 1 || !Array.isArray(rec.features)) return []
+  return negotiateFeatures(rec.features.filter((item): item is string => typeof item === 'string'))
+}
+
+function parseHello(bytes: Uint8Array, requireToken: boolean): HelloMessage {
   let parsed: unknown
   try {
     parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown
@@ -135,17 +201,19 @@ function parseHello(bytes: Uint8Array, requireToken: boolean): { doc: NonNullabl
   }
   if (!parsed || typeof parsed !== 'object') throw new PeerSyncError('Handshake payload was not JSON', 'handshake')
   const rec = parsed as Record<string, unknown>
-  if (rec.v !== 1 || rec.type !== 'pair.hello') throw new PeerSyncError('Unexpected handshake payload', 'handshake')
+  if (rec.v !== 1 || (rec.type !== 'pair.hello' && rec.type !== 'resume.hello')) {
+    throw new PeerSyncError('Unexpected handshake payload', 'handshake')
+  }
   const doc = readIdentityDocument(rec.identity)
   if (!doc || typeof rec.sig !== 'string') throw new PeerSyncError('Identity document was rejected', 'handshake')
   const sig = decodeBase64Url(rec.sig)
   let token: Uint8Array | null = null
-  if (requireToken) {
+  if (rec.type === 'pair.hello' && (requireToken || typeof rec.token === 'string')) {
     if (typeof rec.token !== 'string') throw new PeerSyncError('Invite token missing', 'invite')
     token = decodeBase64Url(rec.token)
     if (token.length !== INVITE_TOKEN_BYTES) throw new PeerSyncError('Invite token is invalid', 'invite')
   }
-  return { doc, sig, token }
+  return { kind: rec.type, doc, sig, token, features: readFeatures(rec.caps) }
 }
 
 function noted(error: PeerSyncError): PeerSyncError {
@@ -158,13 +226,23 @@ export class PeerSyncTransport {
   private boundPort = 0
   private readonly servers: Server[] = []
   private readonly sessions = new Map<string, LiveSession>()
+  private readonly holds = new Map<WebSocket, string>()
+  private readonly preAuth: PreAuthLimiter
   private identity: LocalIdentity
   private readonly store: PeerStore
   private readonly bindHosts: string[]
   private readonly now: () => number
   private readonly handshakeTimeoutMs: number
   private readonly acceptTimeoutMs: number
+  private readonly heartbeatMs: number
+  private readonly rekeyEvery: number
+  private readonly rekeyAgeMs: number
+  private readonly nonceLimit: number
+  private readonly proxyUrl: string | null | undefined
   private readonly onChange: () => void
+  private readonly onPlain?: (peerId: string, plain: Uint8Array) => void
+  private readonly onLive?: (peerId: string) => void
+  private readonly onOffline?: (peerId: string) => void
 
   constructor(options: TransportOptions) {
     this.identity = options.identity
@@ -174,7 +252,16 @@ export class PeerSyncTransport {
     this.now = options.now
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS
     this.acceptTimeoutMs = options.acceptTimeoutMs ?? ACCEPT_TIMEOUT_MS
+    this.heartbeatMs = options.heartbeatMs ?? HEARTBEAT_MS
+    this.rekeyEvery = options.rekeyEvery ?? REKEY_EVERY
+    this.rekeyAgeMs = options.rekeyAgeMs ?? REKEY_AGE_MS
+    this.nonceLimit = options.nonceLimit ?? NONCE_LIMIT
+    this.proxyUrl = options.proxyUrl
     this.onChange = options.onChange ?? (() => undefined)
+    this.onPlain = options.onPlain
+    this.onLive = options.onLive
+    this.onOffline = options.onOffline
+    this.preAuth = new PreAuthLimiter(this.now)
   }
 
   get listeningPort(): number {
@@ -204,7 +291,18 @@ export class PeerSyncTransport {
     return Boolean(session && !session.done && session.send && session.recv)
   }
 
-  /** Swap in a renamed identity. The key pair itself does not change. */
+  initiatorOf(peerId: string): string | null {
+    const session = this.sessions.get(peerId)
+    if (!session || session.done) return null
+    return session.initiatedBy
+  }
+
+  featuresOf(peerId: string): string[] {
+    const session = this.sessions.get(peerId)
+    if (!session || session.done || !session.paired) return []
+    return [...session.features]
+  }
+
   setIdentity(identity: LocalIdentity): void {
     if (identity.peerId !== this.identity.peerId) throw new Error('PeerSync identity changed')
     this.identity = identity
@@ -243,22 +341,28 @@ export class PeerSyncTransport {
     this.boundPort = 0
   }
 
+  /** Close the live socket without revoking the peer. */
+  sever(peerId: string): void {
+    const session = this.sessions.get(peerId)
+    if (session) this.dropSession(session)
+  }
+
   async connect(invite: ParsedInvite): Promise<void> {
     const hinted = peerIdFromPublicKey(invite.idPub)
-    if (hinted === this.identity.peerId || this.blocked(hinted)) {
+    if (hinted === this.identity.peerId || this.pairingBlocked(hinted)) {
       throw new PeerSyncError('This peer is not allowed to pair', 'denied')
     }
     let last: unknown
     for (const endpoint of invite.hosts) {
       let ws: WebSocket
       try {
-        ws = await openSocket(endpoint.host, endpoint.port, Math.min(this.handshakeTimeoutMs, 3_000))
+        ws = await openSocket(endpoint.host, endpoint.port, Math.min(this.handshakeTimeoutMs, 3_000), this.agentFor(endpoint.host))
       } catch (error) {
         last = error
         continue
       }
       try {
-        await this.runInitiator(ws, invite)
+        await this.runInitiator(ws, invite, dialKey(endpoint.host, endpoint.port))
         return
       } catch (error) {
         try { ws.terminate() } catch { /* ignore */ }
@@ -266,6 +370,56 @@ export class PeerSyncTransport {
       }
     }
     throw last instanceof PeerSyncError ? last : new PeerSyncError('Could not reach the invite host', 'handshake')
+  }
+
+  /** Resume a paired peer. Revoked and denied peers are refused. */
+  async resume(peerId: string): Promise<boolean> {
+    if (this.pairingBlocked(peerId) && this.store.statusOf(peerId) !== 'paired') return false
+    if (this.store.isDenied(peerId) || this.store.statusOf(peerId) !== 'paired') return false
+    if (this.hasLiveSession(peerId)) return true
+    const peer = this.store.peers.find((item) => item.peerId === peerId)
+    if (!peer) return false
+    let staticPub: Uint8Array
+    try {
+      staticPub = decodeBase64Url(peer.staticPub)
+    } catch {
+      return false
+    }
+    const targets = addressCandidates({
+      last: peer.lastAddr,
+      presence: peer.presenceAddrs,
+      invite: peer.inviteHosts
+    })
+    for (const target of targets) {
+      if (this.hasLiveSession(peerId)) return true
+      const dial = parseDialTarget(target)
+      if (!dial) continue
+      let ws: WebSocket
+      try {
+        ws = await openSocket(dial.host, dial.port, Math.min(this.handshakeTimeoutMs, 3_000), this.agentFor(dial.host))
+      } catch {
+        continue
+      }
+      try {
+        await this.runResume(ws, staticPub, dialKey(dial.host, dial.port))
+        return true
+      } catch {
+        try { ws.terminate() } catch { /* ignore */ }
+        if (this.hasLiveSession(peerId)) return true
+      }
+    }
+    return false
+  }
+
+  async sendEnvelope(peerId: string, envelope: object): Promise<boolean> {
+    const session = this.sessions.get(peerId)
+    if (!session || session.done || !session.paired || !session.send) return false
+    try {
+      await this.sendPayload(session, envelope)
+      return !session.done
+    } catch {
+      return false
+    }
   }
 
   async confirm(peerId: string): Promise<void> {
@@ -278,7 +432,7 @@ export class PeerSyncTransport {
     }
     const h = encodeBase64Url(session.handshakeHash)
     const sig = encodeBase64Url(this.identity.sign(canonicalJson({ at: now, h, type: 'pair.accept' })))
-    await this.sendJson(session, { type: 'pair.accept', h, at: now, sig })
+    await this.sendPayload(session, { type: 'pair.accept', h, at: now, sig })
     session.localAccepted = true
     if (session.remoteAccepted) this.markPaired(session)
     else this.onChange()
@@ -294,7 +448,7 @@ export class PeerSyncTransport {
       try {
         const at = this.now()
         const sig = encodeBase64Url(this.identity.sign(canonicalJson({ at, type: 'pair.revoke' })))
-        await this.sendJson(session, { type: 'pair.revoke', at, sig })
+        await this.sendPayload(session, { type: 'pair.revoke', at, sig })
       } catch {
         /* The peer is already offline. Local revoke still proceeds. */
       }
@@ -310,6 +464,11 @@ export class PeerSyncTransport {
     if (session) this.dropSession(session)
     this.store.revoke(peerId, 'revoked', details)
     this.onChange()
+  }
+
+  private agentFor(host: string): Agent | undefined {
+    const proxy = this.proxyUrl === null ? undefined : (this.proxyUrl ?? ambientProxyUrl())
+    return peerWsAgentFor(host, proxy)
   }
 
   private async listen(host: string, port: number): Promise<Server> {
@@ -331,7 +490,20 @@ export class PeerSyncTransport {
         socket.destroy()
         return
       }
-      wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws))
+      const ip = normalizeIp(req.socket.remoteAddress) || 'unknown'
+      if (!this.preAuth.tryAcquire(ip)) {
+        try {
+          socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n')
+        } catch {
+          /* ignore */
+        }
+        socket.destroy()
+        return
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        this.holds.set(ws, ip)
+        this.onConnection(ws)
+      })
     })
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => {
@@ -348,7 +520,8 @@ export class PeerSyncTransport {
   }
 
   private onConnection(ws: WebSocket): void {
-    let session: LiveSession | null = null
+    let session: LiveSession | undefined
+    let greeted = false
     const timer = setTimeout(() => {
       if (!session) try { ws.close() } catch { /* ignore */ }
     }, this.handshakeTimeoutMs)
@@ -356,13 +529,23 @@ export class PeerSyncTransport {
     ws.on('message', (data, isBinary) => {
       try {
         const frame = this.readFrame(data, isBinary)
-        if (!session) {
-          session = this.acceptHello(ws, frame)
+        if (!greeted) {
+          greeted = true
+          try {
+            session = this.acceptHello(ws, frame) ?? undefined
+          } finally {
+            this.releaseHold(ws)
+          }
           clearTimeout(timer)
+          if (!session) {
+            try { ws.close() } catch { /* ignore */ }
+          }
           return
         }
+        if (!session) return
         this.onTransport(session, frame)
       } catch (error) {
+        this.releaseHold(ws)
         if (!(error instanceof PeerSyncError) || !error.noted) {
           try { this.store.noteFailure(null, this.nowSec()) } catch { /* ignore */ }
         }
@@ -374,13 +557,18 @@ export class PeerSyncTransport {
     })
     ws.on('close', () => {
       clearTimeout(timer)
+      this.releaseHold(ws)
       if (!session || session.done) return
-      if (session.paired) this.dropSession(session)
+      if (this.sessions.get(session.peerId) !== session) {
+        session.done = true
+        return
+      }
+      if (session.paired) this.lose(session)
       else this.failSession(session)
     })
   }
 
-  private acceptHello(ws: WebSocket, frame: Uint8Array): LiveSession {
+  private acceptHello(ws: WebSocket, frame: Uint8Array): LiveSession | null {
     const hs = new HandshakeState({
       pattern: 'IK',
       role: 'responder',
@@ -394,7 +582,13 @@ export class PeerSyncTransport {
       throw new PeerSyncError('Handshake failed', 'handshake')
     }
     const hello = parseHello(payload, true)
-    const token = hello.token!
+    if (hello.kind === 'resume.hello') return this.acceptResume(ws, hs, hello)
+    return this.acceptPair(ws, hs, hello)
+  }
+
+  private acceptPair(ws: WebSocket, hs: HandshakeState, hello: HelloMessage): LiveSession | null {
+    const token = hello.token
+    if (!token) throw new PeerSyncError('Invite token missing', 'invite')
     const remoteStatic = hs.remoteStatic()
     if (!remoteStatic || !verifyIdentityDocument(hello.doc, hello.sig, remoteStatic)) {
       this.store.noteFailure(token, this.nowSec())
@@ -402,7 +596,7 @@ export class PeerSyncTransport {
     }
     const idPub = decodeBase64Url(hello.doc.idPub)
     const peerId = peerIdFromPublicKey(idPub)
-    if (peerId === this.identity.peerId || this.blocked(peerId)) {
+    if (peerId === this.identity.peerId || this.pairingBlocked(peerId)) {
       this.store.noteFailure(token, this.nowSec())
       throw noted(new PeerSyncError('This peer is not allowed to pair', 'denied'))
     }
@@ -420,11 +614,60 @@ export class PeerSyncTransport {
       staticPub: new Uint8Array(remoteStatic),
       send: outgoing,
       recv: incoming,
-      handshakeHash: hs.handshakeHash()
+      handshakeHash: hs.handshakeHash(),
+      resume: false,
+      initiatedBy: peerId,
+      features: hello.features
     })
   }
 
-  private async runInitiator(ws: WebSocket, invite: ParsedInvite): Promise<void> {
+  private acceptResume(ws: WebSocket, hs: HandshakeState, hello: HelloMessage): LiveSession | null {
+    const remoteStatic = hs.remoteStatic()
+    const idPub = decodeBase64Url(hello.doc.idPub)
+    const peerId = peerIdFromPublicKey(idPub)
+    const peer = this.store.peers.find((item) => item.peerId === peerId)
+    const storedStatic = peer ? safeDecode(peer.staticPub) : null
+    const storedId = peer ? safeDecode(peer.idPub) : null
+    if (
+      !peer
+      || peer.status !== 'paired'
+      || this.store.isDenied(peerId)
+      || !remoteStatic
+      || !storedStatic
+      || !storedId
+      || !safeEqual(remoteStatic, storedStatic)
+      || !safeEqual(idPub, storedId)
+      || !verifyIdentityDocument(hello.doc, hello.sig, remoteStatic)
+    ) {
+      throw noted(new PeerSyncError('This peer is not allowed to resume', 'denied'))
+    }
+    const existing = this.sessions.get(peerId)
+    if (existing && !existing.done) {
+      if (tieBreak(existing.initiatedBy, peerId) === 'existing') {
+        try { ws.close() } catch { /* ignore */ }
+        return null
+      }
+      this.dropSession(existing)
+    }
+    const reply = hs.writeMessage(encodeHello(this.identity, undefined, 'resume.hello'))
+    ws.send(Buffer.from(reply))
+    const [incoming, outgoing] = hs.split()
+    this.store.renamePeer(peerId, hello.doc.displayName)
+    return this.openSession(ws, {
+      peerId,
+      displayName: hello.doc.displayName,
+      idPub,
+      staticPub: new Uint8Array(remoteStatic),
+      send: outgoing,
+      recv: incoming,
+      handshakeHash: hs.handshakeHash(),
+      resume: true,
+      initiatedBy: peerId,
+      features: hello.features
+    })
+  }
+
+  private async runInitiator(ws: WebSocket, invite: ParsedInvite, lastAddr: string): Promise<void> {
     const hs = new HandshakeState({
       pattern: 'IK',
       role: 'initiator',
@@ -441,6 +684,7 @@ export class PeerSyncTransport {
       throw new PeerSyncError('Handshake failed', 'handshake')
     }
     const hello = parseHello(payload, false)
+    if (hello.kind !== 'pair.hello') throw new PeerSyncError('Unexpected handshake payload', 'handshake')
     const remoteStatic = hs.remoteStatic()
     const idPub = decodeBase64Url(hello.doc.idPub)
     if (!remoteStatic || !safeEqual(remoteStatic, invite.staticPub) || !safeEqual(idPub, invite.idPub)) {
@@ -450,7 +694,7 @@ export class PeerSyncTransport {
       throw new PeerSyncError('Identity was rejected', 'handshake')
     }
     const peerId = peerIdFromPublicKey(idPub)
-    if (this.blocked(peerId)) throw new PeerSyncError('This peer is not allowed to pair', 'denied')
+    if (this.pairingBlocked(peerId)) throw new PeerSyncError('This peer is not allowed to pair', 'denied')
     const [outgoing, incoming] = hs.split()
     const session = this.openSession(ws, {
       peerId,
@@ -459,14 +703,81 @@ export class PeerSyncTransport {
       staticPub: new Uint8Array(remoteStatic),
       send: outgoing,
       recv: incoming,
-      handshakeHash: hs.handshakeHash()
+      handshakeHash: hs.handshakeHash(),
+      resume: false,
+      initiatedBy: this.identity.peerId,
+      features: hello.features,
+      lastAddr
     })
+    if (!session) throw new PeerSyncError('Duplicate session closed', 'handshake')
+    this.store.noteContact(peerId, {
+      lastAddr,
+      inviteHosts: invite.hosts.map((endpoint) => dialKey(endpoint.host, endpoint.port))
+    })
+    this.attach(ws, session)
+  }
+
+  private async runResume(ws: WebSocket, staticPub: Uint8Array, lastAddr: string): Promise<void> {
+    const hs = new HandshakeState({
+      pattern: 'IK',
+      role: 'initiator',
+      prologue: peerSyncPrologue(),
+      staticKey: this.identity.staticKey,
+      remoteStatic: staticPub
+    })
+    ws.send(Buffer.from(hs.writeMessage(encodeHello(this.identity, undefined, 'resume.hello'))))
+    const reply = await nextFrame(ws, Math.min(this.handshakeTimeoutMs, 3_000))
+    let payload: Uint8Array
+    try {
+      payload = hs.readMessage(reply)
+    } catch {
+      throw new PeerSyncError('Handshake failed', 'handshake')
+    }
+    const hello = parseHello(payload, false)
+    if (hello.kind !== 'resume.hello') throw noted(new PeerSyncError('Unexpected handshake payload', 'handshake'))
+    const remoteStatic = hs.remoteStatic()
+    const idPub = decodeBase64Url(hello.doc.idPub)
+    if (!remoteStatic || !safeEqual(remoteStatic, staticPub)) {
+      throw noted(new PeerSyncError('Identity key mismatch', 'handshake'))
+    }
+    if (!verifyIdentityDocument(hello.doc, hello.sig, remoteStatic)) {
+      throw noted(new PeerSyncError('Identity was rejected', 'handshake'))
+    }
+    const peerId = peerIdFromPublicKey(idPub)
+    if (this.store.isDenied(peerId) || this.store.statusOf(peerId) !== 'paired') {
+      throw noted(new PeerSyncError('This peer is not allowed to resume', 'denied'))
+    }
+    const [outgoing, incoming] = hs.split()
+    const session = this.openSession(ws, {
+      peerId,
+      displayName: hello.doc.displayName,
+      idPub,
+      staticPub: new Uint8Array(remoteStatic),
+      send: outgoing,
+      recv: incoming,
+      handshakeHash: hs.handshakeHash(),
+      resume: true,
+      initiatedBy: this.identity.peerId,
+      features: hello.features,
+      lastAddr
+    })
+    if (!session) {
+      try { ws.close() } catch { /* ignore */ }
+      if (this.hasLiveSession(peerId)) return
+      throw noted(new PeerSyncError('Duplicate session closed', 'handshake'))
+    }
+    this.store.noteContact(peerId, { lastAddr })
+    this.attach(ws, session)
+  }
+
+  private attach(ws: WebSocket, session: LiveSession): void {
     ws.on('message', (data, isBinary) => {
       try {
         this.onTransport(session, this.readFrame(data, isBinary))
       } catch {
         if (session.done) return
-        if (session.paired) this.dropSession(session)
+        if (this.sessions.get(session.peerId) !== session) return
+        if (session.paired) this.lose(session)
         else this.failSession(session)
       }
     })
@@ -475,31 +786,42 @@ export class PeerSyncTransport {
     })
     ws.on('close', () => {
       if (session.done) return
-      if (session.paired) this.dropSession(session)
+      if (this.sessions.get(session.peerId) !== session) {
+        session.done = true
+        return
+      }
+      if (session.paired) this.lose(session)
       else this.failSession(session)
     })
   }
 
-  private openSession(ws: WebSocket, fields: {
-    peerId: string
-    displayName: string
-    idPub: Uint8Array
-    staticPub: Uint8Array
-    send: CipherState
-    recv: CipherState
-    handshakeHash: Uint8Array
-  }): LiveSession {
+  private openSession(ws: WebSocket, fields: OpenFields): LiveSession | null {
     const previous = this.sessions.get(fields.peerId)
-    if (previous && !previous.paired) this.failSession(previous)
+    if (previous && !previous.done) {
+      if (!previous.paired || !fields.resume) {
+        if (previous.paired) this.dropSession(previous)
+        else this.failSession(previous)
+      } else if (tieBreak(previous.initiatedBy, fields.initiatedBy) === 'existing') {
+        try { ws.close() } catch { /* ignore */ }
+        return null
+      } else {
+        this.dropSession(previous)
+      }
+    }
     const safety = safetyNumber(this.identity.idPub, fields.idPub)
-    this.store.beginPeer({
-      peerId: fields.peerId,
-      idPub: encodeBase64Url(fields.idPub),
-      staticPub: encodeBase64Url(fields.staticPub),
-      displayName: fields.displayName,
-      safetyNumber: safety
-    })
-    this.store.transition(fields.peerId, 'awaiting_sas')
+    if (!fields.resume) {
+      this.store.beginPeer({
+        peerId: fields.peerId,
+        idPub: encodeBase64Url(fields.idPub),
+        staticPub: encodeBase64Url(fields.staticPub),
+        displayName: fields.displayName,
+        safetyNumber: safety
+      })
+      this.store.transition(fields.peerId, 'awaiting_sas')
+    } else if (this.store.statusOf(fields.peerId) !== 'paired' || this.store.isDenied(fields.peerId)) {
+      try { ws.close() } catch { /* ignore */ }
+      return null
+    }
     const session: LiveSession = {
       ws,
       peerId: fields.peerId,
@@ -511,41 +833,66 @@ export class PeerSyncTransport {
       handshakeHash: fields.handshakeHash,
       send: fields.send,
       recv: fields.recv,
-      localAccepted: false,
-      remoteAccepted: false,
-      paired: false,
+      localAccepted: fields.resume,
+      remoteAccepted: fields.resume,
+      paired: fields.resume,
       done: false,
       establishedAt: this.now(),
-      acceptTimer: setTimeout(() => {
+      initiatedBy: fields.initiatedBy,
+      features: fields.features,
+      sendCount: 0,
+      recvCount: 0,
+      timeRekeyed: false,
+      awaitingPong: false
+    }
+    if (!fields.resume) {
+      session.acceptTimer = setTimeout(() => {
         if (!session.paired && !session.done) this.failSession(session)
       }, this.acceptTimeoutMs)
+      session.acceptTimer.unref?.()
     }
-    session.acceptTimer.unref?.()
     this.sessions.set(session.peerId, session)
+    if (fields.lastAddr) this.store.noteContact(session.peerId, { lastAddr: fields.lastAddr })
+    if (fields.resume) this.armHeartbeat(session)
     this.onChange()
+    if (fields.resume) this.emitLive(session)
     return session
   }
 
   private onTransport(session: LiveSession, frame: Uint8Array): void {
-    if (!session.recv || session.done) return
-    let plain: Uint8Array
-    try {
-      plain = session.recv.decryptWithAd(EMPTY, frame)
-    } catch {
-      if (session.paired) this.dropSession(session)
-      else this.failSession(session)
+    const opened = this.openFrame(session, frame)
+    if (!opened || session.done) return
+    const { plain, json } = opened
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+      if (session.paired) this.deliver(session, plain)
       return
     }
-    let msg: unknown
-    try {
-      msg = JSON.parse(new TextDecoder().decode(plain)) as unknown
-    } catch {
+    const rec = json as Record<string, unknown>
+    if (rec.type === 'pair.accept') {
+      this.onAccept(session, rec)
       return
     }
-    if (!msg || typeof msg !== 'object') return
-    const rec = msg as Record<string, unknown>
-    if (rec.type === 'pair.accept') this.onAccept(session, rec)
-    else if (rec.type === 'pair.revoke') this.onRevoke(session, rec)
+    if (rec.type === 'pair.revoke') {
+      this.onRevoke(session, rec)
+      return
+    }
+    if (rec.type === 'session.rekey') {
+      session.send?.rekey()
+      session.recv?.rekey()
+      session.timeRekeyed = true
+      session.establishedAt = this.now()
+      return
+    }
+    if (!session.paired) return
+    this.deliver(session, plain)
+  }
+
+  private deliver(session: LiveSession, plain: Uint8Array): void {
+    try {
+      this.onPlain?.(session.peerId, plain)
+    } catch {
+      /* A bad envelope must not take down the socket. */
+    }
   }
 
   private onAccept(session: LiveSession, rec: Record<string, unknown>): void {
@@ -581,22 +928,106 @@ export class PeerSyncTransport {
     this.onChange()
   }
 
-  private sendJson(session: LiveSession, payload: object): Promise<void> {
+  private async sendPayload(session: LiveSession, payload: object): Promise<void> {
+    await this.maybeTimeRekey(session)
+    if (!session.send || session.done) throw new PeerSyncError('Pairing session is gone', 'handshake')
+    if (session.sendCount >= this.nonceLimit || session.recvCount >= this.nonceLimit) {
+      this.lose(session)
+      throw new PeerSyncError('Session needs a new handshake', 'handshake')
+    }
+    const frame = this.encrypt(session, payload)
+    await this.transmit(session, frame)
+  }
+
+  private encrypt(session: LiveSession, payload: object): Uint8Array {
     if (!session.send || session.done) throw new PeerSyncError('Pairing session is gone', 'handshake')
     const plain = new TextEncoder().encode(JSON.stringify(payload))
+    if (plain.length > MAX_ENVELOPE_BYTES && (payload as { type?: unknown }).type !== 'session.rekey') {
+      throw new PeerSyncError('Envelope exceeds 48 KiB', 'envelope')
+    }
     const frame = session.send.encryptWithAd(EMPTY, plain)
+    session.sendCount += 1
+    if (this.rekeyEvery > 0 && session.sendCount % this.rekeyEvery === 0) session.send.rekey()
     if (frame.length > MAX_FRAME_BYTES) throw new PeerSyncError('Frame exceeds 64 KiB', 'handshake')
+    return frame
+  }
+
+  private async maybeTimeRekey(session: LiveSession): Promise<void> {
+    if (session.timeRekeyed || session.done || !session.send) return
+    if (this.now() - session.establishedAt < this.rekeyAgeMs) return
+    const frame = this.encrypt(session, { type: 'session.rekey', at: this.now() })
+    await this.transmit(session, frame)
+    session.send?.rekey()
+    session.recv?.rekey()
+    session.timeRekeyed = true
+    session.establishedAt = this.now()
+  }
+
+  private transmit(session: LiveSession, frame: Uint8Array): Promise<void> {
     return new Promise((resolve, reject) => {
       session.ws.send(Buffer.from(frame), (error) => (error ? reject(error) : resolve()))
     })
   }
 
+  private openFrame(session: LiveSession, frame: Uint8Array): { plain: Uint8Array; json: unknown } | null {
+    if (!session.recv || session.done) return null
+    if (session.recvCount >= this.nonceLimit) {
+      this.lose(session)
+      return null
+    }
+    let plain: Uint8Array
+    try {
+      plain = session.recv.decryptWithAd(EMPTY, frame)
+    } catch {
+      this.lose(session)
+      return null
+    }
+    session.recvCount += 1
+    if (session.recv && this.rekeyEvery > 0 && session.recvCount % this.rekeyEvery === 0) session.recv.rekey()
+    let json: unknown = null
+    try {
+      json = JSON.parse(new TextDecoder().decode(plain)) as unknown
+    } catch {
+      json = null
+    }
+    return { plain, json }
+  }
+
   private markPaired(session: LiveSession): void {
     if (session.paired || session.done) return
     session.paired = true
-    clearTimeout(session.acceptTimer)
+    if (session.acceptTimer) clearTimeout(session.acceptTimer)
     this.store.transition(session.peerId, 'paired')
+    this.armHeartbeat(session)
     this.onChange()
+    this.emitLive(session)
+  }
+
+  private emitLive(session: LiveSession): void {
+    queueMicrotask(() => {
+      if (!session.done && session.paired && this.sessions.get(session.peerId) === session) this.onLive?.(session.peerId)
+    })
+  }
+
+  private armHeartbeat(session: LiveSession): void {
+    if (session.heartbeat) clearInterval(session.heartbeat)
+    session.ws.on('pong', () => {
+      session.awaitingPong = false
+    })
+    session.heartbeat = setInterval(() => {
+      if (session.done || this.sessions.get(session.peerId) !== session) return
+      if (session.ws.readyState !== WebSocket.OPEN || session.awaitingPong) {
+        this.lose(session)
+        return
+      }
+      session.awaitingPong = true
+      try {
+        session.ws.ping()
+      } catch {
+        this.lose(session)
+      }
+    }, this.heartbeatMs)
+    session.heartbeat.unref?.()
   }
 
   private failSession(session: LiveSession): void {
@@ -607,13 +1038,25 @@ export class PeerSyncTransport {
     this.onChange()
   }
 
+  private lose(session: LiveSession): void {
+    if (session.done) return
+    const peerId = session.peerId
+    const paired = session.paired
+    const current = this.sessions.get(peerId) === session
+    this.dropSession(session)
+    if (current && paired && this.store.statusOf(peerId) === 'paired' && !this.store.isDenied(peerId)) {
+      this.onOffline?.(peerId)
+    }
+  }
+
   private dropSession(session: LiveSession): void {
     if (session.done) return
     session.done = true
-    clearTimeout(session.acceptTimer)
+    if (session.acceptTimer) clearTimeout(session.acceptTimer)
+    if (session.heartbeat) clearInterval(session.heartbeat)
     session.send = null
     session.recv = null
-    this.sessions.delete(session.peerId)
+    if (this.sessions.get(session.peerId) === session) this.sessions.delete(session.peerId)
     try { session.ws.close() } catch { /* ignore */ }
   }
 
@@ -623,9 +1066,16 @@ export class PeerSyncTransport {
     return session
   }
 
-  private blocked(peerId: string): boolean {
+  private pairingBlocked(peerId: string): boolean {
     const status = this.store.statusOf(peerId)
     return this.store.isDenied(peerId) || status === 'paired' || status === 'revoked' || status === 'revoked_by_peer'
+  }
+
+  private releaseHold(ws: WebSocket): void {
+    const ip = this.holds.get(ws)
+    if (!ip) return
+    this.holds.delete(ws)
+    this.preAuth.release(ip)
   }
 
   private readFrame(data: RawData, isBinary: boolean): Uint8Array {
@@ -640,10 +1090,26 @@ export class PeerSyncTransport {
   }
 }
 
-function openSocket(host: string, port: number, timeoutMs: number): Promise<WebSocket> {
+function dialKey(host: string, port: number): string {
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`
+}
+
+function safeDecode(value: string): Uint8Array | null {
+  try {
+    const bytes = decodeBase64Url(value)
+    return bytes.length === 32 ? bytes : null
+  } catch {
+    return null
+  }
+}
+
+function openSocket(host: string, port: number, timeoutMs: number, agent?: Agent): Promise<WebSocket> {
   assertBindableHost(host)
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://${host}:${port}${PEER_SYNC_PATH}`, { maxPayload: MAX_FRAME_BYTES })
+    const ws = new WebSocket(`ws://${host.includes(':') ? `[${host}]` : host}:${port}${PEER_SYNC_PATH}`, {
+      maxPayload: MAX_FRAME_BYTES,
+      agent
+    })
     const timer = setTimeout(() => {
       cleanup()
       try { ws.terminate() } catch { /* ignore */ }

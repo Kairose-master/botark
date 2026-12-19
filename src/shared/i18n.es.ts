@@ -2331,5 +2331,18 @@ export const ES: Record<string, string> = {
   "Revoked": "Revocado",
   "Revoked by peer": "Revocado por el par",
   "Reject": "Rechazar",
-  "SAS": "SAS"
+  "SAS": "SAS",
+  "Send read receipts": "Enviar confirmaciones de lectura",
+  "When this is off, peers are not told that you read a message.": "Si está desactivado, los pares no sabrán que leíste un mensaje.",
+  "Open peer chat": "Abrir chat del par",
+  "Human DM": "Mensaje directo",
+  "Remote · untrusted": "Remoto · no confiable",
+  "This message is from a remote peer, not a local bot.": "Este mensaje viene de un par remoto, no de un bot local.",
+  "No peer messages yet": "Aún no hay mensajes del par",
+  "Untrusted remote message": "Mensaje remoto no confiable",
+  "Write a peer message": "Escribe un mensaje",
+  "Peer is offline. This message waits until they reconnect.": "El par está desconectado. Este mensaje espera a que vuelva a conectarse.",
+  "Retry send": "Reintentar envío",
+  "Delivered": "Entregado",
+  "Read": "Leído"
 }

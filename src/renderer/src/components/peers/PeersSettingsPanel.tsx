@@ -98,6 +98,24 @@ export function PeersSettingsPanel() {
         </div>
       )}
 
+      <div className="flex items-center justify-between gap-4 rounded-2xl border border-line/70 bg-surface p-4 shadow-soft">
+        <div className="min-w-0">
+          <p className="text-[13px] font-medium text-ink">{tr('Send read receipts')}</p>
+          <p className="mt-1 max-w-[460px] text-[12.5px] leading-5 text-ink-secondary">
+            {tr('When this is off, peers are not told that you read a message.')}
+          </p>
+        </div>
+        <SwitchPill
+          checked={state?.readReceipts ?? false}
+          disabled={busy || !sync || !enabled}
+          aria-label={tr('Send read receipts')}
+          onCheckedChange={(next) => {
+            if (!sync) return
+            void run(() => sync.setReadReceipts({ enabled: next }))
+          }}
+        />
+      </div>
+
       <div className="grid gap-3 rounded-2xl border border-line/70 bg-surface p-4 shadow-soft">
         <label className="flex flex-col gap-1.5 text-[12.5px] font-medium text-ink">
           {tr('Display name')}

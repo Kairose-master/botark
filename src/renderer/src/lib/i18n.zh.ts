@@ -873,5 +873,19 @@ export const ZH: Record<string, string> = {
   "Revoked": "已撤销",
   "Revoked by peer": "已被对方撤销",
   "Reject": "拒绝",
-  "SAS": "SAS"
+  "SAS": "SAS",
+  "Send read receipts": "发送已读回执",
+  "When this is off, peers are not told that you read a message.": "关闭时，对方不会知道你已读消息。",
+  "Open peer chat": "打开对等会话",
+  "Human DM": "人与人私聊",
+  "Remote · untrusted": "远程 · 不可信",
+  "This message is from a remote peer, not a local bot.": "这条消息来自远程对等设备，不是本机上的机器人。",
+  "No peer messages yet": "还没有对等消息",
+  "Untrusted remote message": "不可信的远程消息",
+  "Write a peer message": "写一条对等消息",
+  "Peer is offline. This message waits until they reconnect.": "对方离线。这条消息会在重新连接后发出。",
+  "Retry send": "重试发送",
+  "Queued": "排队中",
+  "Delivered": "已送达",
+  "Read": "已读"
 }

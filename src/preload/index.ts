@@ -44,7 +44,7 @@ import {
   type MobileSendResult,
   type MobileSyncStateView
 } from '@shared/mobileSync'
-import { PEER_SYNC_CHANNELS, type PeerSyncStateView } from '@shared/peerSync'
+import { PEER_SYNC_CHANNELS, type PeerDmChanged, type PeerSyncStateView } from '@shared/peerSync'
 
 const bridge: BotHubBridge = {
   platform: process.platform,
@@ -374,10 +374,20 @@ const bridge: BotHubBridge = {
     confirmSas: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.confirmSas, input),
     rejectSas: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.rejectSas, input),
     revoke: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revoke, input),
+    sendDm: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.sendDm, input),
+    listDm: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.listDm, input),
+    retryDm: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.retryDm, input),
+    markRead: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.markRead, input),
+    setReadReceipts: (input) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setReadReceipts, input),
     onStateChanged: (listener) => {
       const handler = (_event: unknown, payload: PeerSyncStateView) => listener(payload)
       ipcRenderer.on(PEER_SYNC_CHANNELS.stateChanged, handler)
       return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.stateChanged, handler)
+    },
+    onDmChanged: (listener) => {
+      const handler = (_event: unknown, payload: PeerDmChanged) => listener(payload)
+      ipcRenderer.on(PEER_SYNC_CHANNELS.dmChanged, handler)
+      return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.dmChanged, handler)
     }
   },
   vault: {

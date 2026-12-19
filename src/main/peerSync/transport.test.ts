@@ -3,11 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { NetworkInterfaceInfo } from 'node:os'
+import WebSocket from 'ws'
 import { decodeBase64Url, encodeBase64Url } from '../crypto/primitives'
 import { HandshakeState, peerSyncPrologue, x25519FromPrivate } from '../crypto/noise'
 import { PeerSyncService } from './service'
 import { deriveSas } from './sas'
-import { assertBindableHost, rankPeerHosts } from './transport'
+import { MAX_FRAME_BYTES, assertBindableHost, rankPeerHosts } from './transport'
 import type { IdentityVault } from './identity'
 
 const dirs: string[] = []
@@ -28,7 +29,7 @@ function vault(): IdentityVault {
   }
 }
 
-function service(now: () => number = () => Date.now(), acceptTimeoutMs = 20_000): PeerSyncService {
+function service(now: () => number = () => Date.now(), acceptTimeoutMs = 20_000, autoReconnect = true): PeerSyncService {
   const dir = mkdtempSync(join(tmpdir(), 'peersync-transport-'))
   dirs.push(dir)
   const created = new PeerSyncService({
@@ -37,8 +38,9 @@ function service(now: () => number = () => Date.now(), acceptTimeoutMs = 20_000)
     hosts: ['127.0.0.1'],
     port: 0,
     now,
-    handshakeTimeoutMs: 3_000,
-    acceptTimeoutMs
+    handshakeTimeoutMs: 8_000,
+    acceptTimeoutMs,
+    autoReconnect
   })
   running.push(created)
   return created
@@ -137,4 +139,78 @@ describe('pairing transport', () => {
     expect(hashes[0]).toMatch(/^\d{6}$/)
     expect(hashes[0]).not.toBe(hashes[1])
   })
+
+  it('rejects a 5th unauthenticated connection and a frame over 64 KiB', async () => {
+    const host = service()
+    await host.setEnabled(true, 'Ada')
+    const port = host.listeningPort
+    const open = (maxPayload = 1024 * 1024) => new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/peer/v1`, { maxPayload })
+      const timer = setTimeout(() => {
+        ws.terminate()
+        reject(new Error('open timed out'))
+      }, 2_000)
+      ws.once('open', () => {
+        clearTimeout(timer)
+        resolve(ws)
+      })
+      ws.once('error', (error) => {
+        clearTimeout(timer)
+        reject(error)
+      })
+    })
+    const held: WebSocket[] = []
+    try {
+      for (let i = 0; i < 4; i += 1) held.push(await open())
+      await expect(open()).rejects.toThrow()
+      const big = held[0]!
+      const closed = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('oversized frame stayed open')), 2_000)
+        big.once('close', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+      big.send(Buffer.alloc(MAX_FRAME_BYTES + 1))
+      await closed
+    } finally {
+      for (const ws of held) {
+        try { ws.close() } catch { /* ignore */ }
+      }
+    }
+  })
+
+  it('keeps the connection initiated by the lexicographically smaller peer id', async () => {
+    const ada = service(() => Date.now(), 20_000, false)
+    const bea = service(() => Date.now(), 20_000, false)
+    await ada.setEnabled(true, 'Ada')
+    await bea.setEnabled(true, 'Bea')
+    const uri = (await ada.createInvite()).inviteUri ?? ''
+    await bea.acceptInvite(uri)
+    const adaPeer = ada.getState().pendingSas!.peerId
+    const beaPeer = bea.getState().pendingSas!.peerId
+    await ada.confirmSas(adaPeer)
+    await bea.confirmSas(beaPeer)
+    await waitUntil(() => ada.getState().peers.some((peer) => peer.status === 'paired' && peer.online)
+      && bea.getState().peers.some((peer) => peer.status === 'paired' && peer.online))
+    await waitUntil(() => ada.dialTargets(adaPeer).length > 0 && bea.dialTargets(beaPeer).length > 0)
+    ada.sever(adaPeer)
+    bea.sever(beaPeer)
+    await waitUntil(() => !ada.hasLiveSession(adaPeer) && !bea.hasLiveSession(beaPeer))
+    await Promise.all([ada.reconnect(adaPeer), bea.reconnect(beaPeer)])
+    const adaId = ada.getState().peerId!
+    const beaId = bea.getState().peerId!
+    const smaller = adaId < beaId ? adaId : beaId
+    await waitUntil(() => ada.connectionInitiator(adaPeer) === smaller && bea.connectionInitiator(beaPeer) === smaller)
+    expect(ada.hasLiveSession(adaPeer)).toBe(true)
+    expect(bea.hasLiveSession(beaPeer)).toBe(true)
+  }, 15_000)
 })
+
+async function waitUntil(predicate: () => boolean): Promise<void> {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > 6_000) throw new Error('timed out')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
