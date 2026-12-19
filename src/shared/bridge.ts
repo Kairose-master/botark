@@ -101,6 +101,10 @@ import type {
   MobileWorkspaceSnapshot
 } from './mobileSync'
 import type {
+  PeerDmSendInput,
+  PeerDmRetryInput,
+  PeerDmView,
+  PeerReadReceiptsInput,
   PeerSyncInviteInput,
   PeerSyncPeerInput,
   PeerSyncSetEnabledInput,
@@ -350,7 +354,13 @@ export interface PeerSyncBridge {
   confirmSas(input: PeerSyncPeerInput): Promise<PeerSyncStateView>
   rejectSas(input: PeerSyncPeerInput): Promise<PeerSyncStateView>
   revoke(input: PeerSyncPeerInput): Promise<PeerSyncStateView>
+  sendDm(input: PeerDmSendInput): Promise<PeerDmView>
+  listDm(input: PeerSyncPeerInput): Promise<PeerDmView[]>
+  retryDm(input: PeerDmRetryInput): Promise<PeerDmView | null>
+  markRead(input: PeerSyncPeerInput): Promise<{ ok: true }>
+  setReadReceipts(input: PeerReadReceiptsInput): Promise<PeerSyncStateView>
   onStateChanged(listener: (state: PeerSyncStateView) => void): () => void
+  onDmChanged(listener: (event: { peerId: string }) => void): () => void
 }
 
 export interface VaultBridge {

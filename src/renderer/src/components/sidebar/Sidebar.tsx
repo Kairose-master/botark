@@ -15,6 +15,7 @@ import { cn } from '@/lib/cn'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
 import { WorkspaceNavButton } from '@/components/sidebar/WorkspaceNavButton'
+import { PeerList } from '@/components/peers/PeerList'
 import { BotList } from './BotList'
 
 interface SidebarProps {
@@ -81,6 +82,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
           <WorkspaceNavButton compact />
           <PinnedRoomsList compact />
           <BotList />
+          <PeerList />
           <RoomList compact />
         </div>
         <div className="no-drag flex shrink-0 flex-col items-center gap-1.5 pb-3 pt-1">
@@ -152,6 +154,7 @@ export function Sidebar({ onAddBot }: SidebarProps) {
         <WorkspaceNavButton />
         <PinnedRoomsList />
         <BotList />
+        <PeerList />
         <RoomList />
       </div>
 

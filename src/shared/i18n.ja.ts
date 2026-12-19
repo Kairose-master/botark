@@ -2331,5 +2331,18 @@ export const JA: Record<string, string> = {
   "Revoked": "失効",
   "Revoked by peer": "相手が失効",
   "Reject": "拒否",
-  "SAS": "SAS"
+  "SAS": "SAS",
+  "Send read receipts": "既読通知を送る",
+  "When this is off, peers are not told that you read a message.": "オフのときは、メッセージを読んだことを相手に伝えません。",
+  "Open peer chat": "ピアのチャットを開く",
+  "Human DM": "人同士のメッセージ",
+  "Remote · untrusted": "リモート · 未信頼",
+  "This message is from a remote peer, not a local bot.": "このメッセージは別のデスクトップの相手からのもので、この端末のボットではありません。",
+  "No peer messages yet": "ピアのメッセージはまだありません",
+  "Untrusted remote message": "未信頼のリモートメッセージ",
+  "Write a peer message": "ピアへのメッセージを書く",
+  "Peer is offline. This message waits until they reconnect.": "ピアはオフラインです。再接続するとこのメッセージが送信されます。",
+  "Retry send": "再送する",
+  "Delivered": "配達済み",
+  "Read": "既読"
 }

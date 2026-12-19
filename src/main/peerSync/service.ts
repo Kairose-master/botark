@@ -1,11 +1,13 @@
 /**
- * Profile-scoped PeerSync pairing. Off until the user enables it, and only
- * when the vault can encrypt the identity.
+ * Profile-scoped PeerSync. Off until the user enables it, and only when the
+ * vault can encrypt the identity. Human DMs stay inside this service: local
+ * bots never read or answer them.
  */
 import { randomBytes } from 'node:crypto'
 import {
   PEER_SYNC_PORT,
   PEER_SYNC_UNAVAILABLE,
+  type PeerDmView,
   type PeerSyncStateView
 } from '@shared/peerSync'
 import {
@@ -15,8 +17,10 @@ import {
   type LocalIdentity
 } from './identity'
 import { INVITE_TTL_SEC, buildInviteUri, parseInviteUri, tokenHash } from './invite'
+import { PeerMailbox } from './mailbox'
 import { PeerStore } from './peerStore'
 import { PeerSyncError } from './errors'
+import { addressCandidates, backoffMs } from './session'
 import { PeerSyncTransport, rankPeerHosts } from './transport'
 
 export interface PeerSyncServiceOptions {
@@ -28,7 +32,11 @@ export interface PeerSyncServiceOptions {
   now?: () => number
   handshakeTimeoutMs?: number
   acceptTimeoutMs?: number
+  rekeyEvery?: number
+  /** When false, a dropped paired socket stays down until `reconnect`. */
+  autoReconnect?: boolean
   onState?: (state: PeerSyncStateView) => void
+  onDm?: (peerId: string) => void
 }
 
 export class PeerSyncService {
@@ -39,7 +47,11 @@ export class PeerSyncService {
   private readonly now: () => number
   private readonly handshakeTimeoutMs: number | undefined
   private readonly acceptTimeoutMs: number
+  private readonly rekeyEvery: number | undefined
+  private readonly autoReconnect: boolean
   private readonly onState: ((state: PeerSyncStateView) => void) | undefined
+  private readonly onDm: ((peerId: string) => void) | undefined
+  private readonly mailbox: PeerMailbox
   private identity: LocalIdentity | null = null
   private transport: PeerSyncTransport | null = null
   private advertised: string[] = []
@@ -48,6 +60,10 @@ export class PeerSyncService {
   private loaded = false
   private encryptionAvailable = false
   private disabledReason: string | null = null
+  private closing = false
+  private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly reconnectAttempts = new Map<string, number>()
+  private sweepTimer: ReturnType<typeof setInterval> | undefined
 
   constructor(options: PeerSyncServiceOptions) {
     this.store = new PeerStore(options.dataDir)
@@ -57,7 +73,28 @@ export class PeerSyncService {
     this.now = options.now ?? (() => Date.now())
     this.handshakeTimeoutMs = options.handshakeTimeoutMs
     this.acceptTimeoutMs = options.acceptTimeoutMs ?? 5 * 60 * 1000
+    this.rekeyEvery = options.rekeyEvery
+    this.autoReconnect = options.autoReconnect !== false
     this.onState = options.onState
+    this.onDm = options.onDm
+    this.mailbox = new PeerMailbox({
+      directory: options.dataDir,
+      vault: options.vault,
+      now: this.now,
+      readReceipts: () => this.store.readReceipts,
+      localPeerId: () => this.identity?.peerId ?? null,
+      displayName: () => this.identity?.document.displayName ?? this.store.displayName,
+      addresses: () => this.selfAddresses(),
+      send: (peerId, envelope) => this.transport?.sendEnvelope(peerId, envelope) ?? Promise.resolve(false),
+      isOnline: (peerId) => this.transport?.hasLiveSession(peerId) ?? false,
+      featuresOf: (peerId) => this.transport?.featuresOf(peerId) ?? [],
+      onDm: (peerId) => this.onDm?.(peerId),
+      notePresence: (peerId, addrs, displayName) => {
+        this.store.noteContact(peerId, { presenceAddrs: addrs })
+        this.store.renamePeer(peerId, displayName)
+        this.emit()
+      }
+    })
   }
 
   async ensureLoaded(): Promise<void> {
@@ -72,6 +109,10 @@ export class PeerSyncService {
     if (this.store.enabled) await this.boot()
   }
 
+  get listeningPort(): number {
+    return this.transport?.listeningPort ?? 0
+  }
+
   getState(): PeerSyncStateView {
     const now = this.now()
     const inviteCurrent = this.inviteExpiresAtSec !== null && this.inviteExpiresAtSec * 1000 > now
@@ -83,7 +124,8 @@ export class PeerSyncService {
         displayName: peer.displayName,
         status: peer.status,
         safetyNumber: peer.safetyNumber || null,
-        sas: peer.status === 'awaiting_sas' ? session?.sas ?? null : null
+        sas: peer.status === 'awaiting_sas' ? session?.sas ?? null : null,
+        online: peer.status === 'paired' && (this.transport?.hasLiveSession(peer.peerId) ?? false)
       }
     })
     const pending = peers.find((peer) => peer.status === 'awaiting_sas' && peer.sas)
@@ -106,7 +148,8 @@ export class PeerSyncService {
             safetyNumber: pending.safetyNumber ?? pendingSession.safetyNumber,
             expiresAtMs: pendingSession.establishedAt + this.acceptTimeoutMs
           }
-        : null
+        : null,
+      readReceipts: this.store.readReceipts
     }
   }
 
@@ -114,6 +157,8 @@ export class PeerSyncService {
     await this.ensureLoaded()
     if (displayName !== undefined) this.store.setDisplayName(normalizeDisplayName(displayName))
     if (!enabled) {
+      this.closing = true
+      this.clearReconnects()
       await this.transport?.stop()
       this.transport = null
       this.inviteUri = null
@@ -123,6 +168,7 @@ export class PeerSyncService {
       this.emit()
       return this.getState()
     }
+    this.closing = false
     this.encryptionAvailable = await this.vault.encryptionAvailable()
     if (!this.encryptionAvailable) {
       this.disabledReason = PEER_SYNC_UNAVAILABLE
@@ -133,6 +179,13 @@ export class PeerSyncService {
     this.disabledReason = null
     this.store.setEnabled(true)
     await this.boot()
+    this.emit()
+    return this.getState()
+  }
+
+  async setReadReceipts(enabled: boolean): Promise<PeerSyncStateView> {
+    await this.ensureLoaded()
+    this.store.setReadReceipts(enabled)
     this.emit()
     return this.getState()
   }
@@ -193,18 +246,72 @@ export class PeerSyncService {
   async revoke(peerId: string): Promise<PeerSyncStateView> {
     await this.ensureLoaded()
     if (!this.transport) throw new PeerSyncError('PeerSync is off', 'disabled')
+    this.clearReconnect(peerId)
     await this.transport.revoke(peerId)
     this.emit()
     return this.getState()
+  }
+
+  sendDm(peerId: string, text: string): Promise<PeerDmView> {
+    this.requirePairable(peerId)
+    return this.mailbox.sendText(peerId, text)
+  }
+
+  listDm(peerId: string): Promise<PeerDmView[]> {
+    return this.mailbox.list(peerId)
+  }
+
+  retryDm(peerId: string, id: string): Promise<PeerDmView | null> {
+    this.requirePairable(peerId)
+    return this.mailbox.retry(peerId, id)
+  }
+
+  markDmRead(peerId: string): Promise<void> {
+    return this.mailbox.markRead(peerId)
   }
 
   hasLiveSession(peerId: string): boolean {
     return this.transport?.hasLiveSession(peerId) ?? false
   }
 
+  connectionInitiator(peerId: string): string | null {
+    return this.transport?.initiatorOf(peerId) ?? null
+  }
+
+  dialTargets(peerId: string): string[] {
+    const peer = this.store.peers.find((item) => item.peerId === peerId)
+    if (!peer) return []
+    return addressCandidates({ last: peer.lastAddr, presence: peer.presenceAddrs, invite: peer.inviteHosts })
+  }
+
+  /** Drop the live socket and leave the peer paired. */
+  sever(peerId: string): void {
+    this.transport?.sever(peerId)
+  }
+
+  reconnect(peerId: string): Promise<boolean> {
+    return this.tryReconnect(peerId)
+  }
+
   async stop(): Promise<void> {
+    this.closing = true
+    this.clearReconnects()
+    this.clearSweep()
     await this.transport?.stop()
     this.transport = null
+  }
+
+  private requirePairable(peerId: string): void {
+    if (!this.transport || !this.store.enabled) throw new PeerSyncError('PeerSync is off', 'disabled')
+    if (this.store.statusOf(peerId) !== 'paired' || this.store.isDenied(peerId)) {
+      throw new PeerSyncError('That peer is not paired', 'denied')
+    }
+  }
+
+  private selfAddresses(): string[] {
+    const port = this.transport?.listeningPort ?? 0
+    if (!port) return []
+    return this.advertised.map((host) => `${host}:${port}`)
   }
 
   private async boot(): Promise<void> {
@@ -232,7 +339,23 @@ export class PeerSyncService {
       now: this.now,
       handshakeTimeoutMs: this.handshakeTimeoutMs,
       acceptTimeoutMs: this.acceptTimeoutMs,
-      onChange: () => this.emit()
+      rekeyEvery: this.rekeyEvery,
+      onChange: () => this.emit(),
+      onPlain: (peerId, plain) => {
+        void this.mailbox.handle(peerId, plain).catch(() => undefined)
+      },
+      onLive: (peerId) => {
+        this.reconnectAttempts.delete(peerId)
+        this.clearReconnect(peerId)
+        void this.mailbox.onLive(peerId).catch(() => undefined)
+        this.emit()
+      },
+      onOffline: (peerId) => {
+        this.emit()
+        if (!this.autoReconnect || this.closing || !this.store.enabled) return
+        if (this.store.statusOf(peerId) !== 'paired' || this.store.isDenied(peerId)) return
+        this.scheduleReconnect(peerId)
+      }
     })
     this.transport = transport
     try {
@@ -241,6 +364,68 @@ export class PeerSyncService {
       this.transport = null
       throw error
     }
+    this.armSweep()
+    if (this.autoReconnect) {
+      for (const peer of this.store.peers) {
+        if (peer.status === 'paired' && !this.store.isDenied(peer.peerId)) this.scheduleReconnect(peer.peerId)
+      }
+    }
+  }
+
+  private scheduleReconnect(peerId: string): void {
+    if (this.closing || this.reconnectTimers.has(peerId)) return
+    if (this.transport?.hasLiveSession(peerId)) return
+    const attempt = this.reconnectAttempts.get(peerId) ?? 0
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(peerId)
+      void this.tryReconnect(peerId)
+    }, backoffMs(attempt))
+    timer.unref?.()
+    this.reconnectTimers.set(peerId, timer)
+  }
+
+  private async tryReconnect(peerId: string): Promise<boolean> {
+    if (this.closing || !this.transport || this.store.statusOf(peerId) !== 'paired' || this.store.isDenied(peerId)) {
+      return false
+    }
+    if (this.transport.hasLiveSession(peerId)) {
+      this.reconnectAttempts.delete(peerId)
+      return true
+    }
+    const ok = await this.transport.resume(peerId)
+    if (ok) {
+      this.reconnectAttempts.delete(peerId)
+      return true
+    }
+    const attempt = (this.reconnectAttempts.get(peerId) ?? 0) + 1
+    this.reconnectAttempts.set(peerId, attempt)
+    if (this.autoReconnect) this.scheduleReconnect(peerId)
+    return false
+  }
+
+  private clearReconnect(peerId: string): void {
+    const timer = this.reconnectTimers.get(peerId)
+    if (timer) clearTimeout(timer)
+    this.reconnectTimers.delete(peerId)
+  }
+
+  private clearReconnects(): void {
+    for (const timer of this.reconnectTimers.values()) clearTimeout(timer)
+    this.reconnectTimers.clear()
+  }
+
+  private armSweep(): void {
+    if (this.sweepTimer) return
+    this.sweepTimer = setInterval(() => {
+      void this.mailbox.sweep().catch(() => undefined)
+    }, 5_000)
+    this.sweepTimer.unref?.()
+  }
+
+  private clearSweep(): void {
+    if (!this.sweepTimer) return
+    clearInterval(this.sweepTimer)
+    this.sweepTimer = undefined
   }
 
   private emit(): void {
