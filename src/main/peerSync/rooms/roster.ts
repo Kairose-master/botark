@@ -180,9 +180,9 @@ export function readRoster(value: unknown): RoomRoster | null {
   }
   if (typeof rec.admin !== 'string' || !PEER_ID.test(rec.admin)) return null
   if (!Array.isArray(rec.members) || !Array.isArray(rec.bots)) return null
+  // Bot presence is `room.bots_update`, not this array, so older room.v1 peers still accept the roster.
   if (rec.bots.length !== 0) return null
   if (rec.members.length < 1 || rec.members.length > PEER_ROOM_MEMBER_MAX) return null
-  if (rec.members.length + rec.bots.length > PEER_ROOM_MEMBER_MAX) return null
   const members: RoomMember[] = []
   const seen = new Set<string>()
   for (const item of rec.members) {

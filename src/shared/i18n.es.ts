@@ -2372,5 +2372,16 @@ export const ES: Record<string, string> = {
   "Forward message": "Reenviar mensaje",
   "Forwarded message": "Mensaje reenviado",
   "Write a room message": "Escribe un mensaje para la sala",
-  "Untrusted room message": "Mensaje de sala no confiable"
+  "Untrusted room message": "Mensaje de sala no confiable",
+  "{0}'s {1}": "{1} de {0}",
+  "{count} participants": "{count} participantes",
+  "My bots in this room": "Mis bots en esta sala",
+  "No local bots yet": "Aún no hay bots locales",
+  "Add bot to room": "Añadir bot a la sala",
+  "Remove bot from room": "Quitar bot de la sala",
+  "Mention only": "Solo al mencionar",
+  "Participate in all messages": "Participar en todos los mensajes",
+  "Bot reply mode": "Modo de respuesta del bot",
+  "BOT": "BOT",
+  "Mention someone": "Mencionar a alguien"
 }

@@ -105,12 +105,15 @@ import type {
   PeerDmRetryInput,
   PeerDmView,
   PeerReadReceiptsInput,
+  PeerRoomBotResult,
+  PeerRoomBotTurn,
   PeerRoomCreateInput,
   PeerRoomFlagInput,
   PeerRoomLeaveInput,
   PeerRoomMessageView,
   PeerRoomPeerInput,
   PeerRoomRenameInput,
+  PeerRoomSetBotsInput,
   PeerRoomSendInput,
   PeerRoomSummary,
   PeerRoomView,
@@ -379,6 +382,9 @@ export interface PeerSyncBridge {
   leaveRoom(input: PeerRoomLeaveInput): Promise<PeerRoomView>
   proposeRoom(input: PeerRoomPeerInput): Promise<{ ok: true }>
   sendRoom(input: PeerRoomSendInput): Promise<PeerRoomMessageView>
+  setRoomBots(input: PeerRoomSetBotsInput): Promise<PeerRoomView>
+  submitRoomBotResult(input: PeerRoomBotResult): Promise<{ ok: true }>
+  onRoomBotTurn(listener: (turn: PeerRoomBotTurn) => void): () => void
   muteRoom(input: PeerRoomFlagInput): Promise<PeerRoomView>
   archiveRoom(input: PeerRoomFlagInput): Promise<PeerRoomView>
   markRoomRead(input: { roomId: string }): Promise<{ ok: true }>

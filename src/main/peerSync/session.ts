@@ -23,7 +23,7 @@ export const OUTBOX_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const SEEN_TTL_MS = OUTBOX_TTL_MS
 export const SEEN_CAP = 10_000
 
-/** PR 3a speaks human DMs and human rooms. `bot.v1` stays unadvertised until PR 3b. */
+/** DMs and rooms, including owner-signed bot frames on `room.v1`. */
 export const ADVERTISED_CAPS = { proto: 1 as const, features: [PEER_DM_FEATURE, PEER_ROOM_FEATURE] }
 /** Stop queueing ciphertext once the socket is already holding this much. */
 export const MAX_PEER_BUFFERED_BYTES = 1024 * 1024
@@ -48,6 +48,8 @@ export function featureForType(type: string): typeof PEER_DM_FEATURE | typeof PE
     || type === 'room.propose'
     || type === 'room.leave'
     || type === 'room.sync'
+    || type === 'room.bots_update'
+    || type === 'room.bot_message'
   ) return PEER_ROOM_FEATURE
   return null
 }

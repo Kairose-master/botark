@@ -9,6 +9,7 @@ import {
   PEER_SYNC_UNAVAILABLE,
   type PeerDmView,
   type PeerEnvelope,
+  type PeerRoomBotDraft,
   type PeerRoomMessageView,
   type PeerRoomSummary,
   type PeerRoomView,
@@ -24,7 +25,7 @@ import { INVITE_TTL_SEC, buildInviteUri, parseInviteUri, tokenHash } from './inv
 import { PeerMailbox } from './mailbox'
 import { PeerStore } from './peerStore'
 import { PeerSyncError } from './errors'
-import { RoomManager } from './rooms/roomManager'
+import { RoomManager, type RoomManagerDeps } from './rooms/roomManager'
 import { addressCandidates, backoffMs } from './session'
 import { PeerSyncTransport, rankPeerHosts } from './transport'
 
@@ -43,6 +44,7 @@ export interface PeerSyncServiceOptions {
   onState?: (state: PeerSyncStateView) => void
   onDm?: (peerId: string) => void
   onRoom?: (roomId: string) => void
+  runLocalBot?: RoomManagerDeps['runLocalBot']
 }
 
 export class PeerSyncService {
@@ -111,7 +113,8 @@ export class PeerSyncService {
       onRoom: (roomId) => this.onRoom?.(roomId),
       onFault: (_roomId, reason) => {
         this.roomFaults.push(reason)
-      }
+      },
+      runLocalBot: options.runLocalBot
     })
     this.mailbox = new PeerMailbox({
       directory: options.dataDir,
@@ -354,6 +357,11 @@ export class PeerSyncService {
   sendRoom(roomId: string, text: string, options?: { replyTo?: string; forwardId?: string }): Promise<PeerRoomMessageView> {
     this.requireEnabled()
     return this.rooms.sendText(roomId, text, options)
+  }
+
+  setRoomBots(roomId: string, bots: readonly PeerRoomBotDraft[]): Promise<PeerRoomView> {
+    this.requireEnabled()
+    return this.rooms.setBots(roomId, bots)
   }
 
   setRoomMuted(roomId: string, muted: boolean): Promise<PeerRoomView> {

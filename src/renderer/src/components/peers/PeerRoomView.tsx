@@ -1,5 +1,6 @@
-import type { PeerRoomMessageView, PeerRoomView as PeerRoomDto, PeerSyncPeerView } from '@shared/peerSync'
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { OWNER_BOT_LABEL, type PeerRoomBotDraft, type PeerRoomBotView, type PeerRoomMessageView, type PeerRoomView as PeerRoomDto, type PeerSyncPeerView } from '@shared/peerSync'
+import { PLATFORMS } from '@adapters/platforms'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Button } from '@/components/ui/Button'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { cn } from '@/lib/cn'
@@ -23,7 +24,9 @@ export function PeerRoomView({ roomId }: { roomId: string }) {
   const [manage, setManage] = useState(false)
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
+  const [mention, setMention] = useState(0)
   const scroller = useRef<HTMLDivElement>(null)
+  const composer = useRef<HTMLTextAreaElement>(null)
 
   const reload = useCallback(async () => {
     const sync = getBridge()?.peerSync
@@ -94,7 +97,34 @@ export function PeerRoomView({ roomId }: { roomId: string }) {
     }
   }
 
+  const insertMention = (label: string) => {
+    const caret = composer.current?.selectionStart ?? text.length
+    const active = activeMention(text, caret)
+    if (!active) return
+    const next = `${text.slice(0, active.start)}@${label} ${text.slice(caret)}`
+    setText(next)
+    setMention(0)
+  }
+
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionOptions.length > 0 && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      event.preventDefault()
+      setMention((current) => {
+        const delta = event.key === 'ArrowDown' ? 1 : -1
+        return (current + delta + mentionOptions.length) % mentionOptions.length
+      })
+      return
+    }
+    if (mentionOptions.length > 0 && event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      const picked = mentionOptions[mention] ?? mentionOptions[0]
+      if (picked) insertMention(picked.label)
+      return
+    }
+    if (event.key === 'Escape' && mentionQuery) {
+      setMention(0)
+      return
+    }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
       void send()
@@ -103,6 +133,25 @@ export function PeerRoomView({ roomId }: { roomId: string }) {
 
   const replyTarget = room?.messages.find((message) => message.id === replyTo)
   const forwardTarget = room?.messages.find((message) => message.id === forwardId)
+  const participants = (room?.members.length ?? 0) + (room?.bots.length ?? 0)
+  const mentionQuery = activeMention(text, composer.current?.selectionStart ?? text.length)
+  const mentionOptions = useMemo(() => {
+    if (!room || !mentionQuery) return []
+    const query = mentionQuery.query.toLowerCase()
+    const humans = room.members.map((member) => ({
+      id: member.peerId,
+      label: member.displayName,
+      glyph: member.displayName.slice(0, 1).toUpperCase(),
+      bot: false
+    }))
+    const bots = room.bots.map((bot) => ({
+      id: `${bot.ownerPeerId}:${bot.botId}`,
+      label: tr(OWNER_BOT_LABEL, { 0: bot.ownerName, 1: bot.botName }),
+      glyph: platformGlyph(bot.platform),
+      bot: true
+    }))
+    return [...humans, ...bots].filter((item) => item.label.toLowerCase().includes(query))
+  }, [mentionQuery, room, tr])
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-main">
@@ -113,7 +162,7 @@ export function PeerRoomView({ roomId }: { roomId: string }) {
             {room?.muted && <span className="text-[11px] text-ink-muted">{tr('Mute room')}</span>}
             {room?.archived && <span className="text-[11px] text-ink-muted">{tr('Archive room')}</span>}
           </div>
-          <p className="truncate text-[12px] text-ink-muted">{tr('Peer group room')}</p>
+          <p className="truncate text-[12px] text-ink-muted">{tr('{count} participants', { count: participants })}</p>
         </div>
         <Button size="sm" variant="secondary" onClick={() => setManage(true)}>{tr('Manage room')}</Button>
       </PaneHeader>
@@ -131,10 +180,14 @@ export function PeerRoomView({ roomId }: { roomId: string }) {
 
       <div className="flex gap-2 overflow-x-auto border-b border-line/70 px-4 py-2">
         {room?.members.map((member) => (
-          <span key={member.peerId} className="shrink-0 rounded-full bg-hover px-2 py-1 text-[11px] text-ink">
+          <span key={member.peerId} className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-hover px-2 py-1 text-[11px] text-ink">
+            <span className="grid size-5 place-items-center rounded-full bg-surface text-[10px] font-semibold">{member.displayName.slice(0, 1).toUpperCase()}</span>
             {member.displayName}
-            <span className="ml-1 text-ink-muted">{member.trust === 'direct' ? tr('Direct verified') : tr('Verified via admin')}</span>
+            <span className="text-ink-muted">{member.trust === 'direct' ? tr('Direct verified') : tr('Verified via admin')}</span>
           </span>
+        ))}
+        {room?.bots.map((bot) => (
+          <BotChip key={`${bot.ownerPeerId}:${bot.botId}`} bot={bot} />
         ))}
       </div>
 
@@ -174,12 +227,42 @@ export function PeerRoomView({ roomId }: { roomId: string }) {
             void send()
           }}
         >
-          <div className="flex items-end gap-1 rounded-[22px] border border-line-strong bg-surface p-[7px] shadow-card focus-within:border-ink/20">
+          <div className="relative flex items-end gap-1 rounded-[22px] border border-line-strong bg-surface p-[7px] shadow-card focus-within:border-ink/20">
+            {mentionOptions.length > 0 && (
+              <ul
+                role="listbox"
+                aria-label={tr('Mention someone')}
+                className="absolute bottom-full left-2 z-10 mb-2 max-h-48 w-64 overflow-y-auto rounded-xl border border-line bg-surface py-1 shadow-soft"
+              >
+                {mentionOptions.map((option, index) => (
+                  <li key={option.id}>
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={index === mention}
+                      className={cn('flex w-full items-center gap-2 px-2 py-1.5 text-left text-[13px] text-ink', index === mention && 'bg-hover')}
+                      onMouseDown={(event) => {
+                        event.preventDefault()
+                        insertMention(option.label)
+                      }}
+                    >
+                      <span className="grid size-5 place-items-center rounded-full bg-hover text-[10px] font-semibold">{option.glyph}</span>
+                      <span className="truncate">{option.label}</span>
+                      {option.bot && <span className="ml-auto rounded bg-hover px-1 text-[9px] tracking-wide text-ink-muted">{tr('BOT')}</span>}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
             <textarea
+              ref={composer}
               value={text}
               rows={1}
               maxLength={8000}
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => {
+                setText(event.target.value)
+                setMention(0)
+              }}
               onKeyDown={onKeyDown}
               placeholder={tr('Write a room message')}
               aria-label={tr('Write a room message')}
@@ -212,6 +295,7 @@ export function PeerRoomView({ roomId }: { roomId: string }) {
           })}
           onMute={(enabled) => void run(() => getBridge()?.peerSync?.muteRoom({ roomId, enabled }) ?? Promise.resolve())}
           onArchive={(enabled) => void run(() => getBridge()?.peerSync?.archiveRoom({ roomId, enabled }) ?? Promise.resolve())}
+          onSetBots={(bots: PeerRoomBotDraft[]) => void run(() => getBridge()?.peerSync?.setRoomBots({ roomId, bots }) ?? Promise.resolve())}
         />
       )}
     </div>
@@ -232,10 +316,18 @@ function RoomBubble({
   const tr = useT()
   return (
     <div className={cn('flex w-full flex-col', message.mine ? 'items-end' : 'items-start')}>
-      {!message.mine && (
-        <span className="mb-1 px-1 text-[11px] font-medium text-ink-secondary">
-          {message.senderName}
-          <span className="ml-1 text-status-attention">{message.trust === 'direct' ? tr('Direct verified') : tr('Verified via admin')}</span>
+      {(!message.mine || message.kind === 'bot') && (
+        <span className="mb-1 flex items-center gap-1 px-1 text-[11px] font-medium text-ink-secondary">
+          {message.kind === 'bot' && (
+            <span className="grid size-4 place-items-center rounded-full bg-hover text-[8px] font-semibold text-ink">
+              {platformGlyph(message.botPlatform ?? '')}
+            </span>
+          )}
+          {message.kind === 'bot' && message.ownerName && message.botName
+            ? tr(OWNER_BOT_LABEL, { 0: message.ownerName, 1: message.botName })
+            : message.senderName}
+          {message.kind === 'bot' && <span className="rounded bg-hover px-1 text-[9px] tracking-wide text-ink-muted">{tr('BOT')}</span>}
+          <span className="text-status-attention">{message.trust === 'direct' ? tr('Direct verified') : tr('Verified via admin')}</span>
         </span>
       )}
       {message.forwardedFrom && (
@@ -263,4 +355,34 @@ function RoomBubble({
       </div>
     </div>
   )
+}
+
+function BotChip({ bot }: { bot: PeerRoomBotView }) {
+  const tr = useT()
+  const label = tr(OWNER_BOT_LABEL, { 0: bot.ownerName, 1: bot.botName })
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-hover px-2 py-1 text-[11px] text-ink">
+      {bot.avatar ? (
+        <img src={bot.avatar} alt="" className="size-5 rounded-full object-cover" />
+      ) : (
+        <span className="grid size-5 place-items-center rounded-full bg-surface text-[9px] font-semibold">{platformGlyph(bot.platform)}</span>
+      )}
+      {label}
+      <span className="text-ink-muted">{tr('BOT')}</span>
+    </span>
+  )
+}
+
+function platformGlyph(platform: string): string {
+  return PLATFORMS.find((item) => item.id === platform)?.monogram ?? (platform.slice(0, 2).toUpperCase() || 'B')
+}
+
+function activeMention(text: string, caret: number): { start: number; query: string } | null {
+  const upto = text.slice(0, caret)
+  const at = upto.lastIndexOf('@')
+  if (at < 0) return null
+  if (at > 0 && !/\s/.test(upto[at - 1] ?? '')) return null
+  const query = upto.slice(at + 1)
+  if (query.length > 80 || query.includes('\n')) return null
+  return { start: at, query }
 }

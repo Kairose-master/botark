@@ -6,8 +6,9 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { PeerTrust } from '@shared/peerSync'
+import type { PeerRoomBotMode, PeerTrust } from '@shared/peerSync'
 import { SealedLog } from '../sealedLog'
+import { readBotWire, type RoomBotWire } from './roomBots'
 import { readRoster, type RoomRoster } from './roster'
 
 const IV_BYTES = 12
@@ -19,6 +20,10 @@ export interface RoomForwardRecord {
   from: string
   id: string
   text: string
+}
+
+export interface RoomBotRecord extends RoomBotWire {
+  lamport: number
 }
 
 export interface RoomMessageRecord {
@@ -35,6 +40,11 @@ export interface RoomMessageRecord {
   tainted: boolean
   trust: PeerTrust
   status: 'sent' | 'read' | 'failed'
+  kind?: 'human' | 'bot'
+  botId?: string
+  botName?: string
+  botPlatform?: string
+  ownerName?: string
 }
 
 export interface RoomProposal {
@@ -58,6 +68,7 @@ export interface RoomMeta {
 export interface RoomDisk {
   rosters: RoomRoster[]
   messages: RoomMessageRecord[]
+  bots: RoomBotRecord[]
   meta: RoomMeta
 }
 
@@ -141,7 +152,18 @@ function isMessage(value: unknown): value is RoomMessageRecord {
   if (rec.trust !== 'direct' && rec.trust !== 'via_admin') return false
   if (rec.status !== 'sent' && rec.status !== 'read' && rec.status !== 'failed') return false
   if (rec.forwardedFrom !== undefined && !isForward(rec.forwardedFrom)) return false
+  if (rec.kind !== undefined && rec.kind !== 'human' && rec.kind !== 'bot') return false
   return true
+}
+
+function isBotRecord(value: unknown): value is RoomBotRecord {
+  if (!value || typeof value !== 'object') return false
+  const rec = value as RoomBotRecord
+  if (typeof rec.lamport !== 'number' || !Number.isSafeInteger(rec.lamport) || rec.lamport < 0) return false
+  const wire = readBotWire(value)
+  if (!wire) return false
+  const mode: PeerRoomBotMode = wire.mode
+  return mode === 'mention' || mode === 'all'
 }
 
 function readMeta(value: unknown): RoomMeta {
@@ -197,6 +219,7 @@ export class RoomStore {
     return {
       rosters: this.readRosters(join(dir, 'rosters.json')),
       messages: this.readMessages(join(dir, 'messages.jsonl')),
+      bots: this.readBots(join(dir, 'bots.json')),
       meta: this.readMetaFile(join(dir, 'meta.json'))
     }
   }
@@ -206,6 +229,7 @@ export class RoomStore {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     writeAtomic(join(dir, 'rosters.json'), sealJson(this.key, disk.rosters))
     writeAtomic(join(dir, 'meta.json'), sealJson(this.key, disk.meta))
+    writeAtomic(join(dir, 'bots.json'), sealJson(this.key, disk.bots))
     const log = new SealedLog(join(dir, 'messages.jsonl'), this.key)
     log.write(disk.messages.map((message) => JSON.stringify(message)))
   }
@@ -241,6 +265,19 @@ export class RoomStore {
       return readMeta(openJson(this.key, payload))
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyMeta()
+      throw error
+    }
+  }
+
+  private readBots(path: string): RoomBotRecord[] {
+    try {
+      const payload = readFileSync(path, 'utf8')
+      if (!payload.trim()) return []
+      const parsed = openJson(this.key, payload)
+      if (!Array.isArray(parsed)) return []
+      return parsed.filter(isBotRecord)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
       throw error
     }
   }

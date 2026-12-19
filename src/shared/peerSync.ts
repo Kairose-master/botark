@@ -25,6 +25,9 @@ export const PEER_SYNC_CHANNELS = {
   muteRoom: 'bothub:peer-sync:room-mute',
   archiveRoom: 'bothub:peer-sync:room-archive',
   markRoomRead: 'bothub:peer-sync:room-mark-read',
+  setRoomBots: 'bothub:peer-sync:room-set-bots',
+  roomBotTurn: 'bothub:peer-sync:room-bot-turn',
+  roomBotResult: 'bothub:peer-sync:room-bot-result',
   roomChanged: 'bothub:peer-sync:room-changed'
 } as const
 
@@ -81,14 +84,27 @@ export interface PeerSyncPeerInput {
   peerId: string
 }
 
-/** PR 3a advertises human DMs and human rooms. `bot.v1` stays unadvertised. */
+/** Human DMs and rooms. Bot presence rides on `room.v1` frames, not a new feature. */
 export const PEER_DM_FEATURE = 'dm.v1'
 export const PEER_ROOM_FEATURE = 'room.v1'
 export const PEER_DM_TEXT_MAX = 8000
 export const PEER_ROOM_TEXT_MAX = PEER_DM_TEXT_MAX
-/** Humans plus a later bot slot. PR 3a stores no bots, so this caps members. */
-export const PEER_ROOM_MEMBER_MAX = 16
+/**
+ * Sanity bound for one roster or `directTo` list. Not a product cap:
+ * a room may hold as many people as a 48 KiB envelope can carry.
+ */
+export const PEER_ROOM_MEMBER_MAX = 512
+/** Sanity bound for one owner's bot announcement. Not a product cap on the room. */
+export const PEER_ROOM_BOTS_PER_OWNER_MAX = 256
+/** Stop a bot→bot mention chain after this many bot replies in a row. */
+export const PEER_ROOM_BOT_HOP_CAP = 3
 export const PEER_ENVELOPE_MAX_BYTES = 48 * 1024
+/** English source key for an owner-attributed bot name. */
+export const OWNER_BOT_LABEL = "{0}'s {1}"
+
+export function formatOwnerBotLabel(owner: string, bot: string, template: string = OWNER_BOT_LABEL): string {
+  return template.split('{0}').join(owner).split('{1}').join(bot)
+}
 
 export const PEER_ERROR_CODES = ['unsupported', 'too_large', 'rate_limited', 'schema', 'denied'] as const
 export type PeerErrorCode = (typeof PEER_ERROR_CODES)[number]
@@ -176,6 +192,19 @@ export interface PeerRoomForwardView {
   text: string
 }
 
+export type PeerRoomBotMode = 'mention' | 'all'
+
+export interface PeerRoomBotView {
+  ownerPeerId: string
+  ownerName: string
+  botId: string
+  botName: string
+  platform: string
+  avatar?: string
+  mode: PeerRoomBotMode
+  self: boolean
+}
+
 export interface PeerRoomMessageView {
   id: string
   roomId: string
@@ -192,6 +221,11 @@ export interface PeerRoomMessageView {
   trust: PeerTrust
   mine: boolean
   status: 'sent' | 'read' | 'failed'
+  kind: 'human' | 'bot'
+  botId?: string
+  botName?: string
+  botPlatform?: string
+  ownerName?: string
 }
 
 export interface PeerRoomProposalView {
@@ -211,6 +245,7 @@ export interface PeerRoomView {
   selfAdmin: boolean
   joinedEpoch: number
   members: PeerRoomMemberView[]
+  bots: PeerRoomBotView[]
   messages: PeerRoomMessageView[]
   proposals: PeerRoomProposalView[]
   muted: boolean
@@ -224,6 +259,7 @@ export interface PeerRoomSummary {
   name: string
   epoch: number
   memberCount: number
+  botCount: number
   muted: boolean
   archived: boolean
   left: boolean
@@ -264,6 +300,36 @@ export interface PeerRoomSendInput {
 export interface PeerRoomFlagInput {
   roomId: string
   enabled: boolean
+}
+
+export interface PeerRoomBotDraft {
+  botId: string
+  botName: string
+  platform: string
+  avatar?: string
+  mode: PeerRoomBotMode
+}
+
+export interface PeerRoomSetBotsInput {
+  roomId: string
+  bots: PeerRoomBotDraft[]
+}
+
+/** Local IPC only. The prompt is fenced peer text; credentials never leave the owner. */
+export interface PeerRoomBotTurn {
+  requestId: string
+  roomId: string
+  botId: string
+  botName: string
+  platform: string
+  ownerName: string
+  causedById: string
+  prompt: string
+}
+
+export interface PeerRoomBotResult {
+  requestId: string
+  text: string | null
 }
 
 export interface PeerRoomChanged {
