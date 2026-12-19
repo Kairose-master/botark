@@ -15,6 +15,7 @@ export function getAppWindowIcon(): NativeImage | string | undefined {
   resolvedOnce = true
 
   const candidates = new Set([
+    process.resourcesPath ? join(process.resourcesPath, 'icon.png') : '',
     join(__dirname, '../../build/icon.png'),
     process.resourcesPath ? join(process.resourcesPath, 'app/build/icon.png') : '',
     join(process.cwd(), 'build/icon.png')

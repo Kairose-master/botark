@@ -4,7 +4,7 @@ name: Release
 # publish. Flow, designed so parallel jobs never race to create the release
 # (the old 422 "already_exists" error):
 #   1. prepare  – check the tag matches package.json, create a DRAFT release
-#   2. build    – macOS and Windows upload into that draft (releaseType: draft)
+#   2. build    – macOS, Windows, and Linux upload into that draft (releaseType: draft)
 #   3. publish  – once every file is there, flip the draft to published
 on:
   push:
@@ -115,7 +115,7 @@ jobs:
           assets="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
           echo "$assets"
           missing=0
-          for pattern in 'latest-mac\.yml' 'latest\.yml' 'arm64\.dmg$' 'x64\.dmg$' 'arm64\.zip$' 'x64\.zip$' '\.exe$' '\.AppImage$' '\.deb$' 'latest-linux\.yml'; do
+          for pattern in 'latest-mac\.yml' 'latest\.yml' 'arm64\.dmg$' 'x64\.dmg$' 'arm64\.zip$' 'x64\.zip$' '\.exe$' '\.AppImage$' '\.deb$' '^latest-linux\.yml$'; do
             if ! grep -Eq "$pattern" <<<"$assets"; then
               echo "::error::missing asset matching $pattern"
               missing=1

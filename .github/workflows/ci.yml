@@ -43,6 +43,9 @@ jobs:
           - os: windows-latest
             target: --win
             update_file: latest.yml
+          - os: ubuntu-latest
+            target: --linux
+            update_file: latest-linux.yml
     runs-on: ${{ matrix.os }}
     env:
       # No signing in CI checks; release.yml signs when secrets exist.
@@ -73,5 +76,7 @@ jobs:
             release/*.dmg
             release/*.zip
             release/*.exe
+            release/*.AppImage
+            release/*.deb
             release/*.blockmap
             release/latest*.yml

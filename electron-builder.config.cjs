@@ -36,21 +36,27 @@ module.exports = {
     buildResources: 'build'
   },
   files: ['out/**/*', 'package.json'],
+  // Ship the window icon at resources/icon.png so BrowserWindows resolve it in
+  // packaged builds (including Linux AppImages launched without desktop integration).
   // cloudflared publishes the workspace portal on a public https URL so a
   // member that refuses BotArk's `[TOOL]` protocol can still reach the local
   // workspace with its own web tools. Ship unpacked when present locally/in CI
   // (skipped gracefully on clean checkouts without resources/bin).
-  ...(hasBundledTunnelBin
-    ? {
-        extraResources: [
+  extraResources: [
+    {
+      from: 'build/icon.png',
+      to: 'icon.png'
+    },
+    ...(hasBundledTunnelBin
+      ? [
           {
             from: 'resources/bin',
             to: 'bin',
             filter: ['**/*']
           }
         ]
-      }
-    : {}),
+      : [])
+  ],
   asar: true,
   protocols: [
     {
