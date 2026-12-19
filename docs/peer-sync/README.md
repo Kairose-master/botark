@@ -1,9 +1,9 @@
 # PeerSync: BotArk-to-BotArk messaging
 
 **Status:** design draft (PR 1). No runtime code.
-**Upstream:** [qybaihe/botark#175](https://github.com/qybaihe/botark/issues/175) and the maintainer note on that issue.
+**Upstream:** [qybaihe/botark#175](https://github.com/qybaihe/botark/issues/175). P0 clarifications below are decided. P1 items are gates on later PRs.
 
-Two BotArk profiles pair and exchange human DMs. Later, each owner can dispatch **their own** local bots into a shared room. Platform logins never leave the machine that holds them. Review items are in [Questions](#questions-for-maintainer-review); each has a proposed default.
+Two BotArk profiles pair and exchange human DMs. Later, each owner can dispatch **their own** local bots into a shared room. Platform logins never leave the machine that holds them.
 
 ```
  Desktop A (one userData profile)                         Desktop B
@@ -13,7 +13,7 @@ Two BotArk profiles pair and exchange human DMs. Later, each owner can dispatch 
  │ src/main/peerSync/                     │
  │   idKey in securityVault (safeStorage) │
  │   metadata in userData/peer-sync/      │
- │   Noise_IK_25519_AESGCM_SHA256         │
+ │   Noise_IKpsk2_25519_AESGCM_SHA256     │
  │   local bot runs here, on A's logins   │
  └──────────────────┬─────────────────────┘
                     │  direct LAN / Tailscale WebSocket
@@ -26,155 +26,103 @@ Two BotArk profiles pair and exchange human DMs. Later, each owner can dispatch 
 
 ## 1. Goals, non-goals, phases
 
-**Goals.** Short-lived invite/QR, mutual accept, revoke. Human-only DM over a direct socket. A handshake that can ignore unknown future message types. Remote peer and remote bot input stays tainted.
+**Goals.** Short-lived invite/QR, mutual accept, revoke. Human-only DM over a direct socket. An authenticated `hello` that ignores unknown future types. Remote input stays tainted at a main-process boundary.
 
-**Non-goals.** Replacing mobile sync or copying a peer identity onto a phone ([#110](https://github.com/qybaihe/botark/issues/110)). A BotArk cloud account or a hosted relay. Sharing Grok, Dot, Muse, Hermes, or any other platform token. Writing peer chats into local collaboration rooms. Korean locale (its own PR).
+**Non-goals.** Replacing mobile sync or copying a peer identity onto a phone ([#110](https://github.com/qybaihe/botark/issues/110)). A BotArk cloud account or a hosted relay. Sharing any platform token. Writing peer chats into local collaboration rooms. Korean locale (its own PR).
 
 | PR | Lands | Behavior |
 | --- | --- | --- |
 | 1 | This doc | None |
-| 2a | `src/main/crypto/`, identity, invite, peer store | No socket |
+| 2a-i | Mechanical move to `src/main/crypto/noise/` | Muse XX vectors byte-identical |
+| 2a-ii | Identity, invite, `peerStore` | No socket |
 | 2b | WebSocket, Noise session, envelope, outbox/ack, human DM UI | `dm.v1` only |
-| 3a | Group rooms | Roster, fan-out, ordering |
-| 3b | Bot dispatch and guardrails | Owner-scoped bots |
-| 4 | Optional self-hosted micro-relay | Ciphertext only |
+| 3a | Group rooms | Roster, fan-out, author signatures |
+| 3b | Bot dispatch and guardrails | Owner-scoped bots, separate runner |
+| 4 | Optional self-hosted micro-relay | Ciphertext only, per-recipient rate caps |
 
 ## 2. Module boundary and crypto
 
-Mobile sync treats a paired phone as the same user. `POST /api/mobile/v1/pair` mints a bearer, can return Hermes credentials (`directCredentialsEnc` when `includeDirectCredentials` is on), and that bearer unlocks the workspace snapshot plus send and room-create. Devices sit in `mobile-sync-devices.json`. A peer is a different account. PeerSync does not import the mobile server, its channels, or its snapshot types.
+Mobile sync treats a paired phone as the same user. `POST /api/mobile/v1/pair` can return Hermes credentials (`directCredentialsEnc`). A peer is a different account. PeerSync does not import the mobile server, its channels, or its snapshot types.
 
 | | Mobile sync (unchanged) | PeerSync |
 | --- | --- | --- |
 | Code | `src/main/mobileSync/`, `src/shared/mobileSync.ts` | `src/main/peerSync/`, `src/shared/peerSync.ts` |
-| IPC | `bothub:mobile-sync:*` | `bothub:peer-sync:*` via `registerPeerSyncIpc()` beside `registerMobileSyncIpc()` in `src/main/index.ts` |
-| Secrets | Device token hashes on disk | Private `idKey` in `securityVault` |
+| IPC | `bothub:mobile-sync:*` | `bothub:peer-sync:*` via `registerPeerSyncIpc()` beside `registerMobileSyncIpc()` |
+| Secrets | Device token hashes on disk | `internal.peer-sync.idKey` in `securityVault` |
 | Other state | — | `userData/peer-sync/` |
 | Listener | `19472`, `0.0.0.0`, `/api/mobile/v1/ws` | Other port, private/Tailscale bind, other path |
 
-**What exists today.** `src/main/muse-native/noise.ts` is a `Noise_XX_25519_AESGCM_SHA256` **initiator only**: exported `CipherState` and `NoiseXXInitiator`, private `SymmetricState`. AES-GCM with AAD, nonce = big-endian u64 at IV bytes 4..11, keys from its HMAC-SHA256 `hkdf2` and `split()`. The prologue is empty (`mixHash` of an empty buffer). Pattern: `-> e` / `<- e, ee, s, es` / `-> s, se`. `gateway.ts` builds `NoiseXXInitiator`; `methodsAndGateway.test.ts` uses `CipherState`. Leave `src/main/dsbot/dsBotNoise.ts` alone: that is `Noise_IK_25519_ChaChaPoly_SHA256` for DS Bot, a different cipher.
+**Lift sources.** `src/main/muse-native/noise.ts` is `Noise_XX_25519_AESGCM_SHA256`, initiator only, empty prologue, AES-GCM. `writeMessage3` (`noise.ts:192`) does `genX25519()` — a **new ephemeral static key every handshake**. `src/main/dsbot/dsBotNoise.ts` is a different cipher (`ChaChaPoly`) but is the full IK initiator **and** responder: `DsBotNoiseIkSession` (lines 434–502) takes `remotePublicKey` as `expectedRemoteStatic` and `destroy()`s the session if the decrypted static key does not match. Shared code is `src/main/crypto/noise/` (`CipherState`, `SymmetricState`, `HandshakeState`, XX and IK, both roles). `muse-native/noise.ts` re-exports the XX initiator. Do not fold DS Bot’s ChaChaPoly into Muse’s wire format.
 
-**Lift (PR 2a).** `src/main/crypto/noise/` exports `CipherState`, `SymmetricState`, and `HandshakeState` for XX and IK, each as initiator or responder. `src/main/muse-native/noise.ts` re-exports the XX initiator and `CipherState` so Muse’s bytes do not change (empty prologue, XX only).
+`HandshakeState` accepts an **injected** static keypair. When it is omitted, Muse still generates the ephemeral static at `writeMessage3`, so existing vectors stay byte-identical. PeerSync injects the vault key. Every cipher state has `destroy()` that zero-fills the key, matching `ChaChaCipherState.destroy()` (`dsBotNoise.ts:324`). A long-lived socket re-handshakes while the JS nonce is still below `2^53`.
 
-**PeerSync pattern.** `Noise_IK_25519_AESGCM_SHA256`: `-> e, es, s, ss` / `<- e, ee, se`. The invite already holds the responder’s static public key, so IK is the match. Ephemeral DH gives forward secrecy. The prologue is the canonical protocol version and header bytes (Muse keeps the empty prologue). Session keys come from Noise `split()`, not from a hand-rolled X25519 plus `hkdfSync` plus a header copied into the plaintext. After the handshake, the JSON payload rides inside Noise transport. `hkdfSync` is used only to turn the handshake hash into a 6-digit SAS for the Accept screen. `peerId` (hash of the static public key) is the long-term name; the SAS is only the pairing check.
+**Pattern.** `Noise_IK` fits a QR that already embeds the responder’s static key. Symmetric dialing, or a short code with no embedded key, would be `Noise_XX` plus SAS. PeerSync does not do that. The pattern is `Noise_IKpsk2_25519_AESGCM_SHA256`: the 32-byte invite secret is the PSK mixed at `psk2`, so it keys the handshake hash and the SAS. The prologue binds protocol version, header, and `inviteId` (not the raw token). The same secret is the only copy of the token, and it rides inside encrypted `msg1`. It is **never** a `ws://` query parameter or header.
 
-**Primitives.** `src/main/crypto/primitives.ts` holds `randomToken`, `sha256`, `safeEqual`, and base64url. PR 2a does not edit `mobileSyncCrypto.ts`: its exports and the CryptoKit combined layout (12-byte IV ‖ ciphertext ‖ 16-byte tag) stay as they are. PeerSync does not call `deriveKeyFromPassphrase` or `fingerprintFromKey` (8 hex chars, 32 bits).
+**Keys.** One vault seed. Domain-separated HKDF only — never the raw seed as both scalars:
 
-**Keys and files.** One seed: `setVaultSecret('internal.peer-sync.idKey', …)`. `securityVault.ts` writes `bothub-vault.json` through Electron `safeStorage` and refuses renderer IPC for `internal.*`. Derive the X25519 static key and an Ed25519 signing key from that seed. On disk, only public peer state:
+- `info = "botark/peer-sync/x25519/v1"` → Noise static key
+- `info = "botark/peer-sync/ed25519/v1"` → signs `RoomRoster`, `BotCert`, and bot replies
 
-```
-userData/peer-sync/peers.json        peerId, static pub, status, accepted SAS
-userData/peer-sync/transcripts/      DM and, later, room messages
-userData/peer-sync/outbox.json       PR 2b unacked envelopes
-```
+The encrypted handshake payload carries `signPub` and an Ed25519 signature over the Noise `handshakeHash`. `peerId = base64url(SHA256("botark-peer-v1" || staticPub || signPub))` — full digest, that encoding everywhere. After both owners Accept, each side pins `expectedRemoteStatic` and requires it on every reconnect (same check as `dsBotNoise.ts:502`).
 
-Writes use `writeJsonAtomic(..., 0o600)`. Nothing here goes into `botark-collaboration-rooms` or `mobile-sync-devices.json`.
+**Fail closed.** `securityVault.ts` `encryptPayload` (line 164) throws when `safeStorage` is unavailable, including Linux with no keyring, and will not write plaintext. PeerSync then stays disabled. Settings explains that. There is no plaintext key file.
 
-## 3. Pairing, envelopes, transport
+**Primitives.** `src/main/crypto/primitives.ts` holds `randomToken`, `sha256`, `safeEqual`, and base64url. PR 2a-i does not edit `mobileSyncCrypto.ts` or its CryptoKit combined layout. PeerSync does not call `deriveKeyFromPassphrase` or `fingerprintFromKey`.
 
-1. A binds the listener and shows a QR: `botark://peer-invite` with static public key, signing public key, one-time token, hosts, port, expiry. Not `botark://pair`, so `parsePairingUri` and `/api/mobile/v1/pair` cannot redeem it. No private key and no content-encryption key in the QR.
-2. TTL is 10 minutes (`PAIR_TTL_MS`). The token is single-use, checked with `safeEqual`, and only its hash is stored. Five failed token or handshake attempts delete the invite.
-3. Noise IK runs. Both desktops show the same 6-digit SAS. **Both owners Accept.** A valid token alone does not create a peer.
-4. Revoke deletes the peer row and session keys and closes the socket.
+Public peer state only, via `writeJsonAtomic(..., 0o600)`: `userData/peer-sync/peers.json`, `transcripts/`, `outbox.json`. Not `botark-collaboration-rooms`, not `mobile-sync-devices.json`.
 
-Hosts come from `discoverReachableLanHosts()` (LAN, then Tailscale `100.64.0.0/10`). Bind those addresses only, not `0.0.0.0`, and do not advertise `127.0.0.1` in a real invite. Cap a frame at 64 KiB (Muse already rejects handshake frames above 65535). The socket is the `ws` package already in the app. PR 2b keeps an outbox until ack. The payload `id` is the idempotency key: a duplicate is acked and not appended (same idea as companion `clientMessageId`).
+## 3. Pairing, hello, transport
 
-Inside the Noise transport the payload is JSON, not a second AES layer:
+1. QR is `botark://peer-invite`: static public key, `signPub`, one-time token, hosts, port, expiry. Not `botark://pair`, so `parsePairingUri` and `/api/mobile/v1/pair` cannot redeem it.
+2. TTL is 10 minutes (`PAIR_TTL_MS`). Single-use. Only `sha256` of the token is stored. The raw token is not a socket header.
+3. Noise IKpsk2 runs. Encrypted handshake payload includes `hello` (below), `signPub`, and the signature over `handshakeHash`. Both desktops show the 6-digit SAS. **No DM until both owners Accept.**
+4. Revoke writes a **local tombstone** for that static key so it cannot reconnect. An inbound `pair.revoke` is only a signal. It does not delete local history.
+
+**Strike rule.** A failed-attempt counter increments only when `msg1` decrypts and the token inside it does not match (`safeEqual`). Unauthenticated garbage does not count and must not delete the invite. Also required: a per-IP rate limit, a small cap on concurrent handshakes, and a handshake timeout. Five counted failures drop that invite.
+
+**`hello` (authenticated, inside the handshake).** PR 2 sends only `dm.v1`. It does not advertise disabled names.
 
 ```json
-{ "v": 1, "id": "…", "type": "dm", "from": "<peerId>", "body": "…" }
+{ "caps": ["dm.v1"], "minVersion": 1, "maxVersion": 1 }
 ```
 
-Pending invite (memory only, until accept or drop):
+Usable capabilities are the intersection; versions must overlap. Unknown types are rejected with a user-visible “unsupported message type”, not applied and not turned into a room. No `zod`. Validators are hand-written in the style of `validateMobileRoomCreateInput`, and bytes are decoded with `new TextDecoder('utf-8', { fatal: true })`.
 
-| Field | Rule |
-| --- | --- |
-| `tokenHash` | `sha256` of the token; the raw token is not stored |
-| `staticPub`, `signPub` | copied from the QR |
-| `expiresAt` | issued-at + 10 minutes |
-| `failures` | bad token or failed IK; the invite is deleted at 5 |
-| `status` | `pending` until both owners Accept |
+After the split, DM payloads are JSON inside Noise transport (`v`, `id`, `type: "dm"`, `from`, `body`). `from` must match the pinned static key. `id` is the idempotency key and is **persisted across reconnects**. Ack is `{ "v": 1, "type": "ack", "id": "…" }`.
 
-**Frames (PR 2b).** One Noise transport message per envelope. Drop the frame before decrypt when it is over 64 KiB. After decrypt, require `v === 1`, an `id`, `type === 'dm'`, and `from` equal to the static key Noise just authenticated. `CipherState` nonces stop replay (the Muse class poisons itself on a bad tag or nonce wrap); `id` stops the outbox from applying twice. The ack is `{ "v": 1, "type": "ack", "id": "<envelopeId>" }`.
+Hosts come from `discoverReachableLanHosts()` (LAN, then Tailscale `100.64.0.0/10`). Bind those addresses only, not `0.0.0.0`, and do not put `127.0.0.1` in a real invite. IPC mirrors `MOBILE_SYNC_CHANNELS` under `bothub:peer-sync:` (`get-state`, `start`, `stop`, `rotate-invite`, `accept`, `decline`, `revoke`, `send`, `state-changed`, `inbound`) and uses the desktop-window check from `registerWorkspaceIpc`.
 
-| `type` | PR | Who may send |
-| --- | --- | --- |
-| `dm`, `ack` | 2b | The paired human only |
-| `roster`, `room` | 3a | Admin signs `roster`; humans send `room` |
-| `bot-cert`, `bot-reply` | 3b | Owner signs both; `bot-reply` cites a live cert |
-| `revoke` | 2b | Either peer, then the local row is deleted |
-
-PR 2b handles `dm` and `ack` only. A `roster` or `bot-reply` arriving then is an unknown type: parsed, not stored as a room, not dispatched.
-
-PR 2 advertises **`dm.v1` only**. It does not advertise `room.v1`, `bot_dispatch.v1`, `attachments.v1`, or `relay.v1`. Unknown types are parsed and ignored. Mobile caps (`snapshot-patch-v1`, `orca-platform-v1`, `room-create-v1`) are a different vocabulary.
-
-IPC uses the same shape as `MOBILE_SYNC_CHANNELS`, under `bothub:peer-sync:`: `get-state`, `start`, `stop`, `rotate-invite`, `accept`, `decline`, `revoke`, `send`, `state-changed`, `inbound`. Mutations use the desktop-window sender check from `registerWorkspaceIpc`.
-
-**Relay (PR 4 only).** A process with no accounts and no vault. It reads an outer recipient id, forwards the opaque Noise frame (64 KiB cap), and forgets it. It cannot finish IK. Direct sockets stay the default when a LAN or Tailscale address is reachable.
+Socket limits that PR 2b must ship (also gate 4): `maxPayload: 65536` set on the server **before** it buffers; binary frames only; one active socket per peer, keeping the side whose `peerId` is lexicographically smaller; a bounded outbox that pauses while `bufferedAmount` is over its cap.
 
 ## 4. Group rooms and bot dispatch
 
-Not a `CollabRoom`. Do not call `addMemberToRoom`, `submitBrief`, or mobile room-create. Those trust the local user or the paired phone.
+Not a `CollabRoom`. Do not call `addMemberToRoom`, `submitBrief`, or `memberReply`.
 
-**PR 3a — `RoomRoster`.** Signed by the admin’s Ed25519 key. A member stores the new epoch only when `prevHash` equals the hash of the roster they already hold (epoch 1 uses an all-zero previous hash).
+**PR 3a — `RoomRoster`.** Admin Ed25519 signature, `epoch`, `prevHash` (epoch 1 uses an all-zero previous hash), at most 16 participants including bots. Fields: `roomId`, `title`; `members[]` of `peerId`, `role`, `joinedEpoch`; `bots[]` of opaque `botRef`, `ownerPeerId`, `displayName`, `certId`. No account id, `sessionId`, or `hermesSessionKey`. Delivery is the existing 1:1 Noise sessions. `directTo` lets the admin forward to a member who has not paired with the sender, so joining only requires pairing with the admin. Noise on that hop authenticates the **admin**, not the author — see gate 2. Order is `(lamport, from, id)`. Transcript starts at `joinedEpoch`. Rename is a roster update. Mute and archive are local. Leave is a roster update.
 
-- `roomId`, `epoch`, `prevHash`, `title`
-- `members[]`: `peerId`, `role: 'admin' | 'member'`, `joinedEpoch`
-- `bots[]`: opaque `botRef`, `ownerPeerId`, `displayName`, `certId` — no account id, no `sessionId`, no `hermesSessionKey`
-
-At most 16 entries across `members` and `bots`. The data plane is the existing 1:1 Noise sessions. `directTo: <peerId>` tells the admin to forward a frame to someone who has not paired with the sender, so joining only requires pairing with the admin. Forwarding does not change the author. Total order is the Lamport tuple `(lamport, from, id)`. The transcript starts at `joinedEpoch`; earlier epochs are not sent. Rename is a roster update. Mute and archive stay on this desktop. Leave is a roster update.
-
-**PR 3b — `BotCert`.** Bots have no key. The owner main process signs the cert and every bot reply with the Ed25519 key derived from `idKey`.
+**PR 3b — `BotCert`.** No bot key. The owner signs the cert and each reply with the Ed25519 key.
 
 ```json
 { "roomId": "…", "botRef": "…", "scopes": ["room.reply"], "exp": 0 }
 ```
 
-`room.reply` is the only scope. `exp` is at most 30 days. Recall puts that `certId` on the next roster; later replies that cite it are dropped. The run uses `freshRoomSession` in `src/renderer/src/rooms/model.ts`, not the bot’s sidebar `activeSessionId`, and the prompt is that room’s transcript only.
+`room.reply` only. `exp` ≤ 30 days. Recall lists that `certId` on the next roster. The run uses `freshRoomSession` (`src/renderer/src/rooms/model.ts`), not the sidebar `activeSessionId`. Default summon is the owner. A remote message does not start a run. Hop count, replies per hour, and a byte budget apply. One revoke drops the peer; one recall drops that bot.
 
-Default summon is the owner. A `remote_peer` or `remote_bot` message does not start a run. If the owner later enables auto-reply for that room, the run still waits on a peer approval card. `dispatchServer.ts` asks `confirmTask` only when `confirmEachTask` is set; PeerSync defaults to off. Limits: hop count, replies per hour, and a byte budget. Stored inbound messages use `origin: 'remote_peer' | 'remote_bot'` and `tainted: true`. The sender cannot clear that flag. The turn cannot touch MCP hub tools (`src/main/mcp/hub.ts`, `botark:workspace`), the dispatch connector (`src/main/mcp/dispatchServer.ts`, loopback allowlist, optional tunnel), `directCredentialsEnc`, vault secrets, or the local filesystem. One revoke drops the peer; one recall drops that bot.
+**UI.** `Sidebar.tsx`: Workspace, pinned rooms, `BotList`, `RoomList`, footer → Settings `mobile-sync`. Add Peers between `BotList` and `RoomList`. Add settings tab `peer-sync` beside `mobile-sync` (`botStore.ts`, `SettingsView.tsx`). QR via the existing `qrcode` package (`MobileSyncSettingsPanel`). Do not reuse `selectedBotId` (`App.tsx` routes that to `RoomView` or `ChatArea`). `PeerSyncBridge` on `BotHubBridge` and `src/preload/index.ts`. New files: `src/main/peerSync/peerSyncIpc.ts`, `src/renderer/src/services/peerSyncBridge.ts`, `PeerList.tsx`, `PeerPairingDialog.tsx`, `PeerDmView.tsx`. Room controls sit beside `RoomInspectorPanel`, not on `useRoomDropTarget`.
 
-**UI (PR 2b, room controls in PR 3).** `Sidebar.tsx` is Workspace, pinned rooms, `BotList`, `RoomList`, then a footer button that opens Settings on `mobile-sync`. Add a Peers block between `BotList` and `RoomList` (and the collapsed icon). Add settings tab `peer-sync` next to `mobile-sync` in the `settingsTab` union (`botStore.ts`) and in `SettingsView.tsx`. The QR uses the `qrcode` package the way `MobileSyncSettingsPanel` does. `App.tsx` sends `selectedBotId` to `RoomView` or `ChatArea`, so a peer must use its own selection. `PeerSyncBridge` is added on `BotHubBridge` (`src/shared/bridge.ts`) and exposed from `src/preload/index.ts` like `mobileSync`. New files stay out of `mobileSync`:
+## 5. P1 gates (before 3a / 3b / 4)
 
-- `src/main/peerSync/peerSyncIpc.ts` — `registerPeerSyncIpc()`
-- `src/renderer/src/services/peerSyncBridge.ts` — renderer subscription, not `mobileSyncBridge.ts`
-- `src/renderer/src/components/peer-sync/PeerList.tsx`
-- `src/renderer/src/components/peer-sync/PeerPairingDialog.tsx`
-- `src/renderer/src/components/peer-sync/PeerDmView.tsx`
+1. **Structural taint.** A JSON `tainted: true` flag is not an enforcement boundary. One main-process ingest returns a branded type and never feeds renderer `useRooms`. The PR 3b runner must not call `roomStore.memberReply` or `submitBrief`: those inject `[TOOL]` workspace instructions (`roomStore.ts`) and the prompt in `model.ts` parses `[HANDOFF]`, `[FINAL]`, and `@mentions`. Remote text is quoted data. Escape a line that begins with those markers.
+2. **Author signatures (3a).** Every forwarded room or bot frame carries the original author’s Ed25519 signature over `(roomId, epoch, lamport, from, id, certId?, body)`. Check `BotCert` expiry. Two different rosters for one epoch is equivocation: keep the first, show the conflict, do not merge.
+3. **Replay and tombstones.** Seen envelope ids survive reconnect. A local revocation tombstone rejects that static key even if the peer never sends `pair.revoke`. Inbound `pair.revoke` does not wipe local history.
+4. **SAS and transport.** The 6-digit SAS (`hkdfSync` over the handshake hash) is a human check **on top of** the full QR key. It is not a standalone authenticator for a short code. DMs stay blocked until both owners Accept. Enforce the socket limits in §3. PR 4 adds per-recipient relay rate caps. The relay has no accounts and no vault; it forwards an opaque frame and forgets it.
 
-PR 3 controls live beside `RoomInspectorPanel`, not inside it, so `useRoomDropTarget` on a local room cannot dispatch a bot into a peer room.
+**Tests.** 2a-i: Muse XX bytes unchanged. 2a-ii: domain-separated keys, `peerId` formula, vault fail-closed, invite strike only after a decrypted bad token. 2b: IKpsk2 both ways, token absent from the HTTP upgrade, pinned static key on reconnect, persisted `id`s, `maxPayload` before buffering. 3a: `prevHash`, no history before `joinedEpoch`, author signature required on `directTo`, equivocation. 3b: runner never calls `submitBrief`; line-leading `[TOOL]` / `[HANDOFF]` / `[FINAL]` stay quoted.
 
-**Invariants** that later PRs should be able to point at in a test:
+## Questions still open
 
-- A peer socket never receives `directCredentialsEnc`, a workspace snapshot, or a `botark:workspace` tool call.
-- `mobileSyncCrypto.ts` test vectors and Muse XX handshake bytes stay unchanged after the crypto move.
-- Renderer `VAULT_CHANNELS.getSecret` still throws on `internal.peer-sync.idKey`.
-- Peer JSON is never written under the renderer key `botark-collaboration-rooms`.
-- An envelope whose `from` does not match the Noise static key is dropped.
-- Group text from before `joinedEpoch` is not stored and not forwarded.
+Decided above: IKpsk2 (not plaintext token, not XX), domain-separated keys, `signPub` bound to `handshakeHash`, fail-closed vault, injected static key, `destroy()` plus re-handshake, 2a-i / 2a-ii, strike rule, `hello` intersection, no `zod`, both-accept before DM, tombstones, author signatures.
 
-**Tests** follow `mobileSyncServer.test.ts` and `src/shared/mobileSync.test.ts`.
-
-- 2a: Muse XX vectors still pass after the re-export; IK initiator and responder finish and `split()` both ways; the same handshake hash always yields the same 6-digit SAS; invite expiry, single-use, and the five-failure drop; the vault key is `internal.*`.
-- 2b: two loopback listeners complete a human DM and an ack; a replay and a frame over 64 KiB are dropped; a poisoned `CipherState` closes the socket; `parsePairingUri` still rejects `botark://peer-invite`.
-- 3a: roster `prevHash` chain rejects a skipped epoch; a new member gets nothing before `joinedEpoch`; `(lamport, from, id)` is a total order; the 17th participant is rejected.
-- 3b: `tainted` stays true even if the sender sends `tainted: false`; a recalled `certId` cannot reply; the run does not write `botark-collaboration-rooms`, the mobile snapshot, or `botark:workspace`.
-
-## Questions for maintainer review
-
-Proposed defaults. Say if any should change before PR 2a.
-
-1. **Identity.** Default: one vault seed `internal.peer-sync.idKey`. X25519 static for Noise IK; Ed25519 for `BotCert` and bot replies, derived from that seed. No per-bot key.
-2. **SAS.** Default: 6 digits from `hkdfSync` over the handshake hash. Not `fingerprintFromKey`.
-3. **Mutual accept.** Default: both owners Accept after the SAS matches. The invite token is not sufficient.
-4. **Invite.** Default: `botark://peer-invite`, 10-minute TTL, single-use, drop after 5 failures.
-5. **Header binding.** Default: Noise prologue binds version and header. Do not change `mobileSyncCrypto.ts`, and do not copy the header into the AES-GCM plaintext.
-6. **KDF.** Default: Noise `hkdf2` / `split()` for session keys. `hkdfSync` only for the SAS. Not `deriveKeyFromPassphrase`.
-7. **Capabilities.** Default: PR 2 advertises `dm.v1` only. Do not advertise disabled names. Unknown future types are parsed and ignored.
-8. **Storage.** Default: `idKey` in `securityVault` (`bothub-vault.json` / `safeStorage`). Metadata and transcripts in `userData/peer-sync/`. Not the renderer room store.
-9. **History.** Default: nothing before `joinedEpoch`.
-10. **Relay.** Default: PR 4 only. Self-hosted, stateless, 64 KiB opaque frames, no BotArk-operated relay. Ship a tiny reference process and the transport hook.
-11. **Approval.** Default: peer-specific confirm. Bots stay off until the owner enables them. Not the Hermes approval list, and not `MobileWorkspaceSnapshot.approvals`.
-12. **First dispatch target.** Which platform adapter should PR 3b call first — one whose account-wide memory can be bypassed or disabled?
-13. **Validation.** Introduce `zod` for envelopes, or keep hand-written checks in the style of `validateMobileRoomCreateInput`?
-14. **Port.** Which default listen port, other than mobile sync’s `19472`?
-15. **Roster cap.** Is 16 participants, including bots, the right PR 3a limit?
+1. **First dispatch target.** Which adapter should PR 3b call first — one whose account-wide memory can be turned off?
+2. **Port.** Which listen port, other than mobile sync’s `19472`?
+3. **Roster cap.** Is 16 participants, including bots, right for PR 3a?
