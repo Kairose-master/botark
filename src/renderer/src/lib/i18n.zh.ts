@@ -915,5 +915,16 @@ export const ZH: Record<string, string> = {
   "Forward message": "转发消息",
   "Forwarded message": "转发的消息",
   "Write a room message": "写一条房间消息",
-  "Untrusted room message": "不可信的房间消息"
+  "Untrusted room message": "不可信的房间消息",
+  "{0}'s {1}": "{0}的{1}",
+  "{count} participants": "{count} 位参与者",
+  "My bots in this room": "我在这个房间的机器人",
+  "No local bots yet": "还没有本地机器人",
+  "Add bot to room": "把机器人加入房间",
+  "Remove bot from room": "把机器人移出房间",
+  "Mention only": "仅在被提及时",
+  "Participate in all messages": "参与所有消息",
+  "Bot reply mode": "机器人回复方式",
+  "BOT": "机器人",
+  "Mention someone": "提及某人"
 }

@@ -1,7 +1,8 @@
-import type { PeerRoomView, PeerSyncPeerView } from '@shared/peerSync'
+import { OWNER_BOT_LABEL, type PeerRoomBotDraft, type PeerRoomBotMode, type PeerRoomView, type PeerSyncPeerView } from '@shared/peerSync'
 import { useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import { useT } from '@/lib/i18n'
+import { useBotStore } from '@/store/botStore'
 
 function trustLabel(tr: (text: string) => string, trust: 'direct' | 'via_admin'): string {
   return trust === 'direct' ? tr('Direct verified') : tr('Verified via admin')
@@ -19,7 +20,8 @@ export function PeerRoomDialog({
   onKick,
   onLeave,
   onMute,
-  onArchive
+  onArchive,
+  onSetBots
 }: {
   mode: 'create' | 'manage'
   room: PeerRoomView | null
@@ -33,6 +35,7 @@ export function PeerRoomDialog({
   onLeave: () => void
   onMute: (enabled: boolean) => void
   onArchive: (enabled: boolean) => void
+  onSetBots?: (bots: PeerRoomBotDraft[]) => void
 }) {
   const tr = useT()
   const [name, setName] = useState(room?.name ?? '')
@@ -129,6 +132,9 @@ export function PeerRoomDialog({
                 ))}
               </ul>
             )}
+            {onSetBots && (
+              <MyRoomBots room={room} busy={busy} onSetBots={onSetBots} />
+            )}
             <div className="mt-3 flex flex-wrap gap-2">
               <Button size="sm" variant="secondary" disabled={busy} onClick={() => onMute(!room.muted)}>
                 {room.muted ? tr('Unmute room') : tr('Mute room')}
@@ -155,6 +161,91 @@ export function PeerRoomDialog({
           )}
         </div>
       </div>
+    </div>
+  )
+}
+
+function shareableAvatar(avatar?: string): string | undefined {
+  if (!avatar || !avatar.startsWith('https://') || avatar.length > 2048) return undefined
+  return avatar
+}
+
+function MyRoomBots({
+  room,
+  busy,
+  onSetBots
+}: {
+  room: PeerRoomView
+  busy: boolean
+  onSetBots: (bots: PeerRoomBotDraft[]) => void
+}) {
+  const tr = useT()
+  const bots = useBotStore((state) => state.bots)
+  const owner = room.members.find((member) => member.self)?.displayName ?? ''
+  const attached = new Map(room.bots.filter((bot) => bot.self).map((bot) => [bot.botId, bot.mode]))
+  const publish = (next: Map<string, PeerRoomBotMode>) => {
+    onSetBots(bots.filter((bot) => next.has(bot.id)).map((bot) => {
+      const draft: PeerRoomBotDraft = {
+        botId: bot.id,
+        botName: bot.name,
+        platform: bot.platformId,
+        mode: next.get(bot.id) ?? 'mention'
+      }
+      const avatar = shareableAvatar(bot.avatar)
+      if (avatar) draft.avatar = avatar
+      return draft
+    }))
+  }
+  return (
+    <div className="mt-4">
+      <p className="text-[12px] text-ink-muted">{tr('My bots in this room')}</p>
+      {bots.length === 0 && <p className="mt-2 text-[13px] text-ink-secondary">{tr('No local bots yet')}</p>}
+      <ul className="mt-2 flex flex-col gap-2">
+        {bots.map((bot) => {
+          const mode = attached.get(bot.id)
+          const label = tr(OWNER_BOT_LABEL, { 0: owner, 1: bot.name })
+          return (
+            <li key={bot.id} className="rounded-lg border border-line px-2 py-2">
+              <div className="flex items-center gap-2">
+                <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{label}</span>
+                <button
+                  type="button"
+                  className="text-[12px] text-ink-secondary"
+                  disabled={busy}
+                  aria-pressed={mode !== undefined}
+                  onClick={() => {
+                    const next = new Map(attached)
+                    if (next.has(bot.id)) next.delete(bot.id)
+                    else next.set(bot.id, 'mention')
+                    publish(next)
+                  }}
+                >
+                  {mode ? tr('Remove bot from room') : tr('Add bot to room')}
+                </button>
+              </div>
+              {mode && (
+                <label className="mt-2 flex items-center gap-2 text-[12px] text-ink-secondary">
+                  <span className="sr-only">{tr('Bot reply mode')}</span>
+                  <select
+                    aria-label={tr('Bot reply mode')}
+                    value={mode}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const next = new Map(attached)
+                      next.set(bot.id, event.target.value === 'all' ? 'all' : 'mention')
+                      publish(next)
+                    }}
+                    className="rounded-lg border border-line bg-main px-2 py-1 text-[12px] text-ink"
+                  >
+                    <option value="mention">{tr('Mention only')}</option>
+                    <option value="all">{tr('Participate in all messages')}</option>
+                  </select>
+                </label>
+              )}
+            </li>
+          )
+        })}
+      </ul>
     </div>
   )
 }

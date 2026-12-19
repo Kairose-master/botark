@@ -2,14 +2,20 @@
  * Desktop-only PeerSync IPC. Webview frames are rejected. Payloads are DTOs:
  * the renderer never receives identity seeds or Noise session keys.
  */
+import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { app, BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import {
   PEER_DM_TEXT_MAX,
+  PEER_ROOM_BOTS_PER_OWNER_MAX,
+  PEER_ROOM_MEMBER_MAX,
   PEER_ROOM_TEXT_MAX,
   PEER_SYNC_CHANNELS,
   type PeerDmChanged,
   type PeerReadReceiptsInput,
+  type PeerRoomBotDraft,
+  type PeerRoomBotMode,
+  type PeerRoomBotTurn,
   type PeerRoomChanged,
   type PeerRoomFlagInput,
   type PeerSyncInviteInput,
@@ -24,10 +30,14 @@ import { PeerSyncService } from './service'
 const PEER_ID = /^[A-Z2-7]{26}$/
 const ROOM_ID = PEER_ID
 
+const BOT_ID = /^[A-Za-z0-9_.:-]{1,80}$/
+const PLATFORM = /^[a-z0-9-]{1,32}$/
+
 let registered = false
 let service: PeerSyncService | null = null
 let getWindow: () => BrowserWindow | null = () => null
 let overrides: { hosts?: string[]; port?: number } = {}
+const botTurns = new Map<string, (text: string | null) => void>()
 
 function vault(): IdentityVault {
   return {
@@ -48,7 +58,8 @@ function ensureService(): PeerSyncService {
       port: overrides.port,
       onState: (state) => broadcast(state),
       onDm: (peerId) => broadcastDm(peerId),
-      onRoom: (roomId) => broadcastRoom(roomId)
+      onRoom: (roomId) => broadcastRoom(roomId),
+      runLocalBot: (turn) => askRendererBot(turn)
     })
   }
   return service
@@ -163,7 +174,7 @@ function parseRoomName(input: unknown): string {
 function parseCreateRoom(input: unknown): { name: string; peerIds: string[] } {
   const name = parseRoomName(input)
   const peerIds = (input as { peerIds?: unknown }).peerIds
-  if (!Array.isArray(peerIds) || peerIds.length > 15) throw new TypeError('peerIds is invalid')
+  if (!Array.isArray(peerIds) || peerIds.length >= PEER_ROOM_MEMBER_MAX) throw new TypeError('peerIds is invalid')
   if (!peerIds.every((id) => typeof id === 'string' && PEER_ID.test(id))) throw new TypeError('peerIds is invalid')
   return { name, peerIds }
 }
@@ -392,6 +403,100 @@ export function registerPeerSyncIpc(
     await current.markRoomRead(roomId)
     return { ok: true as const }
   })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.setRoomBots, async (event, input: unknown) => {
+    assertDesktopSender(event)
+    const parsed = parseSetBots(input)
+    const current = ensureService()
+    await current.ensureLoaded()
+    return current.setRoomBots(parsed.roomId, parsed.bots)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.roomBotResult, async (event, input: unknown) => {
+    assertDesktopSender(event)
+    const parsed = parseBotResult(input)
+    const resolve = botTurns.get(parsed.requestId)
+    if (!resolve) return { ok: true as const }
+    botTurns.delete(parsed.requestId)
+    resolve(parsed.text)
+    return { ok: true as const }
+  })
+}
+
+function askRendererBot(turn: {
+  roomId: string
+  botId: string
+  botName: string
+  platform: string
+  ownerName: string
+  causedById: string
+  prompt: string
+}): Promise<string | null> {
+  const requestId = randomBytes(16).toString('hex')
+  const win = getWindow()
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (!botTurns.has(requestId)) return
+      botTurns.delete(requestId)
+      resolve(null)
+    }, 90_000)
+    timer.unref?.()
+    botTurns.set(requestId, (text) => {
+      clearTimeout(timer)
+      resolve(text)
+    })
+    const payload: PeerRoomBotTurn = { requestId, ...turn }
+    try {
+      win.webContents.send(PEER_SYNC_CHANNELS.roomBotTurn, payload)
+    } catch {
+      clearTimeout(timer)
+      botTurns.delete(requestId)
+      resolve(null)
+    }
+  })
+}
+
+function parseSetBots(input: unknown): { roomId: string; bots: PeerRoomBotDraft[] } {
+  const roomId = parseRoomId(input)
+  const bots = (input as { bots?: unknown }).bots
+  if (!Array.isArray(bots) || bots.length > PEER_ROOM_BOTS_PER_OWNER_MAX) throw new TypeError('bots is invalid')
+  const parsed: PeerRoomBotDraft[] = []
+  for (const item of bots) {
+    if (!item || typeof item !== 'object') throw new TypeError('bots is invalid')
+    const rec = item as Record<string, unknown>
+    if (typeof rec.botId !== 'string' || !BOT_ID.test(rec.botId)) throw new TypeError('botId is invalid')
+    if (typeof rec.botName !== 'string' || rec.botName.trim().length < 1 || rec.botName.length > 64) {
+      throw new TypeError('botName is invalid')
+    }
+    if (typeof rec.platform !== 'string' || !PLATFORM.test(rec.platform)) throw new TypeError('platform is invalid')
+    if (rec.mode !== 'mention' && rec.mode !== 'all') throw new TypeError('mode is invalid')
+    const draft: PeerRoomBotDraft = {
+      botId: rec.botId,
+      botName: rec.botName.trim(),
+      platform: rec.platform,
+      mode: rec.mode as PeerRoomBotMode
+    }
+    if (rec.avatar !== undefined) {
+      if (typeof rec.avatar !== 'string' || rec.avatar.length < 1 || rec.avatar.length > 2048) {
+        throw new TypeError('avatar is invalid')
+      }
+      draft.avatar = rec.avatar
+    }
+    parsed.push(draft)
+  }
+  return { roomId, bots: parsed }
+}
+
+function parseBotResult(input: unknown): { requestId: string; text: string | null } {
+  if (!input || typeof input !== 'object') throw new TypeError('Bot result required')
+  const rec = input as { requestId?: unknown; text?: unknown }
+  if (typeof rec.requestId !== 'string' || !/^[a-f0-9]{32}$/.test(rec.requestId)) {
+    throw new TypeError('requestId is invalid')
+  }
+  if (rec.text === null) return { requestId: rec.requestId, text: null }
+  if (typeof rec.text !== 'string' || rec.text.length > PEER_ROOM_TEXT_MAX) throw new TypeError('text is invalid')
+  return { requestId: rec.requestId, text: rec.text }
 }
 
 export async function stopPeerSync(): Promise<void> {

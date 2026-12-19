@@ -2495,5 +2495,16 @@ export const KO: Record<string, string> = {
   "Forward message": "메시지 전달",
   "Forwarded message": "전달된 메시지",
   "Write a room message": "대화방에 메시지 쓰기",
-  "Untrusted room message": "신뢰할 수 없는 대화방 메시지"
+  "Untrusted room message": "신뢰할 수 없는 대화방 메시지",
+  "{0}'s {1}": "{0}의 {1}",
+  "{count} participants": "참여자 {count}명",
+  "My bots in this room": "이 대화방의 내 봇",
+  "No local bots yet": "아직 로컬 봇이 없어요",
+  "Add bot to room": "대화방에 봇 넣기",
+  "Remove bot from room": "대화방에서 봇 빼기",
+  "Mention only": "멘션할 때만",
+  "Participate in all messages": "모든 메시지에 참여",
+  "Bot reply mode": "봇 응답 방식",
+  "BOT": "봇",
+  "Mention someone": "누군가 멘션"
 }

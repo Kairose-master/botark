@@ -66,11 +66,11 @@ describe('room rosters', () => {
     expect(assessRoster([first, second], { ...forged, epoch: 2 }, bea.peerId, direct)).toMatchObject({ action: 'reject', reason: 'sig' })
   })
 
-  it('rejects a 17th participant and transfers admin to the next member', async () => {
+  it('accepts more than 16 participants and transfers admin to the next member', async () => {
     const people = await Promise.all(Array.from({ length: 17 }, (_, index) => person(`P${index}`)))
     const members = people.map((identity) => asMember(identity, 1))
-    const tooMany = signed(people[0]!, members, 1, null)
-    expect(readRoster(tooMany)).toBeNull()
+    const seventeen = signed(people[0]!, members, 1, null)
+    expect(readRoster(seventeen)?.members).toHaveLength(17)
     const sixteen = signed(people[0]!, members.slice(0, 16), 1, null)
     expect(readRoster(sixteen)?.members).toHaveLength(16)
     expect(successorOf(sixteen.members, people[0]!.peerId)).toBe(people[1]!.peerId)

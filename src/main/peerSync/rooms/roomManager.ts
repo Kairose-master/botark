@@ -1,15 +1,20 @@
 /**
- * Human-only peer rooms. Pairwise Noise sessions carry signed room frames.
- * The admin forwards an unchanged frame to members the author could not reach.
- * Remote text stays tainted until a view DTO copies it out. This module does
- * not read or write collaboration rooms.
+ * Peer rooms shared by humans and each owner's local bots.
+ * Pairwise Noise sessions carry signed room frames. The admin forwards an
+ * unchanged frame to members the author could not reach. Remote text stays
+ * tainted until a view DTO copies it out. Bots run only through `runLocalBot`
+ * on the owning instance. This module does not read or write collaboration rooms.
  */
 import { join } from 'node:path'
 import {
+  PEER_ROOM_BOTS_PER_OWNER_MAX,
   PEER_ROOM_FEATURE,
   PEER_ROOM_MEMBER_MAX,
   PEER_ROOM_TEXT_MAX,
+  formatOwnerBotLabel,
   type PeerEnvelope,
+  type PeerRoomBotDraft,
+  type PeerRoomBotView,
   type PeerRoomMessageView,
   type PeerRoomSummary,
   type PeerRoomView,
@@ -41,7 +46,14 @@ import {
   type RoomRoster
 } from './roster'
 import {
+  planRoomBotTurns,
+  readBotList,
+  type RoomBotCandidate,
+  type RoomTranscriptLine
+} from './roomBots'
+import {
   RoomStore,
+  type RoomBotRecord,
   type RoomDisk,
   type RoomForwardRecord,
   type RoomMessageRecord,
@@ -71,6 +83,16 @@ export interface RoomManagerDeps {
   featuresOf: (peerId: string) => readonly string[]
   onRoom: (roomId: string) => void
   onFault?: (roomId: string, reason: string) => void
+  /** Runs one local bot. Credentials stay inside this callback. */
+  runLocalBot?: (turn: {
+    roomId: string
+    botId: string
+    botName: string
+    platform: string
+    ownerName: string
+    causedById: string
+    prompt: string
+  }) => Promise<string | null>
 }
 
 export class RoomManager {
@@ -99,7 +121,7 @@ export class RoomManager {
         throw new PeerSyncError('Invite a paired peer', 'denied')
       }
       if (unique.length + 1 > PEER_ROOM_MEMBER_MAX) {
-        throw new PeerSyncError('A room can hold 16 participants', 'room')
+        throw new PeerSyncError('That room is too large to sync', 'room')
       }
       const members: RoomMember[] = [member(self.peerId, self.document, 1)]
       for (const peerId of unique) {
@@ -142,7 +164,7 @@ export class RoomManager {
         throw new PeerSyncError('That peer is already in the room', 'room')
       }
       if (tip.members.length + 1 > PEER_ROOM_MEMBER_MAX) {
-        throw new PeerSyncError('A room can hold 16 participants', 'room')
+        throw new PeerSyncError('That room is too large to sync', 'room')
       }
       const doc = this.docFor(peerId)
       if (!doc) throw new PeerSyncError('Invite a paired peer', 'denied')
@@ -270,7 +292,38 @@ export class RoomManager {
       this.remember(disk, envelope.id)
       this.persist(disk)
       this.deps.onRoom(roomId)
+      this.scheduleDispatch(roomId, record.id)
       return this.messageView(disk, record)
+    })
+  }
+
+  setBots(roomId: string, drafts: readonly PeerRoomBotDraft[]): Promise<PeerRoomView> {
+    return this.enqueue(async () => {
+      const self = this.requireSelf()
+      const disk = this.disk(roomId)
+      const tip = tipOf(disk)
+      if (disk.meta.left || !tip.members.some((item) => item.peerId === self.peerId)) {
+        throw new PeerSyncError('You are not in that room', 'room')
+      }
+      if (drafts.length > PEER_ROOM_BOTS_PER_OWNER_MAX) {
+        throw new PeerSyncError('That room is too large to sync', 'room')
+      }
+      const bots = readBotList(drafts.map((draft) => ({
+        ownerPeerId: self.peerId,
+        ownerName: self.document.displayName,
+        botId: draft.botId,
+        botName: draft.botName,
+        platform: draft.platform,
+        avatar: draft.avatar,
+        mode: draft.mode
+      })), self.peerId)
+      if (!bots) throw new PeerSyncError('Bot roster was rejected', 'room')
+      disk.bots = [
+        ...disk.bots.filter((item) => item.ownerPeerId !== self.peerId),
+        ...bots.map((bot) => ({ ...bot, lamport: disk.meta.lamport }))
+      ]
+      await this.publishBots(disk, bots)
+      return this.view(disk)
     })
   }
 
@@ -359,6 +412,8 @@ export class RoomManager {
     if (env.type === 'room.roster') await this.applyRoster(transportPeer, env)
     else if (env.type === 'room.sync') await this.applySync(transportPeer, env)
     else if (env.type === 'room.msg') await this.applyMessage(transportPeer, env, tainted)
+    else if (env.type === 'room.bot_message') await this.applyBotMessage(transportPeer, env, tainted)
+    else if (env.type === 'room.bots_update') await this.applyBots(transportPeer, env)
     else if (env.type === 'room.leave') await this.applyLeave(transportPeer, env)
     else if (env.type === 'room.propose') await this.applyPropose(transportPeer, env)
   }
@@ -438,6 +493,7 @@ export class RoomManager {
     const mine = roster.members.find((item) => item.peerId === self.peerId)
     disk.meta.joinedEpoch = mine?.joinedEpoch ?? disk.meta.joinedEpoch
     disk.meta.left = !mine
+    this.pruneBots(disk, roster)
     this.bump(disk, env.lamport ?? 0)
     this.remember(disk, env.id)
     this.persist(disk)
@@ -448,6 +504,7 @@ export class RoomManager {
       for (const peerId of missing) await this.deps.send(peerId, env)
     }
     this.deps.onRoom(roster.room)
+    await this.republishOwnBots(disk)
   }
 
   private authorOk(chain: RoomRoster[], roster: RoomRoster, env: PeerEnvelope): boolean {
@@ -546,6 +603,158 @@ export class RoomManager {
         .filter((id) => id !== self.peerId && id !== env.from && id !== transportPeer && !directTo.includes(id) && this.canSend(id))
       for (const peerId of missing) await this.deps.send(peerId, env)
     }
+    this.deps.onRoom(env.room)
+    this.scheduleDispatch(env.room, record.id)
+  }
+
+  private async applyBotMessage(transportPeer: string, env: PeerEnvelope, tainted: TaintedPeerEnvelope): Promise<void> {
+    if (!env.room || env.epoch === undefined || env.lamport === undefined || !env.sig) return
+    const disk = this.cache.get(env.room) ?? (this.ids().includes(env.room) ? this.disk(env.room) : null)
+    if (!disk || disk.rosters.length === 0) {
+      this.fault(env.room, 'history')
+      return
+    }
+    const tip = tipOf(disk)
+    if (env.epoch < disk.meta.joinedEpoch) {
+      this.fault(env.room, 'history')
+      return
+    }
+    if (env.epoch > tip.epoch) {
+      await this.requestSync(disk, tip.admin)
+      this.fault(env.room, 'gap')
+      return
+    }
+    const roster = disk.rosters.find((item) => item.epoch === env.epoch) ?? tip
+    if (transportPeer !== env.from && transportPeer !== tip.admin && transportPeer !== roster.admin) {
+      this.fault(env.room, 'forward')
+      return
+    }
+    const author = tip.members.find((item) => item.peerId === env.from)
+    const self = this.requireSelf()
+    const mine = tip.members.find((item) => item.peerId === self.peerId)
+    if (!author || !mine || mine.joinedEpoch > env.epoch) {
+      this.fault(env.room, 'member')
+      return
+    }
+    const text = tainted.text ? unwrapTaintedText(tainted.text) : ''
+    const ownerPeerId = env.body.ownerPeerId
+    const botId = env.body.botId
+    const botName = env.body.botName
+    const botPlatform = env.body.botPlatform
+    const ownerName = env.body.ownerName
+    if (
+      ownerPeerId !== env.from
+      || typeof botId !== 'string'
+      || typeof botName !== 'string'
+      || typeof botPlatform !== 'string'
+      || ownerName !== author.identityDoc.displayName
+      || !text
+      || !verifyRoomAuthor({
+        roomId: env.room,
+        epoch: env.epoch,
+        lamport: env.lamport,
+        from: env.from,
+        id: env.id,
+        body: env.body,
+        sig: env.sig,
+        idPub: decodePub(author.identityDoc.idPub)
+      })
+    ) {
+      this.fault(env.room, 'sig')
+      return
+    }
+    const advertised = disk.bots.find((item) => item.ownerPeerId === env.from && item.botId === botId)
+    if (!advertised || advertised.botName !== botName || advertised.platform !== botPlatform) {
+      this.fault(env.room, 'member')
+      return
+    }
+    if (this.known(disk, env.id)) return
+    this.bump(disk, env.lamport)
+    const record: RoomMessageRecord = {
+      id: env.id,
+      epoch: env.epoch,
+      lamport: env.lamport,
+      from: env.from,
+      text,
+      ts: env.ts,
+      receivedAt: this.deps.now(),
+      origin: 'remote_peer',
+      tainted: true,
+      trust: this.trustOf(env.from),
+      status: 'sent',
+      kind: 'bot',
+      botId,
+      botName,
+      botPlatform,
+      ownerName: author.identityDoc.displayName
+    }
+    if (typeof env.body.replyToId === 'string') record.replyTo = env.body.replyToId
+    disk.messages.push(record)
+    this.remember(disk, env.id)
+    this.persist(disk)
+    if (tip.admin === self.peerId) await this.forwardMissing(disk, env, transportPeer)
+    this.deps.onRoom(env.room)
+    this.scheduleDispatch(env.room, record.id)
+  }
+
+  private async applyBots(transportPeer: string, env: PeerEnvelope): Promise<void> {
+    if (!env.room || env.epoch === undefined || env.lamport === undefined || !env.sig) return
+    const disk = this.cache.get(env.room) ?? (this.ids().includes(env.room) ? this.disk(env.room) : null)
+    if (!disk || disk.rosters.length === 0) {
+      this.fault(env.room, 'history')
+      return
+    }
+    const tip = tipOf(disk)
+    if (env.epoch < disk.meta.joinedEpoch) {
+      this.fault(env.room, 'history')
+      return
+    }
+    if (env.epoch > tip.epoch) {
+      await this.requestSync(disk, tip.admin)
+      this.fault(env.room, 'gap')
+      return
+    }
+    if (transportPeer !== env.from && transportPeer !== tip.admin) {
+      this.fault(env.room, 'forward')
+      return
+    }
+    const author = tip.members.find((item) => item.peerId === env.from)
+    const self = this.requireSelf()
+    if (!author || !tip.members.some((item) => item.peerId === self.peerId)) {
+      this.fault(env.room, 'member')
+      return
+    }
+    const bots = readBotList(env.body.bots, env.from)
+    if (
+      !bots
+      || env.body.ownerPeerId !== env.from
+      || bots.some((bot) => bot.ownerName !== author.identityDoc.displayName)
+      || !verifyRoomAuthor({
+        roomId: env.room,
+        epoch: env.epoch,
+        lamport: env.lamport,
+        from: env.from,
+        id: env.id,
+        body: env.body,
+        sig: env.sig,
+        idPub: decodePub(author.identityDoc.idPub)
+      })
+    ) {
+      this.fault(env.room, 'sig')
+      return
+    }
+    if (this.known(disk, env.id)) return
+    const held = disk.bots.find((item) => item.ownerPeerId === env.from)?.lamport ?? -1
+    this.remember(disk, env.id)
+    this.bump(disk, env.lamport)
+    if (env.lamport > held) {
+      disk.bots = [
+        ...disk.bots.filter((item) => item.ownerPeerId !== env.from),
+        ...bots.map((bot) => ({ ...bot, lamport: env.lamport ?? 0 }))
+      ]
+    }
+    this.persist(disk)
+    if (tip.admin === self.peerId) await this.forwardMissing(disk, env, transportPeer)
     this.deps.onRoom(env.room)
   }
 
@@ -679,6 +888,7 @@ export class RoomManager {
     const mine = roster.members.find((item) => item.peerId === self.peerId)
     disk.meta.joinedEpoch = mine?.joinedEpoch ?? disk.meta.joinedEpoch
     disk.meta.left = !mine
+    this.pruneBots(disk, roster)
     this.persist(disk)
     this.deps.onRoom(roster.room)
   }
@@ -760,6 +970,7 @@ export class RoomManager {
       ...extra.filter((id) => id !== self.peerId && this.canSend(id))
     ])]
     await this.sendRoster(disk, roster, targets)
+    await this.republishOwnBots(disk)
   }
 
   private async sendRoster(disk: RoomDisk, roster: RoomRoster, targets: string[]): Promise<void> {
@@ -828,7 +1039,182 @@ export class RoomManager {
     }, (message) => self.sign(message))
     if (!readRoster(roster)) throw new PeerSyncError('Roster was rejected', 'room')
     disk.rosters.push(roster)
+    this.pruneBots(disk, roster)
     return roster
+  }
+
+  private async republishOwnBots(disk: RoomDisk): Promise<void> {
+    const self = this.deps.self()
+    if (!self || disk.meta.left) return
+    const mine = disk.bots.filter((item) => item.ownerPeerId === self.peerId)
+    if (mine.length === 0) return
+    await this.publishBots(disk, mine)
+  }
+
+  private async publishBots(disk: RoomDisk, bots: readonly RoomBotCandidate[]): Promise<void> {
+    const self = this.requireSelf()
+    const tip = tipOf(disk)
+    const targets = this.reachable(tip, self.peerId)
+    const body = {
+      ownerPeerId: self.peerId,
+      bots: bots.map((bot) => {
+        const wire: Record<string, unknown> = {
+          ownerPeerId: bot.ownerPeerId,
+          ownerName: self.document.displayName,
+          botId: bot.botId,
+          botName: bot.botName,
+          platform: bot.platform,
+          mode: bot.mode
+        }
+        if (bot.avatar) wire.avatar = bot.avatar
+        return wire
+      }),
+      directTo: targets
+    }
+    const envelope = this.sign(disk, 'room.bots_update', tip.epoch, body)
+    await this.fan(targets, envelope)
+    const lamport = envelope.lamport ?? disk.meta.lamport
+    if (lamport === undefined) return
+    const published = bots.map((bot) => ({ ...bot, ownerName: self.document.displayName, lamport }))
+    disk.bots = [
+      ...disk.bots.filter((item) => item.ownerPeerId !== self.peerId),
+      ...published
+    ]
+    this.remember(disk, envelope.id)
+    this.persist(disk)
+    this.deps.onRoom(tip.room)
+  }
+
+  private scheduleDispatch(roomId: string, messageId: string): void {
+    if (!this.deps.runLocalBot) return
+    const queued = this.enqueue(() => this.planDispatch(roomId, messageId))
+    void queued.then(async (turns) => {
+      const runner = this.deps.runLocalBot
+      if (!runner || !turns) return
+      for (const turn of turns) {
+        let text: string | null = null
+        try {
+          text = await runner(turn)
+        } catch {
+          text = null
+        }
+        if (!text || text.trim().length < 1) continue
+        const clipped = text.length > PEER_ROOM_TEXT_MAX ? text.slice(0, PEER_ROOM_TEXT_MAX) : text
+        await this.enqueue(() => this.emitBotMessage(turn, clipped))
+      }
+    })
+  }
+
+  private planDispatch(roomId: string, messageId: string) {
+    if (!this.deps.runLocalBot) return null
+    if (!this.cache.has(roomId) && !this.ids().includes(roomId)) return null
+    const disk = this.disk(roomId)
+    const self = this.deps.self()
+    if (!self || disk.meta.left) return null
+    const sorted = [...disk.messages].sort(compareRoomMessages)
+    const lines = sorted.map((item) => this.transcriptLine(disk, item))
+    const trigger = lines.find((item) => item.id === messageId)
+    if (!trigger) return null
+    return planRoomBotTurns({
+      selfPeerId: self.peerId,
+      trigger,
+      transcript: lines,
+      bots: disk.bots
+    }).map((item) => ({
+      roomId,
+      botId: item.bot.botId,
+      botName: item.bot.botName,
+      platform: item.bot.platform,
+      ownerName: item.bot.ownerName,
+      causedById: messageId,
+      prompt: item.prompt
+    }))
+  }
+
+  private async emitBotMessage(turn: {
+    roomId: string
+    botId: string
+    botName: string
+    platform: string
+    ownerName: string
+    causedById: string
+    prompt: string
+  }, text: string): Promise<void> {
+    const self = this.requireSelf()
+    const disk = this.cache.get(turn.roomId) ?? (this.ids().includes(turn.roomId) ? this.disk(turn.roomId) : null)
+    if (!disk) return
+    const tip = tipOf(disk)
+    if (disk.meta.left || !tip.members.some((item) => item.peerId === self.peerId)) return
+    const advertised = disk.bots.find((item) => item.ownerPeerId === self.peerId && item.botId === turn.botId)
+    if (!advertised || advertised.botName !== turn.botName) return
+    const targets = this.reachable(tip, self.peerId)
+    const body: Record<string, unknown> = {
+      ownerPeerId: self.peerId,
+      ownerName: self.document.displayName,
+      botId: advertised.botId,
+      botName: advertised.botName,
+      botPlatform: advertised.platform,
+      text,
+      replyToId: turn.causedById,
+      directTo: targets
+    }
+    if (advertised.avatar) body.avatar = advertised.avatar
+    const envelope = this.sign(disk, 'room.bot_message', tip.epoch, body)
+    const ok = await this.fan(targets, envelope)
+    const record: RoomMessageRecord = {
+      id: envelope.id,
+      epoch: tip.epoch,
+      lamport: envelope.lamport ?? disk.meta.lamport,
+      from: self.peerId,
+      text,
+      ts: envelope.ts,
+      receivedAt: envelope.ts,
+      replyTo: turn.causedById,
+      origin: 'local_user',
+      tainted: false,
+      trust: 'direct',
+      status: ok ? 'sent' : 'failed',
+      kind: 'bot',
+      botId: advertised.botId,
+      botName: advertised.botName,
+      botPlatform: advertised.platform,
+      ownerName: self.document.displayName
+    }
+    disk.messages.push(record)
+    this.remember(disk, envelope.id)
+    this.persist(disk)
+    this.deps.onRoom(turn.roomId)
+    this.scheduleDispatch(turn.roomId, record.id)
+  }
+
+  private async forwardMissing(disk: RoomDisk, env: PeerEnvelope, transportPeer: string): Promise<void> {
+    const self = this.requireSelf()
+    const tip = tipOf(disk)
+    if (tip.admin !== self.peerId || env.epoch === undefined) return
+    const directTo = Array.isArray(env.body.directTo) ? env.body.directTo.filter((id): id is string => typeof id === 'string') : []
+    const missing = tip.members
+      .map((item) => item.peerId)
+      .filter((id) => id !== self.peerId && id !== env.from && id !== transportPeer && !directTo.includes(id) && this.canSend(id))
+    for (const peerId of missing) await this.deps.send(peerId, env)
+  }
+
+  private pruneBots(disk: RoomDisk, roster: RoomRoster): void {
+    const members = new Set(roster.members.map((item) => item.peerId))
+    disk.bots = disk.bots.filter((bot) => members.has(bot.ownerPeerId))
+  }
+
+  private transcriptLine(disk: RoomDisk, record: RoomMessageRecord): RoomTranscriptLine {
+    const kind = record.kind === 'bot' ? 'bot' : 'human'
+    const owner = record.ownerName ?? this.nameOf(disk, record.from)
+    return {
+      id: record.id,
+      from: record.from,
+      kind,
+      botId: record.botId,
+      text: record.text,
+      label: kind === 'bot' && record.botName ? formatOwnerBotLabel(owner, record.botName) : this.nameOf(disk, record.from),
+      replyTo: record.replyTo
+    }
   }
 
   private async fan(targets: readonly string[], envelope: PeerEnvelope): Promise<boolean> {
@@ -945,6 +1331,7 @@ export class RoomManager {
       name: tip.name,
       epoch: tip.epoch,
       memberCount: tip.members.length,
+      botCount: disk.bots.length,
       muted: disk.meta.muted,
       archived: disk.meta.archived,
       left: disk.meta.left,
@@ -971,6 +1358,7 @@ export class RoomManager {
         self: item.peerId === self.peerId,
         trust: this.trustOf(item.peerId)
       })),
+      bots: disk.bots.map((item) => this.botView(item, self.peerId)),
       messages,
       proposals: disk.meta.proposals.map((item) => ({
         id: item.id,
@@ -1001,7 +1389,15 @@ export class RoomManager {
       tainted: record.origin === 'remote_peer' ? true : record.tainted,
       trust: record.trust,
       mine: record.from === self,
-      status: record.status
+      status: record.status,
+      kind: record.kind === 'bot' ? 'bot' : 'human'
+    }
+    if (record.kind === 'bot') {
+      view.botId = record.botId
+      view.botName = record.botName
+      view.botPlatform = record.botPlatform
+      view.ownerName = record.ownerName ?? this.nameOf(disk, record.from)
+      if (view.ownerName && view.botName) view.senderName = formatOwnerBotLabel(view.ownerName, view.botName)
     }
     if (record.replyTo) view.replyTo = record.replyTo
     if (record.forwardedFrom) {
@@ -1014,6 +1410,20 @@ export class RoomManager {
         text: record.forwardedFrom.text
       }
     }
+    return view
+  }
+
+  private botView(bot: RoomBotRecord, selfId: string): PeerRoomBotView {
+    const view: PeerRoomBotView = {
+      ownerPeerId: bot.ownerPeerId,
+      ownerName: bot.ownerName,
+      botId: bot.botId,
+      botName: bot.botName,
+      platform: bot.platform,
+      mode: bot.mode,
+      self: bot.ownerPeerId === selfId
+    }
+    if (bot.avatar) view.avatar = bot.avatar
     return view
   }
 
@@ -1067,6 +1477,7 @@ function blank(roster: RoomRoster, empty = false): RoomDisk {
   return {
     rosters: empty ? [] : [roster],
     messages: [],
+    bots: [],
     meta: {
       lamport: 0,
       muted: false,

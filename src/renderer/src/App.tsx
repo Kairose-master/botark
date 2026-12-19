@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import { adapterRegistry } from '@adapters/registry'
 import { ChatArea } from '@/components/chat/ChatArea'
 import { PeerDmView } from '@/components/peers/PeerDmView'
+import { PeerRoomBotHost } from '@/components/peers/PeerRoomBotHost'
 import { PeerRoomView } from '@/components/peers/PeerRoomView'
 import { AppShell } from '@/components/layout/AppShell'
 import { hasSeenOnboarding } from '@/components/onboarding/onboardingState'
@@ -245,6 +246,7 @@ export default function App() {
 
   return (
     <>
+      <PeerRoomBotHost />
       <div className="relative isolate h-full">
         <UpdateBanner />
         <AppShell

@@ -3,6 +3,7 @@
  * `forwardedFrom.tainted` is forced true: the sender cannot clear it.
  */
 import { PEER_ROOM_MEMBER_MAX, PEER_ROOM_TEXT_MAX } from '@shared/peerSync'
+import { readBotList } from './roomBots'
 import { readRoster, type RoomRoster } from './roster'
 
 const PEER_ID = /^[A-Z2-7]{26}$/
@@ -71,6 +72,43 @@ export function cleanRoomBody(type: string, body: unknown): Record<string, unkno
     if (rec.successor !== undefined) {
       if (typeof rec.successor !== 'string' || !PEER_ID.test(rec.successor)) return null
       cleaned.successor = rec.successor
+    }
+    return cleaned
+  }
+  if (type === 'room.bots_update') {
+    if (typeof rec.ownerPeerId !== 'string') return null
+    const bots = readBotList(rec.bots, rec.ownerPeerId)
+    if (!bots) return null
+    return { ownerPeerId: rec.ownerPeerId, bots, directTo }
+  }
+  if (type === 'room.bot_message') {
+    if (typeof rec.text !== 'string' || rec.text.length < 1 || rec.text.length > PEER_ROOM_TEXT_MAX) return null
+    if (typeof rec.ownerName !== 'string' || typeof rec.botId !== 'string') return null
+    if (typeof rec.botName !== 'string' || typeof rec.botPlatform !== 'string') return null
+    const sample = readBotList([{
+      ownerPeerId: rec.ownerPeerId,
+      ownerName: rec.ownerName,
+      botId: rec.botId,
+      botName: rec.botName,
+      platform: rec.botPlatform,
+      avatar: rec.avatar,
+      mode: 'mention'
+    }], typeof rec.ownerPeerId === 'string' ? rec.ownerPeerId : '')
+    if (!sample || sample.length !== 1) return null
+    const bot = sample[0]!
+    const cleaned: Record<string, unknown> = {
+      ownerPeerId: bot.ownerPeerId,
+      ownerName: bot.ownerName,
+      botId: bot.botId,
+      botName: bot.botName,
+      botPlatform: bot.platform,
+      text: rec.text,
+      directTo
+    }
+    if (bot.avatar) cleaned.avatar = bot.avatar
+    if (rec.replyToId !== undefined) {
+      if (typeof rec.replyToId !== 'string' || !PEER_ID.test(rec.replyToId)) return null
+      cleaned.replyToId = rec.replyToId
     }
     return cleaned
   }
