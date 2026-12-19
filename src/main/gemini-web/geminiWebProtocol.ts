@@ -1,9 +1,11 @@
 /**
  * Pure protocol layer for Gemini Web (`https://gemini.google.com/`).
  *
- * Speaks BardChatUi's own bootstrap (`WIZ_global_data` + `AF_initDataCallback`)
- * and `batchexecute` RPC transport (`StreamGenerate` / `hNvQHb`, conversation
- * list & management), authenticated with Google first-party cookies + SAPISIDHASH.
+ * Speaks BardChatUi's own bootstrap (`WIZ_global_data`: `SNlM0e` = `at`,
+ * `cfb2h` = `bl`, `FdrFJe` = `f.sid`, + `AF_initDataCallback`), `batchexecute`
+ * RPCs (`MaZiqc`, `hNvQHb`, `MUAZcd`, `GzXR5e`), and the dedicated
+ * `StreamGenerate` endpoint, authenticated with Google first-party cookies
+ * (including host-only `OSID` on `gemini.google.com`) + `at` token.
  *
  * Zero Electron imports so every parser, encoder, and stream accumulator is
  * unit-testable with recorded-shape fixtures.
@@ -21,12 +23,13 @@ export const GEMINI_WEB_ORIGIN = 'https://gemini.google.com'
 export const GEMINI_WEB_APP_PATH = '/app'
 export const GEMINI_WEB_APP_URL = `${GEMINI_WEB_ORIGIN}${GEMINI_WEB_APP_PATH}`
 export const GEMINI_WEB_BATCH_EXECUTE_PATH = '/_/BardChatUi/data/batchexecute'
+export const GEMINI_WEB_STREAM_GENERATE_PATH = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate'
 
 export const GEMINI_WEB_COOKIE_ORIGINS = [
   'https://accounts.google.com',
   'https://www.google.com',
-  GEMINI_WEB_ORIGIN,
-  'https://content-push.googleapis.com'
+  'https://content-push.googleapis.com',
+  GEMINI_WEB_ORIGIN
 ] as const
 
 const ALLOWED_DOMAINS = [
@@ -40,11 +43,16 @@ const ALLOWED_DOMAINS = [
 ] as const
 
 export const GEMINI_WEB_RPC_IDS = {
-  STREAM_GENERATE: 'hNvQHb',
+  STREAM_GENERATE: 'StreamGenerate',
   LIST_CONVERSATIONS: 'MaZiqc',
-  GET_CONVERSATION: 'khRoWe',
-  RENAME_CONVERSATION: 'z6a0Od',
-  DELETE_CONVERSATION: 'ST9vvd'
+  GET_CONVERSATION: 'hNvQHb',
+  RENAME_CONVERSATION: 'MUAZcd',
+  DELETE_CONVERSATION: 'GzXR5e'
+} as const
+
+export const GEMINI_WEB_BATCH_EXTENSION_HEADERS = {
+  'x-goog-ext-525001261-jspb': '[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null]',
+  'x-goog-ext-73010989-jspb': '[0]'
 } as const
 
 export interface GeminiWebUserProfile {
@@ -60,6 +68,7 @@ export interface GeminiWebBootstrap {
   sessionId?: string
   serverRevision?: string
   outerPath?: string
+  language?: string
   authUser?: string
   profile: GeminiWebUserProfile
   conversations: GeminiWebConversationSummary[]
@@ -158,14 +167,21 @@ export function geminiWebAppUrl(conversationId?: string, authUser?: string, gemI
   const base = authUser && authUser !== '0'
     ? `${GEMINI_WEB_ORIGIN}/u/${encodeURIComponent(authUser)}`
     : GEMINI_WEB_ORIGIN
+  const bareConversationId = conversationId?.trim().replace(/^c_/, '')
   const path = gemId
     ? `/gem/${encodeURIComponent(gemId)}`
-    : conversationId
-      ? `${GEMINI_WEB_APP_PATH}/${encodeURIComponent(conversationId)}`
+    : bareConversationId
+      ? `${GEMINI_WEB_APP_PATH}/${encodeURIComponent(bareConversationId)}`
       : GEMINI_WEB_APP_PATH
   const url = new URL(base + path)
   if (authUser && authUser !== '0') url.searchParams.set('authuser', authUser)
   return url.href
+}
+
+export function geminiWebSourcePath(sourcePath: string | undefined, authUser?: string): string {
+  const clean = sourcePath || GEMINI_WEB_APP_PATH
+  if (!authUser || authUser === '0' || /^\/u\/\d+(?:\/|$)/.test(clean)) return clean
+  return `/u/${encodeURIComponent(authUser)}${clean.startsWith('/') ? clean : `/${clean}`}`
 }
 
 // --- Safe JS literal parser for WIZ_global_data & AF_initDataCallback (no eval) ---
@@ -256,7 +272,7 @@ export function parseJsLiteral(source: string, start = 0): { value: unknown; end
         let key: string
         if (source[i] === '"' || source[i] === "'") key = parseString(source[i]!)
         else {
-          const m = /^[A-Za-z_$][\w$]*/.exec(source.slice(i, i + 128))
+          const m = /^(?:[A-Za-z_$][\w$]*|\d+)/.exec(source.slice(i, i + 128))
           if (!m) throw new Error('Invalid object key in Gemini Web bootstrap')
           key = m[0]
           i += key.length
@@ -282,6 +298,14 @@ export function parseJsLiteral(source: string, start = 0): { value: unknown; end
     if (source.startsWith('null', i)) { i += 4; return null }
     if (source.startsWith('true', i)) { i += 4; return true }
     if (source.startsWith('false', i)) { i += 5; return false }
+    if (source.startsWith('!0', i)) { i += 2; return true }
+    if (source.startsWith('!1', i)) { i += 2; return false }
+    if (source.startsWith('NaN', i)) { i += 3; return null }
+    const hex = /^-?0[xX][0-9a-fA-F]+/.exec(source.slice(i, i + 64))
+    if (hex) {
+      i += hex[0].length
+      return Number(hex[0])
+    }
     const num = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(source.slice(i, i + 64))
     if (num) {
       i += num[0].length
@@ -328,6 +352,26 @@ function parseTimestampMs(raw: unknown): number {
   return 0
 }
 
+function scanBalancedObjectEnd(html: string, openBrace: number): number {
+  let depth = 0
+  let quote = ''
+  let escaped = false
+  const limit = Math.min(html.length, openBrace + MAX_LITERAL_CHARS)
+  for (let i = openBrace; i < limit; i++) {
+    const ch = html[i]!
+    if (quote) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === '"' || ch === "'") quote = ch
+    else if (ch === '{') depth++
+    else if (ch === '}' && --depth === 0) return i + 1
+  }
+  return limit
+}
+
 function extractEmbeddedObject(
   html: string,
   marker: RegExp
@@ -346,7 +390,8 @@ function extractEmbeddedObject(
       raw: html.slice(openBrace, parsed.end)
     }
   } catch {
-    return { raw: html.slice(openBrace, openBrace + 65_536) }
+    // WIZ_global_data is routinely >150 KiB when signed in; never truncate the fallback at 64 KiB.
+    return { raw: html.slice(openBrace, scanBalancedObjectEnd(html, openBrace)) }
   }
 }
 
@@ -377,10 +422,24 @@ export function extractGeminiWebInitData(html: string, limit = 32): Array<{ key?
 }
 
 export function isGeminiWebSignInHtml(html: string, finalUrl?: string): boolean {
-  if (finalUrl && /accounts\.google\.com\/(?:v3\/signin|signin|ServiceLogin|AccountChooser)/i.test(finalUrl)) {
-    return true
+  if (finalUrl) {
+    try {
+      const url = new URL(finalUrl)
+      const host = url.hostname.toLowerCase()
+      if (host === 'accounts.google.com' && /\/(?:v3\/signin|signin|ServiceLogin|AccountChooser|AddSession|InteractiveLogin|CookieMismatch|CheckCookie)\b/i.test(url.pathname)) {
+        return true
+      }
+      if ((host === 'www.google.com' || host === 'google.com') && url.pathname.startsWith('/sorry')) {
+        return true
+      }
+    } catch {
+      /* fall through to body check */
+    }
   }
-  return /accounts\.google\.com\/ServiceLogin|Sign in to continue to Gemini|登录以继续使用 Gemini/i.test(html)
+  // Never match `accounts.google.com/ServiceLogin` links: signed-in Google pages carry them
+  // in the OneBar account switcher ("Add another account"). Only match actual sign-in DOM/flow
+  // markers, since Google's own sign-in page also embeds a WIZ_global_data SNlM0e token.
+  return /GlifWebSignIn|id=["']identifierId["']|<title>\s*(?:Sign in - Google|登录 - Google|登入 - Google)|Sign in to continue to Gemini|登录以继续使用 Gemini/i.test(html)
 }
 
 export function extractGeminiWebBootstrap(html: string, sourceUrl: string = GEMINI_WEB_APP_URL): GeminiWebBootstrap {
@@ -388,20 +447,21 @@ export function extractGeminiWebBootstrap(html: string, sourceUrl: string = GEMI
   const wiz = wizBlock?.value
   const fallbackSource = !wiz && wizBlock && !wizBlock.raw.includes('__proto__') ? wizBlock.raw : ''
   const fallbackField = (field: string) => fallbackSource ? matchJsonStringField(fallbackSource, field) : undefined
+  const wizField = (field: string) => (wiz ? nonEmptyStr(ownField(wiz, field)) : undefined) ?? fallbackField(field)
   const initData = extractGeminiWebInitData(html)
-  const atToken = (wiz ? nonEmptyStr(ownField(wiz, 'SNlM0e')) : undefined) ?? fallbackField('SNlM0e')
-  const buildLabel = (wiz ? nonEmptyStr(ownField(wiz, 'FdrFJe')) : undefined) ?? fallbackField('FdrFJe')
-  const sessionId = wiz
-    ? nonEmptyStr(ownField(wiz, 'qNYULb')) ?? nonEmptyStr(ownField(wiz, 'S06Grb'))
-    : fallbackField('qNYULb')
-  const serverRevision = wiz ? nonEmptyStr(ownField(wiz, 'cfb2h')) : undefined
-  const outerPath = wiz ? nonEmptyStr(ownField(wiz, 'eptZe')) : undefined
-  const rawProfile = wiz ? [ownField(wiz, 'opf0pb'), ownField(wiz, 'oPEP7c'), ownField(wiz, 'SDkWtc')] : []
-  const email = rawProfile.map(nonEmptyStr).find((s): s is string => Boolean(s && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s))) ??
+  const atToken = wizField('SNlM0e')
+  const serverRevision = wizField('cfb2h')
+  const buildLabel = serverRevision
+  const sessionId = wizField('FdrFJe') ?? wizField('qNYULb') ?? wizField('S06Grb')
+  const outerPath = wizField('eptZe')
+  const language = wizField('TuX5cc')
+  const rawProfile = [wizField('oPEP7c'), wizField('opf0pb'), wizField('SDkWtc')]
+  const email = rawProfile.find((s): s is string => Boolean(s && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s))) ??
     extractEmailFromHtml(html)
   const displayName = email ? email.split('@')[0] : undefined
   const planDisplayName = extractPlanDisplayName(html)
-  const signInPage = isGeminiWebSignInHtml(html, sourceUrl)
+  const nonGeminiWizApp = Boolean(outerPath && outerPath !== '/_/BardChatUi/' && !outerPath.startsWith('/_/BardChatUi'))
+  const signInPage = nonGeminiWizApp || isGeminiWebSignInHtml(html, sourceUrl)
   const conversations = parseGeminiWebConversations(initData.map((d) => d.data)).conversations
 
   return {
@@ -411,6 +471,7 @@ export function extractGeminiWebBootstrap(html: string, sourceUrl: string = GEMI
     sessionId,
     serverRevision,
     outerPath,
+    language,
     authUser: geminiWebAuthUserFromUrl(sourceUrl),
     profile: { email, displayName, planDisplayName },
     conversations,
@@ -419,11 +480,13 @@ export function extractGeminiWebBootstrap(html: string, sourceUrl: string = GEMI
 }
 
 function matchJsonStringField(html: string, field: string): string | undefined {
-  const re = new RegExp(`"${field}"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*")`)
+  const re = new RegExp(`(?:"${field}"|'${field}')\\s*:\\s*("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*')`)
   const m = re.exec(html)
   if (!m) return undefined
   try {
-    return nonEmptyStr(JSON.parse(m[1]!))
+    if (m[1]!.startsWith('"')) return nonEmptyStr(JSON.parse(m[1]!))
+    const parsed = parseJsLiteral(m[1]!)
+    return nonEmptyStr(parsed.value)
   } catch {
     return undefined
   }
@@ -445,21 +508,39 @@ function extractPlanDisplayName(html: string): string | undefined {
 
 export function buildGeminiWebBatchexecuteUrl(opts: {
   rpcId: string
-  bootstrap: Pick<GeminiWebBootstrap, 'sessionId' | 'buildLabel' | 'authUser'>
+  bootstrap: Pick<GeminiWebBootstrap, 'sessionId' | 'buildLabel' | 'authUser' | 'language'>
   sourcePath?: string
   authUser?: string
   requestId?: number
 }): string {
-  const url = new URL(GEMINI_WEB_ORIGIN + GEMINI_WEB_BATCH_EXECUTE_PATH)
+  const authUser = opts.authUser ?? opts.bootstrap.authUser
+  const prefix = authUser && authUser !== '0' ? `/u/${encodeURIComponent(authUser)}` : ''
+  const url = new URL(GEMINI_WEB_ORIGIN + prefix + GEMINI_WEB_BATCH_EXECUTE_PATH)
   url.searchParams.set('rpcids', opts.rpcId)
-  url.searchParams.set('source-path', opts.sourcePath || GEMINI_WEB_APP_PATH)
+  url.searchParams.set('source-path', geminiWebSourcePath(opts.sourcePath, authUser))
   if (opts.bootstrap.sessionId) url.searchParams.set('f.sid', opts.bootstrap.sessionId)
   if (opts.bootstrap.buildLabel) url.searchParams.set('bl', opts.bootstrap.buildLabel)
-  url.searchParams.set('hl', 'en')
+  url.searchParams.set('hl', opts.bootstrap.language || 'en')
   if (opts.requestId !== undefined) url.searchParams.set('_reqid', String(Math.max(100000, Math.floor(opts.requestId))))
   url.searchParams.set('rt', 'c')
+  if (authUser && authUser !== '0') url.searchParams.set('authuser', authUser)
+  return url.href
+}
+
+export function buildGeminiWebStreamGenerateUrl(opts: {
+  bootstrap: Pick<GeminiWebBootstrap, 'sessionId' | 'buildLabel' | 'authUser' | 'language'>
+  authUser?: string
+  requestId?: number
+}): string {
   const authUser = opts.authUser ?? opts.bootstrap.authUser
-  if (authUser) url.searchParams.set('authuser', authUser)
+  const prefix = authUser && authUser !== '0' ? `/u/${encodeURIComponent(authUser)}` : ''
+  const url = new URL(GEMINI_WEB_ORIGIN + prefix + GEMINI_WEB_STREAM_GENERATE_PATH)
+  if (opts.bootstrap.sessionId) url.searchParams.set('f.sid', opts.bootstrap.sessionId)
+  if (opts.bootstrap.buildLabel) url.searchParams.set('bl', opts.bootstrap.buildLabel)
+  url.searchParams.set('hl', opts.bootstrap.language || 'en')
+  if (opts.requestId !== undefined) url.searchParams.set('_reqid', String(Math.max(100000, Math.floor(opts.requestId))))
+  url.searchParams.set('rt', 'c')
+  if (authUser && authUser !== '0') url.searchParams.set('authuser', authUser)
   return url.href
 }
 
@@ -474,36 +555,61 @@ export function buildBatchexecuteBody(
   return params.toString() + '&'
 }
 
+export function buildStreamGenerateBody(
+  innerPayload: unknown,
+  atToken?: string
+): string {
+  const params = new URLSearchParams()
+  params.set('f.req', JSON.stringify([null, JSON.stringify(innerPayload)]))
+  if (atToken) params.set('at', atToken)
+  return params.toString() + '&'
+}
+
 export function buildStreamGeneratePayload(opts: {
   text: string
   conversationId?: string
   responseId?: string
   candidateId?: string
   gemId?: string
+  language?: string
+  clientTurnId?: string
 }): unknown[] {
-  const inner: unknown[] = [
-    [opts.text],
-    null,
-    [opts.conversationId || null, opts.responseId || null, opts.candidateId || null]
+  const inner: unknown[] = new Array(69).fill(null)
+  inner[0] = [opts.text, 0, null, null, null, null, 0]
+  inner[1] = [opts.language || 'en']
+  inner[2] = [
+    opts.conversationId || '',
+    opts.responseId || '',
+    opts.candidateId || '',
+    null, null, null, null, null, null, ''
   ]
-  if (opts.gemId) {
-    const meta: unknown[] = []
-    meta[0] = opts.gemId
-    inner.push(null, null, null, null, null, meta)
-  }
-  return [null, JSON.stringify(inner)]
+  inner[6] = [1]
+  inner[7] = 1
+  inner[10] = 1
+  inner[11] = 0
+  inner[17] = [[0]]
+  inner[18] = 0
+  if (opts.gemId) inner[19] = opts.gemId
+  inner[27] = 1
+  inner[30] = [4]
+  inner[41] = [1]
+  inner[53] = 0
+  if (opts.clientTurnId) inner[59] = opts.clientTurnId
+  inner[61] = []
+  inner[68] = 1
+  return inner
 }
 
 export function buildListConversationsPayload(pageSize = 30, pageToken?: string): unknown[] {
   return [Math.max(1, Math.min(100, Math.floor(pageSize))), null, pageToken || null]
 }
 
-export function buildGetConversationPayload(conversationId: string): unknown[] {
-  return [conversationId]
+export function buildGetConversationPayload(conversationId: string, limit = 50): unknown[] {
+  return [conversationId, Math.max(1, Math.min(200, Math.floor(limit))), null, 1, [1], [4], null, 1]
 }
 
 export function buildRenameConversationPayload(conversationId: string, title: string): unknown[] {
-  return [conversationId, title.trim()]
+  return [null, [['title']], [conversationId, title.trim()]]
 }
 
 export function buildDeleteConversationPayload(conversationId: string): unknown[] {
@@ -598,8 +704,8 @@ export class GeminiWebBatchexecuteParser {
           } catch {
             throw new Error('Invalid inner JSON in Gemini Web batchexecute response')
           }
-        } else if (inner === null) {
-          const code = typeof envelope[5] === 'number' ? envelope[5] : 500
+        } else if (inner === null && typeof envelope[5] === 'number') {
+          const code = envelope[5]
           events.push({ kind: 'error', code, rpcId, message: `Gemini Web RPC ${rpcId || 'unknown'} returned no payload (HTTP ${code})` })
         }
       } else if (envelope[0] === 'e' && typeof envelope[1] === 'number') {
@@ -795,7 +901,12 @@ function extractCandidateFromNode(node: unknown): {
   if (rawMeta) {
     const meta = rawMeta
     const parts = asArr(tuple[1])
-    const text = typeof parts?.[0] === 'string' ? parts[0] : ''
+    const hasInlineText = typeof parts?.[0] === 'string'
+    const hasCandidateId = Boolean(asStr(meta[2])?.startsWith('rc_'))
+    // ListConversationTurns (hNvQHb) wraps [[cid, rid], ts, [[userText]], [[[rcid, [reply]]]]];
+    // do not swallow those turn containers as empty StreamGenerate candidates.
+    if (!hasInlineText && !hasCandidateId) return null
+    const text = hasInlineText ? parts![0] as string : ''
     const ts = meta.slice(3).map(parseTimestampMs).find((n) => n > 0) ?? 0
     return {
       conversationId: asStr(meta[0]) || '',
@@ -1008,8 +1119,18 @@ function extractUserPromptNode(node: unknown): {
   return { id, text, createdAt, raw: arr }
 }
 
+function isListConversationTurnTuple(arr: unknown[]): boolean {
+  return isTurnMetaTuple(arr[0]) && Array.isArray(arr[2]) && Array.isArray(arr[3]) &&
+    Array.isArray((arr[2] as unknown[])[0])
+}
+
 export function parseGeminiWebConversation(raw: unknown, conversationId: string): GeminiWebConversationTranscript {
   const messages: GeminiWebTranscriptMessage[] = []
+  const rpcTurns: Array<{
+    user?: GeminiWebTranscriptMessage
+    assistant?: GeminiWebTranscriptMessage
+    cursor: GeminiWebTurnCursor
+  }> = []
   let lastTurn: GeminiWebTurnCursor | undefined
   let pendingUser: { id: string; text: string; createdAt: number; media: MuseMediaPartView[] } | null = null
   let pendingAssistant: {
@@ -1070,6 +1191,58 @@ export function parseGeminiWebConversation(raw: unknown, conversationId: string)
     const arr = asArr(node)
     if (!arr) return
 
+    if (isListConversationTurnTuple(arr)) {
+      const meta = arr[0] as unknown[]
+      const rid = asStr(meta[1]) || asStr(meta[0]) || ''
+      const ts = parseTimestampMs(arr[1]) || meta.slice(2).map(parseTimestampMs).find((n) => n > 0) || 0
+      const userParts = asArr((arr[2] as unknown[])[0])
+      const userText = asStr(userParts?.[0])?.trim()
+      let userMsg: GeminiWebTranscriptMessage | undefined
+      if (userText) {
+        const mediaMap = new Map<string, MuseMediaPartView>()
+        collectMediaFromTree(arr[2], mediaMap)
+        userMsg = {
+          id: rid || `geminiweb_${conversationId}_u_rpc_${rpcTurns.length}`,
+          role: 'user',
+          text: userText,
+          createdAt: ts || Date.now(),
+          media: mediaMap.size > 0 ? [...mediaMap.values()] : undefined
+        }
+      }
+      const candidates = asArr((arr[3] as unknown[])[0]) ?? []
+      const candRaw = candidates.find((c) => Boolean(extractCandidateFromNode(c)))
+      const candidate = candRaw ? extractCandidateFromNode(candRaw) : null
+      let assistantMsg: GeminiWebTranscriptMessage | undefined
+      if (candidate && candRaw) {
+        const candId = candidate.candidateId
+        const text = candidate.text.trim()
+        const tools = collectToolsFromCandidate(candidate.raw, conversationId, candId, true)
+        const media = new Map<string, MuseMediaPartView>()
+        collectMediaFromTree(candidate.raw, media)
+        if (text || tools.length > 0 || media.size > 0) {
+          assistantMsg = {
+            id: candId || `geminiweb_${conversationId}_a_rpc_${rpcTurns.length}`,
+            role: 'assistant',
+            text,
+            createdAt: candidate.createdAt || ts || Date.now(),
+            thought: collectThoughtFromCandidate(candidate.raw),
+            tools: tools.length > 0 ? tools : undefined,
+            media: media.size > 0 ? [...media.values()] : undefined
+          }
+        }
+      }
+      rpcTurns.push({
+        user: userMsg,
+        assistant: assistantMsg,
+        cursor: {
+          conversationId: asStr(meta[0]) || conversationId,
+          responseId: rid,
+          candidateId: candidate?.candidateId || ''
+        }
+      })
+      return
+    }
+
     const user = extractUserPromptNode(arr)
     if (user) {
       flushAssistant()
@@ -1118,6 +1291,14 @@ export function parseGeminiWebConversation(raw: unknown, conversationId: string)
   for (const source of sources) visit(source, 0)
   flushAssistant()
   flushUser()
+  if (rpcTurns.length > 0 && messages.length === 0) {
+    // ListConversationTurns returns turns newest-first.
+    for (const turn of [...rpcTurns].reverse()) {
+      if (turn.user) messages.push(turn.user)
+      if (turn.assistant) messages.push(turn.assistant)
+    }
+    lastTurn = rpcTurns[0]!.cursor
+  }
 
   // Deduplicate trailing assistant if the final user prompt has no reply yet.
   if (!lastTurn && messages.length > 0) {

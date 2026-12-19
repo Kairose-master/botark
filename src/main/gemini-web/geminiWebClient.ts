@@ -1,12 +1,14 @@
 /**
  * Electron main-process client for Gemini Web (`https://gemini.google.com/`).
  *
- * Reads BardChatUi bootstrap state and calls `/_/BardChatUi/data/batchexecute`
- * through the account's isolated Electron session partition (`ses.fetch`), so
- * per-account proxies and Google cookies are honored automatically and never
- * exposed to the renderer.
+ * Reads BardChatUi bootstrap state via browser-navigation `GET /app` and calls
+ * `/_/BardChatUi/data/batchexecute` and `StreamGenerate` through the account's
+ * isolated Electron session partition (`ses.fetch`), so per-account proxies and
+ * Google cookies (SID / __Secure-1PSID / host-only OSID) are honored automatically
+ * and never exposed to the renderer.
  *
- * Never logs cookie or Authorization header values.
+ * Never logs cookie, token, or Authorization header values; `[gemini-web-auth]`
+ * diagnostics record only redacted cookie-presence flags and status codes.
  */
 
 import { session as electronSession } from 'electron'
@@ -14,25 +16,39 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
   buildGoogleAuthUserCandidates,
-  isGoogleSessionCookie,
   isGoogleSigningCookie,
   parseGoogleAuthUser
 } from '../googleFirstPartyAuth'
-import { cleanChromeUserAgentForGoogle } from '../googleOAuthUaGuard'
+import {
+  buildGoogleFirefoxCompatUa,
+  cleanChromeUserAgentForGoogle,
+  isGoogleFirefoxCompatMode
+} from '../googleOAuthUaGuard'
 import { inferMediaMime } from '../mediaMime'
 import { applyProxyToPartition } from '../muse/accountProxy'
 import { partitionForAccount } from '../webContentsViewManager'
 import {
+  classifyGeminiWebRedirectUrl,
+  getGeminiWebProxyModeForDiagnostics,
+  logGeminiWebAuthDiagnostic,
+  summarizeGeminiWebCookies,
+  type GeminiWebAuthOutcome,
+  type GeminiWebAuthStage,
+  type GeminiWebRedirectKind
+} from './geminiWebDiagnostics'
+import {
   buildBatchexecuteBody,
   buildDeleteConversationPayload,
   buildGeminiWebBatchexecuteUrl,
-  buildGeminiWebSapisidHeader,
+  buildGeminiWebStreamGenerateUrl,
   buildGetConversationPayload,
   buildListConversationsPayload,
   buildRenameConversationPayload,
+  buildStreamGenerateBody,
   buildStreamGeneratePayload,
   extractGeminiWebBootstrap,
   GEMINI_WEB_APP_URL,
+  GEMINI_WEB_BATCH_EXTENSION_HEADERS,
   GEMINI_WEB_COOKIE_ORIGINS,
   GEMINI_WEB_ORIGIN,
   GEMINI_WEB_RPC_IDS,
@@ -171,17 +187,20 @@ export class GeminiWebRpcError extends Error {
   constructor(
     readonly status: number,
     message: string,
-    readonly code?: string
+    readonly code?: string,
+    readonly redirectKind?: GeminiWebRedirectKind
   ) {
     super(message)
     this.name = 'GeminiWebRpcError'
   }
 }
 
+const MAX_BOOTSTRAP_REDIRECTS = 5
+
 async function getPartitionCookies(accountId: string): Promise<Array<{ name: string; value: string }>> {
   const ses = electronSession.fromPartition(partitionForAccount(accountId))
   const cookieGroups = await Promise.all(GEMINI_WEB_COOKIE_ORIGINS.map((origin) =>
-    ses.cookies.get({ url: origin }).catch(() => [])
+    ses.cookies.get({ url: origin === GEMINI_WEB_ORIGIN ? GEMINI_WEB_APP_URL : origin }).catch(() => [])
   ))
   return mergeGeminiWebCookies(cookieGroups)
 }
@@ -191,31 +210,54 @@ export async function listGeminiWebCookieNames(accountId: string): Promise<strin
   return cookies.map((c) => c.name)
 }
 
-async function buildRequestHeaders(accountId: string, authUser?: string): Promise<{
+interface PreparedGeminiWebSession {
   ses: Electron.Session
-  headers: Record<string, string>
+  userAgent: string
   authUser: string
-} | null> {
+}
+
+async function prepareGeminiWebSession(accountId: string, authUser?: string): Promise<PreparedGeminiWebSession | null> {
   await applyProxyToPartition(accountId)
   const ses = electronSession.fromPartition(partitionForAccount(accountId))
-  const cleanUa = cleanChromeUserAgentForGoogle(ses.getUserAgent())
+  const userAgent = isGoogleFirefoxCompatMode(ses)
+    ? buildGoogleFirefoxCompatUa()
+    : cleanChromeUserAgentForGoogle(ses.getUserAgent())
   const cookies = await getPartitionCookies(accountId)
-  const nowSec = Math.floor((Date.now() + serverClockOffsetMs) / 1000)
-  const authHeader = buildGeminiWebSapisidHeader(cookies, nowSec)
-  if (!authHeader) return null
+  if (!cookies.some((c) => c.value && isGoogleSigningCookie(c.name))) return null
   const selectedAuthUser = parseGoogleAuthUser(authUser) ?? await getGeminiWebAuthUser(accountId) ?? '0'
+  return { ses, userAgent, authUser: selectedAuthUser }
+}
+
+/**
+ * `GET /app` is a browser document navigation authenticated by Google session cookies
+ * (SID / __Secure-1PSID / host-only OSID). Sending XHR headers such as
+ * `Authorization: SAPISIDHASH` or `X-Same-Domain` here makes Google validate the
+ * signature instead of the session and return HTTP 401 on clock skew or cookie drift.
+ */
+export function buildGeminiWebNavigationHeaders(userAgent: string): Record<string, string> {
   return {
-    ses,
-    authUser: selectedAuthUser,
-    headers: {
-      Accept: '*/*',
-      'X-Same-Domain': '1',
-      'X-Goog-AuthUser': selectedAuthUser,
-      Authorization: authHeader,
-      Origin: GEMINI_WEB_ORIGIN,
-      Referer: `${GEMINI_WEB_ORIGIN}/`,
-      'User-Agent': cleanUa
-    }
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Upgrade-Insecure-Requests': '1',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'none',
+    'Sec-Fetch-User': '?1',
+    Referer: `${GEMINI_WEB_ORIGIN}/`,
+    'User-Agent': userAgent
+  }
+}
+
+/** Same-origin `batchexecute` / `StreamGenerate` POSTs authenticate with cookies + `at` (`SNlM0e`). */
+export function buildGeminiWebRpcHeaders(userAgent: string): Record<string, string> {
+  return {
+    Accept: '*/*',
+    'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+    'X-Same-Domain': '1',
+    ...GEMINI_WEB_BATCH_EXTENSION_HEADERS,
+    Origin: GEMINI_WEB_ORIGIN,
+    Referer: `${GEMINI_WEB_ORIGIN}/`,
+    'User-Agent': userAgent
   }
 }
 
@@ -237,6 +279,83 @@ function cacheKey(accountId: string, authUser: string, pathKey = 'app'): string 
   return `${accountId}:${authUser}:${pathKey}`
 }
 
+function responseHasSetCookie(headers: Headers): boolean {
+  if (typeof headers.getSetCookie === 'function') return headers.getSetCookie().length > 0
+  return Boolean(headers.get('set-cookie'))
+}
+
+async function fetchBootstrapOnce(
+  prepared: PreparedGeminiWebSession,
+  startUrl: string,
+  requestedAuthUser: string,
+  signal: AbortSignal
+): Promise<{ res: Response; html: string; finalUrl: string; redirectHops: number; redirectKind?: GeminiWebRedirectKind; cookiesRotated: boolean }> {
+  let currentUrl = startUrl
+  let previousUrl = `${GEMINI_WEB_ORIGIN}/`
+  let cookiesRotated = false
+  let redirectKind: GeminiWebRedirectKind | undefined
+  for (let hop = 0; hop <= MAX_BOOTSTRAP_REDIRECTS; hop++) {
+    const headers = buildGeminiWebNavigationHeaders(prepared.userAgent)
+    if (hop > 0) {
+      const nextOrigin = new URL(currentUrl).origin
+      headers['Sec-Fetch-Site'] = nextOrigin === GEMINI_WEB_ORIGIN ? 'same-origin' : 'same-site'
+      headers.Referer = previousUrl
+    }
+    const res = await prepared.ses.fetch(currentUrl, {
+      method: 'GET',
+      credentials: 'include',
+      redirect: 'manual',
+      headers,
+      signal
+    })
+    observeServerClock(res.headers)
+    if (responseHasSetCookie(res.headers)) cookiesRotated = true
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      void res.body?.cancel().catch(() => undefined)
+      if (!location || hop === MAX_BOOTSTRAP_REDIRECTS) {
+        throw new GeminiWebRpcError(401, 'Gemini Web redirected too many times during session verification', 'SIGN_IN_REDIRECT', redirectKind)
+      }
+      let nextUrl: string
+      try {
+        nextUrl = new URL(location, currentUrl).href
+      } catch {
+        throw new GeminiWebRpcError(502, 'Invalid Gemini Web bootstrap redirect')
+      }
+      const kind = classifyGeminiWebRedirectUrl(nextUrl)
+      if (!kind) {
+        throw new GeminiWebRpcError(502, 'Gemini Web redirected to a non-Google host')
+      }
+      redirectKind = kind
+      if (kind === 'captcha') {
+        throw new GeminiWebRpcError(429, 'Gemini Web triggered a Google security check (/sorry)', 'CAPTCHA_BLOCKED', kind)
+      }
+      if (kind === 'cookie-mismatch') {
+        throw new GeminiWebRpcError(401, 'Google rejected the cookies for this domain (CookieMismatch)', 'COOKIE_MISMATCH', kind)
+      }
+      if (kind === 'account-chooser' || kind === 'google-signin') {
+        throw new GeminiWebRpcError(401, 'Gemini Web session expired or not signed in', 'SIGN_IN_REDIRECT', kind)
+      }
+      // A non-existent secondary /u/N/ slot redirects back to /app (or /u/0/...); try the next index.
+      if (requestedAuthUser !== '0' && kind === 'gemini-app') {
+        const path = new URL(nextUrl).pathname
+        if (!path.startsWith(`/u/${requestedAuthUser}/`) && path !== `/u/${requestedAuthUser}`) {
+          throw new GeminiWebRpcError(401, `Google account index ${requestedAuthUser} is not active`, 'AUTH_USER_NOT_FOUND', kind)
+        }
+      }
+      previousUrl = currentUrl
+      currentUrl = nextUrl
+      continue
+    }
+
+    const html = await res.text()
+    signal.throwIfAborted()
+    return { res, html, finalUrl: res.url || currentUrl, redirectHops: hop, redirectKind, cookiesRotated }
+  }
+  throw new GeminiWebRpcError(502, 'Gemini Web bootstrap failed')
+}
+
 export async function fetchGeminiWebBootstrap(
   accountId: string,
   opts?: {
@@ -249,7 +368,7 @@ export async function fetchGeminiWebBootstrap(
 ): Promise<{ bootstrap: GeminiWebBootstrap; authUser: string }> {
   opts?.signal?.throwIfAborted()
   const prepared = await withDeadline(
-    buildRequestHeaders(accountId, opts?.authUser),
+    prepareGeminiWebSession(accountId, opts?.authUser),
     opts?.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(RPC_TIMEOUT_MS)]) : AbortSignal.timeout(RPC_TIMEOUT_MS)
   )
   if (!prepared) {
@@ -264,39 +383,106 @@ export async function fetchGeminiWebBootstrap(
 
   const deadline = AbortSignal.timeout(RPC_TIMEOUT_MS)
   const signal = opts?.signal ? AbortSignal.any([opts.signal, deadline]) : deadline
-  let res: Response
+  const startUrl = geminiWebAppUrl(opts?.conversationId, prepared.authUser, opts?.gemId)
+  let lastRedirectKind: GeminiWebRedirectKind | undefined
+  let lastRedirectHops = 0
+  let sawCookieRotation = false
   try {
-    res = await prepared.ses.fetch(geminiWebAppUrl(opts?.conversationId, prepared.authUser, opts?.gemId), {
-      method: 'GET',
-      credentials: 'include',
-      redirect: 'follow',
-      headers: prepared.headers,
-      signal
-    })
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { res, html, finalUrl, redirectHops, redirectKind, cookiesRotated } = await fetchBootstrapOnce(
+        prepared,
+        startUrl,
+        prepared.authUser,
+        signal
+      )
+      lastRedirectKind = redirectKind
+      lastRedirectHops = redirectHops
+      sawCookieRotation ||= cookiesRotated
+      if (!res.ok) {
+        if (res.status === 429) throw new GeminiWebRpcError(429, 'Gemini Web rate limit reached (HTTP 429). Try again shortly.', 'RATE_LIMITED')
+        if (res.status === 401 || res.status === 403) {
+          throw new GeminiWebRpcError(res.status, `Gemini Web session rejected (HTTP ${res.status})`, 'UNAUTHORIZED')
+        }
+        throw new GeminiWebRpcError(res.status, `Gemini Web bootstrap HTTP ${res.status}`, res.status === 404 ? 'NOT_FOUND' : undefined)
+      }
+      const bootstrap = extractGeminiWebBootstrap(html, finalUrl)
+      if (!bootstrap.signedIn) {
+        if (/\/sorry\/|unusual traffic|异常流量/i.test(html)) {
+          throw new GeminiWebRpcError(429, 'Gemini Web triggered a Google security check', 'CAPTCHA_BLOCKED', 'captcha')
+        }
+        // SetOSID / cookie rotation during bootstrap can land on a transient shell before the
+        // newly issued host cookies are sent; retry once with the updated partition jar.
+        if (attempt === 0 && sawCookieRotation) continue
+        throw new GeminiWebRpcError(
+          401,
+          'Gemini Web session expired or not signed in',
+          redirectKind === 'google-signin' || redirectKind === 'account-chooser' ? 'SIGN_IN_REDIRECT' : 'SESSION_EXPIRED',
+          redirectKind
+        )
+      }
+      bootstrap.authUser = prepared.authUser
+      if (!opts?.conversationId) bootstrapCache.set(key, { bootstrap, fetchedAt: Date.now() })
+      return { bootstrap, authUser: prepared.authUser }
+    }
+    throw new GeminiWebRpcError(401, 'Gemini Web session expired or not signed in', 'SESSION_EXPIRED', lastRedirectKind)
   } catch (error) {
     if (opts?.signal?.aborted) throw error
+    if (error instanceof GeminiWebRpcError) {
+      if (error.code === 'CAPTCHA_BLOCKED' || error.code === 'COOKIE_MISMATCH' || error.code === 'AUTH_USER_NOT_FOUND') {
+        lastRedirectKind = error.redirectKind ?? lastRedirectKind
+      }
+      void logBootstrapFailureDiagnostic(accountId, error, prepared.authUser, lastRedirectKind, lastRedirectHops, sawCookieRotation)
+      throw error
+    }
     const msg = error instanceof Error && error.name === 'TimeoutError'
       ? 'Gemini Web bootstrap timed out'
       : error instanceof Error ? error.message : String(error)
-    throw new GeminiWebRpcError(504, msg, 'NETWORK')
+    const wrapped = new GeminiWebRpcError(504, msg, 'NETWORK')
+    void logBootstrapFailureDiagnostic(accountId, wrapped, prepared.authUser, lastRedirectKind, lastRedirectHops, sawCookieRotation)
+    throw wrapped
   }
-  observeServerClock(res.headers)
-  const html = await res.text()
-  signal.throwIfAborted()
-  if (!res.ok) {
-    if (res.status === 429) throw new GeminiWebRpcError(429, 'Gemini Web rate limit reached (HTTP 429). Try again shortly.', 'RATE_LIMITED')
-    if (res.status === 401 || res.status === 403) {
-      throw new GeminiWebRpcError(res.status, `Gemini Web session rejected (HTTP ${res.status})`, 'UNAUTHORIZED')
-    }
-    throw new GeminiWebRpcError(res.status, `Gemini Web bootstrap HTTP ${res.status}`)
+}
+
+async function logBootstrapFailureDiagnostic(
+  accountId: string,
+  error: GeminiWebRpcError,
+  authUser: string,
+  redirectKind: GeminiWebRedirectKind | undefined,
+  redirectHops: number,
+  cookiesRotated: boolean
+): Promise<void> {
+  try {
+    const ses = electronSession.fromPartition(partitionForAccount(accountId))
+    const [cookies, proxyMode] = await Promise.all([
+      getPartitionCookies(accountId),
+      getGeminiWebProxyModeForDiagnostics(accountId)
+    ])
+    const outcome: GeminiWebAuthOutcome = error.status === 429
+      ? error.code === 'CAPTCHA_BLOCKED' ? 'captcha-blocked' : 'rate-limited'
+      : error.code === 'COOKIE_MISMATCH' ? 'cookie-mismatch'
+        : error.code === 'SIGN_IN_REDIRECT' ? 'sign-in-redirect'
+          : error.code === 'SESSION_EXPIRED' ? 'session-expired'
+            : error.status === 401 ? 'unauthorized'
+              : error.status === 403 ? 'forbidden'
+                : error.code === 'NETWORK' ? 'network' : 'error'
+    logGeminiWebAuthDiagnostic({
+      stage: 'bootstrap',
+      outcome,
+      endpoint: 'bootstrap',
+      httpStatus: error.status,
+      errorCode: error.code,
+      redirectKind,
+      redirectHops,
+      authUser,
+      cookiePresence: summarizeGeminiWebCookies(cookies),
+      cookiesRotatedDuringBootstrap: cookiesRotated,
+      clockSkewMs: serverClockOffsetMs,
+      proxyMode,
+      firefoxCompat: isGoogleFirefoxCompatMode(ses)
+    })
+  } catch {
+    /* diagnostics must never break auth */
   }
-  const bootstrap = extractGeminiWebBootstrap(html, res.url || GEMINI_WEB_APP_URL)
-  if (!bootstrap.signedIn) {
-    throw new GeminiWebRpcError(401, 'Gemini Web session expired or not signed in', 'SESSION_EXPIRED')
-  }
-  bootstrap.authUser = prepared.authUser
-  if (!opts?.conversationId) bootstrapCache.set(key, { bootstrap, fetchedAt: Date.now() })
-  return { bootstrap, authUser: prepared.authUser }
 }
 
 async function callGeminiWebRpc(
@@ -315,7 +501,7 @@ async function callGeminiWebRpc(
     gemId: opts.gemId,
     signal: opts.signal
   })
-  const prepared = await buildRequestHeaders(accountId, authUser)
+  const prepared = await prepareGeminiWebSession(accountId, authUser)
   if (!prepared) throw new GeminiWebRpcError(401, 'Not signed in to Gemini Web', 'CREDENTIALS_MISSING')
 
   const url = buildGeminiWebBatchexecuteUrl({
@@ -333,10 +519,7 @@ async function callGeminiWebRpc(
       method: 'POST',
       credentials: 'include',
       redirect: 'error',
-      headers: {
-        ...prepared.headers,
-        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
-      },
+      headers: buildGeminiWebRpcHeaders(prepared.userAgent),
       body: buildBatchexecuteBody([{ rpcId: opts.rpcId, payload: opts.payload }], bootstrap.atToken),
       signal
     })
@@ -384,19 +567,47 @@ export type GeminiWebSessionProbe =
 export async function probeGeminiWebSession(
   accountId: string,
   preferredAuthUser?: string,
-  _stage: 'open-login' | 'login-probe' | 'login-close' | 'import-verify' | 'auth-status' = 'auth-status'
+  stage: GeminiWebAuthStage = 'auth-status'
 ): Promise<GeminiWebSessionProbe> {
   let cookies: Array<{ name: string; value: string }>
   try {
     cookies = await getPartitionCookies(accountId)
   } catch {
+    logGeminiWebAuthDiagnostic({
+      stage,
+      outcome: 'network',
+      cookiePresence: summarizeGeminiWebCookies([])
+    })
     return { signedIn: false, reason: 'network', message: '无法读取 Gemini 网页版的 Google 会话。请重试。' }
   }
-  const hasSigning = cookies.some((c) => c.value && isGoogleSigningCookie(c.name))
+  const cookiePresence = summarizeGeminiWebCookies(cookies)
+  const { hasSigningCookie: hasSigning, hasSessionCookie: hasSession } = cookiePresence
+  const logProbeDiagnostic = async (
+    outcome: GeminiWebAuthOutcome,
+    extra: Partial<Parameters<typeof logGeminiWebAuthDiagnostic>[0]> = {}
+  ) => {
+    try {
+      const ses = electronSession.fromPartition(partitionForAccount(accountId))
+      const proxyMode = await getGeminiWebProxyModeForDiagnostics(accountId)
+      logGeminiWebAuthDiagnostic({
+        stage,
+        outcome,
+        endpoint: 'bootstrap',
+        cookiePresence,
+        clockSkewMs: serverClockOffsetMs,
+        proxyMode,
+        firefoxCompat: isGoogleFirefoxCompatMode(ses),
+        ...extra
+      })
+    } catch {
+      /* diagnostics must never break auth */
+    }
+  }
+
   if (!hasSigning) {
+    await logProbeDiagnostic('no-cookies')
     return { signedIn: false, reason: 'no-cookies', message: '未找到 Google 登录 Cookie（SAPISID）。' }
   }
-  const hasSession = cookies.some((c) => c.value && isGoogleSessionCookie(c.name))
   let savedAuthUser: string | undefined
   try {
     savedAuthUser = await getGeminiWebAuthUser(accountId)
@@ -404,37 +615,76 @@ export async function probeGeminiWebSession(
     savedAuthUser = undefined
   }
 
+  const attemptedAuthUsers: string[] = []
   let lastError: GeminiWebRpcError | undefined
   for (const authUser of buildGoogleAuthUserCandidates(preferredAuthUser, savedAuthUser)) {
+    attemptedAuthUsers.push(authUser)
     try {
       const { bootstrap } = await fetchGeminiWebBootstrap(accountId, { authUser, forceRefresh: true })
       if (authUser !== savedAuthUser) {
         try {
           await setGeminiWebAuthUser(accountId, authUser)
         } catch {
+          await logProbeDiagnostic('network', { errorCode: 'AUTH_USER_SAVE_FAILED', authUser, attemptedAuthUsers })
           return { signedIn: false, reason: 'network', message: '无法保存 Gemini 网页版的 Google 账号索引。请重试。' }
         }
       }
       knownAccounts.add(accountId)
+      await logProbeDiagnostic('ok', { httpStatus: 200, authUser, attemptedAuthUsers })
       return { signedIn: true, profile: bootstrap.profile, bootstrap }
     } catch (error) {
-      if (error instanceof GeminiWebRpcError && (error.status === 401 || error.status === 403)) {
+      // 404 on /u/N/app means that secondary Google account slot does not exist; keep probing.
+      if (error instanceof GeminiWebRpcError && (error.status === 401 || error.status === 403 || error.status === 404)) {
         lastError = error
         invalidateGeminiWebBootstrap(accountId)
         continue
       }
       if (error instanceof GeminiWebRpcError && error.status === 429) {
-        return { signedIn: false, reason: 'rate-limited', message: 'Gemini 网页版请求过于频繁（HTTP 429），请稍后再试。' }
+        const captcha = error.code === 'CAPTCHA_BLOCKED'
+        await logProbeDiagnostic(captcha ? 'captcha-blocked' : 'rate-limited', {
+          httpStatus: 429,
+          errorCode: error.code,
+          authUser,
+          attemptedAuthUsers
+        })
+        return {
+          signedIn: false,
+          reason: 'rate-limited',
+          message: captcha
+            ? 'Google 触发了人机验证或安全拦截（/sorry）。请检查账号代理 IP 是否被限流，或稍后再试。'
+            : 'Gemini 网页版请求过于频繁（HTTP 429），请稍后再试。'
+        }
       }
+      await logProbeDiagnostic('network', {
+        httpStatus: error instanceof GeminiWebRpcError ? error.status : undefined,
+        errorCode: error instanceof GeminiWebRpcError ? error.code : 'FETCH_FAILED',
+        authUser,
+        attemptedAuthUsers
+      })
       return { signedIn: false, reason: 'network', message: '无法连接 Gemini 网页版验证 Google 会话。请检查网络或账号代理后重试。' }
     }
   }
 
-  const status = lastError?.status ?? 401
+  const status = lastError?.status === 403 ? 403 : 401
   let message = `Gemini 网页版拒绝验证 Google 会话（HTTP ${status}）。`
-  if (status === 401 && hasSigning && !hasSession) {
+  if (lastError?.code === 'COOKIE_MISMATCH') {
+    message += ' Google 提示 Cookie 域名不匹配（CookieMismatch）：请在已登录的 gemini.google.com/app 页面打开开发者工具 Network 面板，复制发往 gemini.google.com 请求的完整 Cookie 标头或「Copy as cURL」。'
+  } else if (status === 401 && hasSigning && !hasSession) {
     message += ' 当前缺少 SID / __Secure-1PSID 会话 Cookie：如果使用粘贴导入，请在浏览器开发者工具 Network 面板复制请求的 Cookie 标头或「Copy as cURL」（不要只复制 document.cookie）。'
+  } else if (status === 401 && !cookiePresence.hasOsidCookie && !cookiePresence.hasAccountsCookie) {
+    message += ' 当前缺少 gemini.google.com 的 OSID 会话 Cookie：请确认从 gemini.google.com/app 的请求复制完整 Cookie（不要只复制 google.com 域）。若从 Chrome 复制后很快失效，可在无痕窗口登录并复制后立即关闭该无痕窗口。'
   }
+  await logProbeDiagnostic(
+    lastError?.code === 'COOKIE_MISMATCH' ? 'cookie-mismatch'
+      : lastError?.code === 'SIGN_IN_REDIRECT' ? 'sign-in-redirect'
+        : status === 403 ? 'forbidden' : 'unauthorized',
+    {
+      httpStatus: status,
+      errorCode: lastError?.code,
+      redirectKind: lastError?.redirectKind,
+      attemptedAuthUsers
+    }
+  )
   return { signedIn: false, reason: 'unauthorized', message }
 }
 
@@ -485,7 +735,7 @@ export async function fetchGeminiWebConversation(
       const raw = await callGeminiWebRpc(accountId, {
         rpcId: GEMINI_WEB_RPC_IDS.GET_CONVERSATION,
         payload: buildGetConversationPayload(normalizedId),
-        sourcePath: `${'/app'}/${normalizedId}`
+        sourcePath: `${'/app'}/${normalizedId.replace(/^c_/, '')}`
       })
       const fromRpc = parseGeminiWebConversation(raw, normalizedId)
       if (fromRpc.messages.length > 0) transcript = fromRpc
@@ -650,7 +900,7 @@ export interface SendGeminiWebMessageParams {
 }
 
 /**
- * Starts a `StreamGenerate` (`hNvQHb`) turn and streams chunks via `onEvent`.
+ * Starts a `StreamGenerate` turn and streams chunks via `onEvent`.
  * Resolves once the HTTP stream has been accepted (or rejects pre-acceptance on
  * HTTP errors); turn completion arrives as `{ type: 'stream', done: true }`.
  */
@@ -695,15 +945,13 @@ export async function sendAndStreamGeminiWebMessage(
       signal: controller.signal
     })
     controller.signal.throwIfAborted()
-    const prepared = await buildRequestHeaders(accountId, authUser)
+    const prepared = await prepareGeminiWebSession(accountId, authUser)
     if (!prepared) throw new GeminiWebRpcError(401, 'Not signed in to Gemini Web', 'CREDENTIALS_MISSING')
 
-    const sourcePath = gemId ? `/gem/${encodeURIComponent(gemId)}` : sessionId ? `/app/${sessionId}` : '/app'
-    const url = buildGeminiWebBatchexecuteUrl({
-      rpcId: GEMINI_WEB_RPC_IDS.STREAM_GENERATE,
+    const clientTurnId = randomUUID().toUpperCase()
+    const url = buildGeminiWebStreamGenerateUrl({
       bootstrap,
       authUser,
-      sourcePath,
       requestId: (reqIdCounter += 1000)
     })
     const payload = buildStreamGeneratePayload({
@@ -711,7 +959,9 @@ export async function sendAndStreamGeminiWebMessage(
       conversationId: cursor?.conversationId || sessionId || undefined,
       responseId: cursor?.responseId || undefined,
       candidateId: cursor?.candidateId || undefined,
-      gemId
+      gemId,
+      language: bootstrap.language,
+      clientTurnId
     })
 
     onEvent({
@@ -731,14 +981,11 @@ export async function sendAndStreamGeminiWebMessage(
         credentials: 'include',
         redirect: 'error',
         headers: {
-          ...prepared.headers,
-          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          ...buildGeminiWebRpcHeaders(prepared.userAgent),
+          'x-goog-ext-525005358-jspb': JSON.stringify([clientTurnId, 1]),
           Accept: 'text/plain, */*'
         },
-        body: buildBatchexecuteBody(
-          [{ rpcId: GEMINI_WEB_RPC_IDS.STREAM_GENERATE, payload }],
-          bootstrap.atToken
-        ),
+        body: buildStreamGenerateBody(payload, bootstrap.atToken),
         signal: AbortSignal.any([controller.signal, connectDeadline])
       })
     } catch (error) {

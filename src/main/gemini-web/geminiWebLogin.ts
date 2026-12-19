@@ -71,7 +71,8 @@ function emit(event: GeminiWebLoginEvent): void {
 }
 
 function isAuthTriggerCookie(name: string): boolean {
-  return isGoogleSigningCookie(name) || isGoogleSessionCookie(name)
+  return isGoogleSigningCookie(name) || isGoogleSessionCookie(name) ||
+    name === 'OSID' || name === '__Secure-OSID' || name === '__Secure-1PSIDTS'
 }
 
 function signedInEvent(accountId: string, profile: GeminiWebUserProfile, sessionCookieNames: string[]): GeminiWebLoginSuccess {

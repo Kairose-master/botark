@@ -27,43 +27,59 @@ Renderer UI / Collaboration Room
 Shared Google first-party helpers (`src/main/googleFirstPartyAuth.ts` and
 `src/main/googleCookieImport.ts`) are reused by both Antigravity and Gemini Web:
 
-- `SAPISIDHASH` / `SAPISID1PHASH` / `SAPISID3PHASH` signing against `https://gemini.google.com`,
-  with server-clock offset tracking from Google's HTTP `Date` header.
-- Multi-account `authuser` probing (`preferred` → saved → `0`, `1`, `2`, `3`); the verified index is
-  stored as an HttpOnly cookie on the reserved origin `gemini-web.botark.invalid` inside the account's
-  partition so it survives restarts and is wiped on sign-out.
+- Gemini Web authenticates `GET /app` and same-origin RPCs with Google session cookies
+  (`SID` / `__Secure-1PSID` / `SAPISID` on `.google.com`, plus host-only `OSID` on
+  `gemini.google.com` required since Google's late-2026 cookie contract) and the `SNlM0e`
+  (`at`) token. Unlike Antigravity's cross-origin `clients6.google.com` gRPC-Web calls,
+  `GET /app` navigations do **not** send `Authorization: SAPISIDHASH` (stale signing cookies
+  or clock skew would trigger HTTP 401).
+- Credential import scopes `OSID` / `__Secure-OSID` host-only to `gemini.google.com`,
+  `LSID` / `__Host-*` to `accounts.google.com`, and session cookies to `.google.com`.
+  Accepted formats: Cookie header, multi-line DevTools request headers, cURL (bash / cmd /
+  ANSI-C `$'...'`), DevTools Cookies-table TSV, Netscape `cookies.txt`, and Cookie-Editor JSON.
+- Multi-account `authuser` probing (`preferred` → saved → `0`, `1`, `2`, `3`) falls back on
+  HTTP 401/403/404 and `/u/<n>` → `/app` redirects; the verified index is stored as an HttpOnly
+  cookie on the reserved origin `gemini-web.botark.invalid` inside the account's partition.
 - Per-account proxy routing via `applyProxyToPartition(accountId)` before every request.
-- Cookies and `Authorization` headers never cross into the renderer and are never logged.
+- Cookies, tokens, account IDs, and emails never cross into logs; redacted `[gemini-web-auth]`
+  diagnostics are written to `logs/gemini-web-auth.log`.
 
 ## Protocol notes
 
-Gemini Web's frontend (`BardChatUi`) uses Google's Wiz bootstrap + `batchexecute` RPC transport:
+Gemini Web's frontend (`BardChatUi`) uses Google's Wiz bootstrap + `batchexecute` / `StreamGenerate` RPC transport:
 
-1. **Session probe & bootstrap (`GET /app`, `/u/<n>/app`, or `/app/<c_id>`)**
-   - `WIZ_global_data` supplies the anti-CSRF token `SNlM0e` (`at`), build label `FdrFJe` (`bl`),
-     and session ID `qNYULb` (`f.sid`).
+1. **Session probe & bootstrap (`GET /app`, `/u/<n>/app`, or `/app/<id>`)**
+   - Sent with browser navigation headers (`Accept: text/html,...`, `Sec-Fetch-Mode: navigate`),
+     following safe Google redirects manually (`ServiceLogin?osid=1` → `accounts/SetOSID` → `/app?pli=1`)
+     and retrying once when `Set-Cookie` rotates the session mid-bootstrap.
+   - `WIZ_global_data` supplies the anti-CSRF token `SNlM0e` (`at`), build label `cfb2h` (`bl`),
+     session ID `FdrFJe` (`f.sid`), account language `TuX5cc`, and email `oPEP7c`.
    - `AF_initDataCallback({key: 'ds:...', data: [...]})` embeds recent conversations and, on
-     `/app/<c_id>`, the conversation turns.
-   - Parsed with a safe JS-literal reader (`parseJsLiteral`) — no `eval`.
-   - Redirects to `accounts.google.com/ServiceLogin` or a missing `SNlM0e` mark the session as
-     signed out / expired.
+     `/app/<id>`, the conversation turns.
+   - Parsed with a safe JS-literal reader (`parseJsLiteral`) — no `eval` — with full-block field
+     fallback for large (`>150 KiB`) `WIZ_global_data` objects.
+   - Sign-in detection is driven by the final redirect URL and actual Google sign-in page DOM/flow
+     markers (`GlifWebSignIn`, non-BardChatUi `eptZe`), never by `accounts.google.com/ServiceLogin`
+     links embedded in the signed-in OneBar account menu.
 
-2. **RPC transport (`POST /_/BardChatUi/data/batchexecute?rpcids=<id>&source-path=...&f.sid=...&bl=...&rt=c`)**
+2. **RPC transport (`POST /u/<n>?/_/BardChatUi/data/batchexecute?rpcids=<id>&source-path=...&f.sid=...&bl=...&rt=c`)**
    - Form body: `f.req=<urlencoded [[ [rpcId, JSON.stringify(payload), null, "generic"] ]]>&at=<SNlM0e>&`.
    - Response: XSSI prefix `)]}'` followed by `<length>\n<json>\n` frames containing
      `["wrb.fr", rpcId, "<inner JSON string>", ...]` envelopes (or `["e", code, ...]` errors).
-   - `GeminiWebBatchexecuteParser` reassembles arbitrarily split chunks and enforces frame size limits.
+   - `GeminiWebBatchexecuteParser` reassembles arbitrarily split chunks, skips null-payload
+     keepalive frames, and enforces frame size limits.
 
 3. **RPCs used**
-   - `hNvQHb` (`StreamGenerate`): payload `[null, JSON.stringify([[prompt], null, [c_id, r_id, rc_id]])]`.
-     Streamed candidate snapshots are reassembled by `GeminiWebStreamAccumulator` (cumulative
-     snapshots and delta chunks, primary-draft selection, thought summaries, tool/search badges,
-     and Google-hosted image/file metadata).
+   - `StreamGenerate` (`POST /_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate`):
+     `f.req=JSON.stringify([null, JSON.stringify(inner)])&at=<SNlM0e>`, with `inner[0]` prompt,
+     `inner[1]` language, `inner[2]` `[c_id, r_id, rc_id, ...]` cursor, and `inner[19]` optional Gem ID.
+     Streamed candidate snapshots are reassembled by `GeminiWebStreamAccumulator`.
    - `MaZiqc`: conversation list (falls back to `/app` bootstrap conversations if empty or rotated).
-   - Conversation history: `/app/<c_id>` `AF_initDataCallback` primary, `khRoWe` RPC fallback.
-   - `z6a0Od` / `ST9vvd`: rename / delete conversation.
-   - Gems: optional Gem ID or `https://gemini.google.com/gem/<id>` URL sets `source-path` to
-     `/gem/<id>` and bootstraps from the Gem page.
+   - Conversation history: `/app/<id>` `AF_initDataCallback` primary, `hNvQHb`
+     (`ListConversationTurns`, newest-first normalized to chronological) RPC fallback.
+   - `MUAZcd` (`UpdateConversation`, `[null, [["title"]], [c_id, title]]`) / `GzXR5e`
+     (`DeleteConversation`, `[c_id]`): rename / delete conversation.
+   - Gems: optional Gem ID or `https://gemini.google.com/gem/<id>` URL bootstraps from the Gem page.
 
 4. **Acceptance, cancellation & recovery**
    - The adapter fires `onAccepted` once `StreamGenerate` acknowledges the turn; any error or

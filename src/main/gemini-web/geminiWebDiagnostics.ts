@@ -1,0 +1,254 @@
+/**
+ * Redacted diagnostics for Gemini Web login / session verification failures.
+ *
+ * Logs only booleans, cookie *names* from a fixed allowlist, numeric Google
+ * multi-account indices (`0`, `1`, ...), HTTP status codes, fixed error/redirect
+ * categories, clock skew, and proxy mode. Never logs cookie values,
+ * Authorization headers, `SNlM0e` tokens, account IDs, email addresses, or URLs.
+ */
+
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { app } from 'electron'
+import { GOOGLE_SESSION_COOKIE_NAMES, GOOGLE_SIGNING_COOKIE_NAMES } from '../googleFirstPartyAuth'
+import { loadProxyConfig } from '../muse/accountProxy'
+
+export type GeminiWebAuthStage =
+  | 'open-login'
+  | 'login-probe'
+  | 'login-close'
+  | 'import-verify'
+  | 'auth-status'
+  | 'bootstrap'
+  | 'rpc'
+  | 'stream'
+
+export type GeminiWebAuthOutcome =
+  | 'ok'
+  | 'no-cookies'
+  | 'unauthorized'
+  | 'forbidden'
+  | 'session-expired'
+  | 'sign-in-redirect'
+  | 'cookie-mismatch'
+  | 'captcha-blocked'
+  | 'rate-limited'
+  | 'invalid-input'
+  | 'network'
+  | 'error'
+
+export type GeminiWebRedirectKind =
+  | 'google-signin'
+  | 'set-osid'
+  | 'account-chooser'
+  | 'cookie-mismatch'
+  | 'captcha'
+  | 'consent'
+  | 'gemini-app'
+  | 'other-google'
+
+const GEMINI_WEB_OSID_COOKIE_NAMES = ['OSID', '__Secure-OSID'] as const
+const GEMINI_WEB_PSIDTS_COOKIE_NAMES = ['__Secure-1PSIDTS', '__Secure-3PSIDTS'] as const
+const GEMINI_WEB_PSIDCC_COOKIE_NAMES = ['SIDCC', '__Secure-1PSIDCC', '__Secure-3PSIDCC'] as const
+const GEMINI_WEB_ACCOUNTS_COOKIE_NAMES = ['LSID', '__Host-1PLSID', '__Host-3PLSID'] as const
+
+export interface GeminiWebCookiePresence {
+  hasSigningCookie: boolean
+  signingCookies: string[]
+  hasSessionCookie: boolean
+  sessionCookies: string[]
+  hasOsidCookie: boolean
+  hasPsidtsCookie: boolean
+  hasPsidccCookie: boolean
+  hasAccountsCookie: boolean
+}
+
+export interface GeminiWebAuthDiagnostic {
+  stage: GeminiWebAuthStage
+  outcome: GeminiWebAuthOutcome
+  endpoint?: 'bootstrap' | 'batchexecute' | 'StreamGenerate'
+  httpStatus?: number
+  errorCode?: string
+  redirectKind?: GeminiWebRedirectKind
+  redirectHops?: number
+  authUser?: string
+  attemptedAuthUsers?: string[]
+  cookiePresence: GeminiWebCookiePresence
+  cookiesRotatedDuringBootstrap?: boolean
+  clockSkewMs?: number
+  proxyMode?: string
+  firefoxCompat?: boolean
+}
+
+export function summarizeGeminiWebCookies(
+  cookies: ReadonlyArray<{ name: string; value: string }>
+): GeminiWebCookiePresence {
+  const names = new Set(cookies.filter((c) => Boolean(c.name && c.value)).map((c) => c.name))
+  const signingCookies = GOOGLE_SIGNING_COOKIE_NAMES.filter((name) => names.has(name))
+  const sessionCookies = GOOGLE_SESSION_COOKIE_NAMES.filter((name) => names.has(name))
+  return {
+    hasSigningCookie: signingCookies.length > 0,
+    signingCookies: [...signingCookies],
+    hasSessionCookie: sessionCookies.length > 0,
+    sessionCookies: [...sessionCookies],
+    hasOsidCookie: GEMINI_WEB_OSID_COOKIE_NAMES.some((name) => names.has(name)),
+    hasPsidtsCookie: GEMINI_WEB_PSIDTS_COOKIE_NAMES.some((name) => names.has(name)),
+    hasPsidccCookie: GEMINI_WEB_PSIDCC_COOKIE_NAMES.some((name) => names.has(name)),
+    hasAccountsCookie: GEMINI_WEB_ACCOUNTS_COOKIE_NAMES.some((name) => names.has(name))
+  }
+}
+
+const REDIRECT_KINDS = new Set<GeminiWebRedirectKind>([
+  'google-signin',
+  'set-osid',
+  'account-chooser',
+  'cookie-mismatch',
+  'captcha',
+  'consent',
+  'gemini-app',
+  'other-google'
+])
+
+function sanitizeReason(reason: string | undefined): string | undefined {
+  return reason && /^[A-Z0-9_]{1,64}$/.test(reason) ? reason : undefined
+}
+
+function sanitizeAuthUser(value: string | undefined): string | undefined {
+  return value && /^(?:0|[1-9]\d{0,2})$/.test(value) ? value : undefined
+}
+
+export function classifyGeminiWebRedirectUrl(rawUrl: string): GeminiWebRedirectKind | undefined {
+  try {
+    const url = new URL(rawUrl)
+    if (url.protocol !== 'https:') return undefined
+    const host = url.hostname.toLowerCase()
+    const path = url.pathname
+    if (host === 'gemini.google.com') {
+      return path.startsWith('/accounts/SetOSID') ? 'set-osid' : 'gemini-app'
+    }
+    if (host === 'accounts.google.com') {
+      if (/\/CookieMismatch\b/i.test(path)) return 'cookie-mismatch'
+      if (/\/AccountChooser\b/i.test(path)) return 'account-chooser'
+      if (/\/(?:v3\/signin|signin|ServiceLogin|AddSession|CheckCookie|InteractiveLogin)\b/i.test(path)) {
+        return url.searchParams.get('osid') ? 'set-osid' : 'google-signin'
+      }
+      return 'other-google'
+    }
+    if (host === 'www.google.com' || host === 'google.com') {
+      if (path.startsWith('/sorry')) return 'captcha'
+      return 'other-google'
+    }
+    if (host === 'consent.google.com') return 'consent'
+    if (host.endsWith('.google.com')) return 'other-google'
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function buildGeminiWebAuthLogEntry(event: GeminiWebAuthDiagnostic): Record<string, unknown> {
+  const p = event.cookiePresence
+  const entry: Record<string, unknown> = {
+    stage: event.stage,
+    outcome: event.outcome,
+    hasSigningCookie: p.hasSigningCookie,
+    signingCookies: p.signingCookies,
+    hasSessionCookie: p.hasSessionCookie,
+    sessionCookies: p.sessionCookies,
+    hasOsidCookie: p.hasOsidCookie,
+    hasPsidtsCookie: p.hasPsidtsCookie,
+    hasPsidccCookie: p.hasPsidccCookie,
+    hasAccountsCookie: p.hasAccountsCookie
+  }
+  if (event.endpoint && /^(?:bootstrap|batchexecute|StreamGenerate)$/.test(event.endpoint)) {
+    entry.endpoint = event.endpoint
+  }
+  const authUser = sanitizeAuthUser(event.authUser)
+  if (authUser !== undefined) entry.authUser = authUser
+  if (event.attemptedAuthUsers?.length) {
+    entry.attemptedAuthUsers = event.attemptedAuthUsers
+      .map(sanitizeAuthUser)
+      .filter((v): v is string => v !== undefined)
+  }
+  if (typeof event.httpStatus === 'number' && Number.isFinite(event.httpStatus)) entry.httpStatus = event.httpStatus
+  const code = sanitizeReason(event.errorCode)
+  if (code) entry.errorCode = code
+  if (event.redirectKind && REDIRECT_KINDS.has(event.redirectKind)) entry.redirectKind = event.redirectKind
+  if (typeof event.redirectHops === 'number' && Number.isInteger(event.redirectHops) && event.redirectHops >= 0 && event.redirectHops <= 16) {
+    entry.redirectHops = event.redirectHops
+  }
+  if (typeof event.cookiesRotatedDuringBootstrap === 'boolean') {
+    entry.cookiesRotatedDuringBootstrap = event.cookiesRotatedDuringBootstrap
+  }
+  if (typeof event.clockSkewMs === 'number' && Number.isFinite(event.clockSkewMs)) {
+    entry.clockSkewMs = Math.round(event.clockSkewMs / 1000) * 1000
+  }
+  if (event.proxyMode && /^(?:direct|http|https|socks5|socks5h|unreadable)$/.test(event.proxyMode)) {
+    entry.proxyMode = event.proxyMode
+  }
+  if (typeof event.firefoxCompat === 'boolean') entry.firefoxCompat = event.firefoxCompat
+  return entry
+}
+
+const lastLoggedSignatures = new Map<string, { signature: string; at: number }>()
+const DEDUPE_WINDOW_MS = 10_000
+const DIAGNOSTIC_LOG_FILE = 'gemini-web-auth.log'
+const MAX_DIAGNOSTIC_LOG_BYTES = 64 * 1024
+
+export function getGeminiWebDiagnosticLogPath(): string | undefined {
+  try {
+    if (typeof app?.getPath !== 'function') return undefined
+    const dir = app.getPath('logs')
+    return dir ? join(dir, DIAGNOSTIC_LOG_FILE) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function appendDiagnosticLogFile(line: string): void {
+  try {
+    const filePath = getGeminiWebDiagnosticLogPath()
+    if (!filePath) return
+    mkdirSync(dirname(filePath), { recursive: true })
+    try {
+      if (statSync(filePath).size > MAX_DIAGNOSTIC_LOG_BYTES) {
+        const existing = readFileSync(filePath, 'utf8')
+        const lines = existing.split('\n')
+        const tail = lines.slice(Math.max(0, lines.length - 100)).join('\n')
+        const tmpPath = `${filePath}.${process.pid}.tmp`
+        writeFileSync(tmpPath, tail, { encoding: 'utf8', mode: 0o600 })
+        renameSync(tmpPath, filePath)
+      }
+    } catch {
+      /* file does not exist yet */
+    }
+    appendFileSync(filePath, line + '\n', { encoding: 'utf8', mode: 0o600 })
+  } catch {
+    /* file logging is best-effort and must never affect auth */
+  }
+}
+
+export function logGeminiWebAuthDiagnostic(event: GeminiWebAuthDiagnostic): void {
+  const entry = buildGeminiWebAuthLogEntry(event)
+  const signature = JSON.stringify(entry)
+  const now = Date.now()
+  const dedupeKey = `${event.stage}:${event.outcome}`
+  const previous = lastLoggedSignatures.get(dedupeKey)
+  if (previous && previous.signature === signature && now - previous.at < DEDUPE_WINDOW_MS) return
+  lastLoggedSignatures.set(dedupeKey, { signature, at: now })
+  if (event.outcome === 'ok') {
+    console.info('[gemini-web-auth]', signature)
+  } else {
+    console.warn('[gemini-web-auth]', signature)
+  }
+  appendDiagnosticLogFile(`${new Date(now).toISOString()} [gemini-web-auth] ${signature}`)
+}
+
+export async function getGeminiWebProxyModeForDiagnostics(accountId: string): Promise<string | undefined> {
+  if (typeof loadProxyConfig !== 'function') return undefined
+  try {
+    return (await loadProxyConfig(accountId)).mode
+  } catch {
+    return 'unreadable'
+  }
+}

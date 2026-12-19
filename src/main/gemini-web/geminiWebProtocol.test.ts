@@ -4,9 +4,11 @@ import {
   buildDeleteConversationPayload,
   buildGeminiWebBatchexecuteUrl,
   buildGeminiWebSapisidHeader,
+  buildGeminiWebStreamGenerateUrl,
   buildGetConversationPayload,
   buildListConversationsPayload,
   buildRenameConversationPayload,
+  buildStreamGenerateBody,
   buildStreamGeneratePayload,
   extractGeminiWebBootstrap,
   extractGeminiWebInitData,
@@ -19,6 +21,7 @@ import {
   isAllowedGeminiWebMediaUrl,
   isAllowedGeminiWebUrl,
   isGeminiWebAppUrl,
+  mergeGeminiWebCookies,
   parseGeminiWebConversation,
   parseGeminiWebConversations,
   parseJsLiteral
@@ -52,7 +55,7 @@ describe('geminiWebProtocol URL & auth helpers', () => {
     expect(geminiWebAuthUserFromUrl('https://gemini.google.com/app?authuser=3')).toBe('3')
     expect(geminiWebAuthUserFromUrl('https://gemini.google.com/u/2/app')).toBe('2')
     expect(geminiWebAuthUserFromUrl('https://evil.com/app?authuser=1')).toBeUndefined()
-    expect(geminiWebAppUrl('c_abc', '2')).toBe('https://gemini.google.com/u/2/app/c_abc?authuser=2')
+    expect(geminiWebAppUrl('c_abc', '2')).toBe('https://gemini.google.com/u/2/app/abc?authuser=2')
     expect(geminiWebAppUrl(undefined, undefined, 'gem-helper')).toBe('https://gemini.google.com/gem/gem-helper')
   })
 
@@ -71,6 +74,24 @@ describe('geminiWebProtocol URL & auth helpers', () => {
     expect(parts[0]).toBe('SAPISIDHASH')
     expect(parts[1]).toMatch(/^1700000000_[0-9a-f]{40}$/)
     expect(buildGeminiWebSapisidHeader([{ name: 'NID', value: 'x' }])).toBeNull()
+  })
+
+  it('prefers .google.com session cookies over stale host-only cookies while keeping host-only OSID', () => {
+    const geminiOriginJar = [
+      // Chromium returns same-path cookies oldest-first; the stale host-only cookie must not win.
+      { name: 'SAPISID', value: 'stale-host-sapisid', domain: 'gemini.google.com', hostOnly: true },
+      { name: 'SAPISID', value: 'fresh-domain-sapisid', domain: '.google.com', hostOnly: false },
+      { name: '__Secure-1PSID', value: 'stale-host-psid', domain: 'gemini.google.com', hostOnly: true },
+      { name: '__Secure-1PSID', value: 'fresh-domain-psid', domain: '.google.com', hostOnly: false },
+      { name: 'OSID', value: 'domain-osid', domain: '.google.com', hostOnly: false },
+      { name: 'OSID', value: 'gemini-host-osid', domain: 'gemini.google.com', hostOnly: true }
+    ]
+    const merged = mergeGeminiWebCookies([[], geminiOriginJar])
+    expect(merged).toEqual(expect.arrayContaining([
+      { name: 'SAPISID', value: 'fresh-domain-sapisid' },
+      { name: '__Secure-1PSID', value: 'fresh-domain-psid' },
+      { name: 'OSID', value: 'gemini-host-osid' }
+    ]))
   })
 })
 
@@ -98,8 +119,8 @@ describe('parseJsLiteral & bootstrap extraction', () => {
     const bootstrap = extractGeminiWebBootstrap(html, 'https://gemini.google.com/u/1/app?authuser=1')
     expect(bootstrap.signedIn).toBe(true)
     expect(bootstrap.atToken).toBe('fixture-at-token:1700000000')
-    expect(bootstrap.buildLabel).toBe('-8675658056195183585')
-    expect(bootstrap.sessionId).toBe('-9123456789012345678')
+    expect(bootstrap.buildLabel).toBe('boq_bard-chat-ui_20261201.01_p0')
+    expect(bootstrap.sessionId).toBe('-8675658056195183585')
     expect(bootstrap.authUser).toBe('1')
     expect(bootstrap.profile).toMatchObject({
       email: 'user@example.com',
@@ -119,20 +140,61 @@ describe('parseJsLiteral & bootstrap extraction', () => {
     expect(extractGeminiWebBootstrap('<script>WIZ_global_data = {"FdrFJe":"123"};</script>').signedIn).toBe(false)
     expect(extractGeminiWebInitData('<script>AF_initDataCallback({broken: [});</script>')).toEqual([])
   })
+
+  it('accepts signed-in Gemini HTML that embeds accounts.google.com/ServiceLogin links in the Google OneBar (#157)', () => {
+    const html = `<!doctype html><html><head><title>Google Gemini</title></head><body>
+      <script>window.WIZ_global_data = {"SNlM0e":"signed-in-at-token:1790000000","cfb2h":"boq_gemini-web-uiserver_20261218.05_p0","FdrFJe":"-8033435192406510916","eptZe":"/_/BardChatUi/","oPEP7c":"alice@example.com","TuX5cc":"zh-CN"};</script>
+      <a class="gb_bb" aria-label="Google Account: alice@example.com" href="https://accounts.google.com/SignOutOptions">Account</a>
+      <a class="gb_cd" href="https://accounts.google.com/ServiceLogin?passive=1209600&amp;osid=1&amp;continue=https://gemini.google.com/app&amp;authuser=2">Add another account</a>
+      <div>Google AI Pro</div>
+    </body></html>`
+    const bootstrap = extractGeminiWebBootstrap(html, 'https://gemini.google.com/app')
+    expect(bootstrap.signedIn).toBe(true)
+    expect(bootstrap.atToken).toBe('signed-in-at-token:1790000000')
+    expect(bootstrap.buildLabel).toBe('boq_gemini-web-uiserver_20261218.05_p0')
+    expect(bootstrap.sessionId).toBe('-8033435192406510916')
+    expect(bootstrap.language).toBe('zh-CN')
+    expect(bootstrap.profile).toMatchObject({ email: 'alice@example.com', displayName: 'alice', planDisplayName: 'Google AI Pro' })
+  })
+
+  it('rejects Google sign-in pages that carry their own WIZ_global_data SNlM0e token', () => {
+    const glifHtml = `<!doctype html><html><head><title>Sign in - Google Accounts</title></head><body>
+      <script>window.WIZ_global_data = {"SNlM0e":"glif-csrf-token:1790000000","FdrFJe":"1234567890123456789","eptZe":"/_/GlifWebSignIn/"};</script>
+      <input id="identifierId" name="identifier" type="email" />
+      <script>var flowName = "GlifWebSignIn";</script>
+    </body></html>`
+    expect(extractGeminiWebBootstrap(glifHtml, 'https://accounts.google.com/v3/signin/identifier?flowName=GlifWebSignIn').signedIn).toBe(false)
+    expect(extractGeminiWebBootstrap(glifHtml, '').signedIn).toBe(false)
+  })
+
+  it('extracts SNlM0e past 64 KiB when WIZ_global_data contains an unparseable JS expression', () => {
+    const padding = `"PaddingField":"${'x'.repeat(140_000)}",`
+    const wiz = `<script>window.WIZ_global_data = {${padding}"Unparseable":new Date(0),"SNlM0e":"late-at-token","cfb2h":"boq_gemini-web-uiserver_late","FdrFJe":"-999"};</script>`
+    const bootstrap = extractGeminiWebBootstrap(`<html><body>${wiz}</body></html>`)
+    expect(bootstrap.signedIn).toBe(true)
+    expect(bootstrap.atToken).toBe('late-at-token')
+    expect(bootstrap.buildLabel).toBe('boq_gemini-web-uiserver_late')
+    expect(bootstrap.sessionId).toBe('-999')
+  })
+
+  it('parses Closure boolean shorthands, hex numbers, and numeric object keys in WIZ literals', () => {
+    const { value } = parseJsLiteral('{"a":!0,"b":!1,"c":0x10,37:["thought"],"SNlM0e":"tok"}')
+    expect(value).toEqual({ a: true, b: false, c: 16, 37: ['thought'], SNlM0e: 'tok' })
+  })
 })
 
 describe('batchexecute request encoding', () => {
   it('builds BardChatUi batchexecute URLs and form-encoded f.req / at bodies', () => {
     const url = new URL(buildGeminiWebBatchexecuteUrl({
-      rpcId: GEMINI_WEB_RPC_IDS.STREAM_GENERATE,
+      rpcId: GEMINI_WEB_RPC_IDS.GET_CONVERSATION,
       bootstrap: { sessionId: '-42', buildLabel: 'bl-1', authUser: '2' },
       sourcePath: '/gem/helper',
       requestId: 123000
     }))
-    expect(url.origin + url.pathname).toBe(`${GEMINI_WEB_ORIGIN}/_/BardChatUi/data/batchexecute`)
+    expect(url.origin + url.pathname).toBe(`${GEMINI_WEB_ORIGIN}/u/2/_/BardChatUi/data/batchexecute`)
     expect(Object.fromEntries(url.searchParams)).toMatchObject({
       rpcids: 'hNvQHb',
-      'source-path': '/gem/helper',
+      'source-path': '/u/2/gem/helper',
       'f.sid': '-42',
       bl: 'bl-1',
       hl: 'en',
@@ -141,35 +203,44 @@ describe('batchexecute request encoding', () => {
       authuser: '2'
     })
 
-    const body = buildBatchexecuteBody(
-      [{ rpcId: 'hNvQHb', payload: buildStreamGeneratePayload({ text: 'Hello "Gemini"' }) }],
+    const streamUrl = new URL(buildGeminiWebStreamGenerateUrl({
+      bootstrap: { sessionId: '-42', buildLabel: 'bl-1', authUser: '2' },
+      requestId: 123000
+    }))
+    expect(streamUrl.origin + streamUrl.pathname).toBe(`${GEMINI_WEB_ORIGIN}/u/2/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate`)
+
+    const batchParams = new URLSearchParams(buildBatchexecuteBody(
+      [{ rpcId: 'MaZiqc', payload: buildListConversationsPayload(30) }],
       'token+abc=='
-    )
+    ))
+    expect(batchParams.get('at')).toBe('token+abc==')
+    const batchFreq = JSON.parse(batchParams.get('f.req')!)
+    expect(batchFreq[0][0]).toEqual(['MaZiqc', '[30,null,null]', null, 'generic'])
+
+    const body = buildStreamGenerateBody(buildStreamGeneratePayload({ text: 'Hello "Gemini"' }), 'token+abc==')
     const params = new URLSearchParams(body)
     expect(params.get('at')).toBe('token+abc==')
     const freq = JSON.parse(params.get('f.req')!)
-    expect(freq).toHaveLength(1)
-    expect(freq[0][0][0]).toBe('hNvQHb')
-    expect(freq[0][0][3]).toBe('generic')
-    const payload = JSON.parse(freq[0][0][1])
-    expect(JSON.parse(payload[1])).toEqual([['Hello "Gemini"'], null, [null, null, null]])
+    expect(freq[0]).toBeNull()
+    const inner = JSON.parse(freq[1])
+    expect(inner[0][0]).toBe('Hello "Gemini"')
+    expect(inner[2].slice(0, 3)).toEqual(['', '', ''])
   })
 
   it('threads follow-up turns onto the last (conversationId, responseId, candidateId) cursor', () => {
-    const [_, inner] = buildStreamGeneratePayload({
+    const inner = buildStreamGeneratePayload({
       text: 'Follow up',
       conversationId: 'c_abc',
       responseId: 'r_def',
       candidateId: 'rc_ghi',
       gemId: 'helper'
-    }) as [null, string]
-    const parsed = JSON.parse(inner)
-    expect(parsed[0]).toEqual(['Follow up'])
-    expect(parsed[2]).toEqual(['c_abc', 'r_def', 'rc_ghi'])
-    expect(parsed[8][0]).toBe('helper')
+    })
+    expect(inner[0]).toEqual(['Follow up', 0, null, null, null, null, 0])
+    expect((inner[2] as unknown[]).slice(0, 3)).toEqual(['c_abc', 'r_def', 'rc_ghi'])
+    expect(inner[19]).toBe('helper')
     expect(buildListConversationsPayload(500)).toEqual([100, null, null])
-    expect(buildGetConversationPayload('c_1')).toEqual(['c_1'])
-    expect(buildRenameConversationPayload('c_1', ' New title ')).toEqual(['c_1', 'New title'])
+    expect(buildGetConversationPayload('c_1')).toEqual(['c_1', 50, null, 1, [1], [4], null, 1])
+    expect(buildRenameConversationPayload('c_1', ' New title ')).toEqual([null, [['title']], ['c_1', 'New title']])
     expect(buildDeleteConversationPayload('c_1')).toEqual(['c_1'])
   })
 })
@@ -213,6 +284,9 @@ describe('GeminiWebBatchexecuteParser', () => {
     expect(nullParser.push(`)]}'\n${encodeBatchexecuteChunk([['wrb.fr', 'hNvQHb', null, null, null, 403]])}`)).toEqual([
       { kind: 'error', code: 403, rpcId: 'hNvQHb', message: expect.stringContaining('hNvQHb') }
     ])
+
+    const keepaliveParser = new GeminiWebBatchexecuteParser()
+    expect([...keepaliveParser.push(`)]}'\n${encodeBatchexecuteChunk([['wrb.fr', null, null]])}`), ...keepaliveParser.finish()]).toEqual([])
 
     const truncated = new GeminiWebBatchexecuteParser()
     truncated.push(")]}'\n120\n[[\"wrb.fr\"")
@@ -354,6 +428,23 @@ describe('Gemini Web conversation list & history normalization', () => {
     expect(transcript.messages).toHaveLength(1)
     expect(transcript.messages[0]).toMatchObject({ id: 'r_pending', role: 'user', text: 'Unanswered prompt' })
     expect(transcript.lastTurn).toEqual({ conversationId: 'c_pending', responseId: 'r_pending', candidateId: '' })
+  })
+
+  it('normalizes newest-first ListConversationTurns (hNvQHb) history into chronological messages and cursor', () => {
+    const raw = [
+      [
+        [['c_rpc1', 'r_2', null, null, [1700000200, 0]], [1700000200, 0], [['Second question']], [[['rc_2', ['Second answer'], null, [1700000201, 0]]]]],
+        [['c_rpc1', 'r_1', null, null, [1700000100, 0]], [1700000100, 0], [['First question']], [[['rc_1', ['First answer'], null, [1700000101, 0]]]]]
+      ]
+    ]
+    const transcript = parseGeminiWebConversation(raw, 'c_rpc1')
+    expect(transcript.messages.map((m) => [m.role, m.text])).toEqual([
+      ['user', 'First question'],
+      ['assistant', 'First answer'],
+      ['user', 'Second question'],
+      ['assistant', 'Second answer']
+    ])
+    expect(transcript.lastTurn).toEqual({ conversationId: 'c_rpc1', responseId: 'r_2', candidateId: 'rc_2' })
   })
 })
 

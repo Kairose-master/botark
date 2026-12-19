@@ -82,6 +82,69 @@ describe('Gemini Web credential input parsing', () => {
     expect(() => parseGeminiWebCredentials('[{"name":"SAPISID","value":"x","domain":"gemini.google.com.evil.com"}]')).toThrow('SAPISID')
     expect(() => parseGeminiWebCredentials("curl 'https://example.com/' -b 'SAPISID=x'")).toThrow('gemini.google.com')
   })
+
+  it('scopes OSID host-only to gemini.google.com and shared session cookies to .google.com (#157)', () => {
+    const raw = parseGeminiWebCredentials('SID=sid; __Secure-1PSID=psid; SAPISID=sap; OSID=gemini-osid; __Secure-OSID=gemini-sec-osid; LSID=lsid')
+    expect(raw.cookies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'SAPISID', url: 'https://google.com/', domain: '.google.com' }),
+      expect.objectContaining({ name: '__Secure-1PSID', url: 'https://google.com/', domain: '.google.com' }),
+      expect.objectContaining({ name: 'OSID', url: 'https://gemini.google.com/', domain: undefined }),
+      expect.objectContaining({ name: '__Secure-OSID', url: 'https://gemini.google.com/', domain: undefined }),
+      expect.objectContaining({ name: 'LSID', url: 'https://accounts.google.com/', domain: '.accounts.google.com' })
+    ]))
+
+    const flattenedJson = parseGeminiWebCredentials(JSON.stringify([
+      { name: 'SAPISID', value: 'sap', domain: 'google.com' },
+      { name: '__Secure-1PSID', value: 'psid', domain: 'google.com', sameSite: 'None' },
+      { name: 'OSID', value: 'gemini-osid', domain: '.google.com' }
+    ]))
+    expect(flattenedJson.cookies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'SAPISID', url: 'https://google.com/', domain: '.google.com' }),
+      expect.objectContaining({ name: '__Secure-1PSID', url: 'https://google.com/', domain: '.google.com', sameSite: 'no_restriction' }),
+      expect.objectContaining({ name: 'OSID', url: 'https://gemini.google.com/', domain: undefined })
+    ]))
+  })
+
+  it('decodes ANSI-C hex escapes, attached short flags, and quoted cookie values in pasted cURL / headers', () => {
+    const curl = parseGeminiWebCredentials(
+      "curl 'https://gemini.google.com/app' -H$'cookie: SAPISID=abc\\x3d\\x3d; __Secure-1PSID=\"quoted-psid\"; OSID=gem-osid'"
+    )
+    expect(curl.cookies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'SAPISID', value: 'abc==' }),
+      expect.objectContaining({ name: '__Secure-1PSID', value: 'quoted-psid' }),
+      expect.objectContaining({ name: 'OSID', value: 'gem-osid', domain: undefined, url: 'https://gemini.google.com/' })
+    ]))
+    expect(parseGeminiWebCredentials('Cookie: SAPISID="quoted=="; SID="sid-val"').cookies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'SAPISID', value: 'quoted==' }),
+      expect.objectContaining({ name: 'SID', value: 'sid-val' })
+    ]))
+  })
+
+  it('imports DevTools Cookies-table TSV copies and Netscape cookies.txt exports', () => {
+    const tsv = [
+      'Name\tValue\tDomain\tPath\tExpires / Max-Age\tSize\tHttpOnly\tSecure\tSameSite',
+      'SAPISID\tsap-val\t.google.com\t/\t2033-05-18T03:33:20.000Z\t20\t\t✓\tNone',
+      '__Secure-1PSID\tpsid-val\t.google.com\t/\t2033-05-18T03:33:20.000Z\t20\t✓\t✓\tNone',
+      'OSID\tgem-osid\tgemini.google.com\t/\tSession\t10\t✓\t✓\t'
+    ].join('\r\n')
+    expect(parseGeminiWebCredentials(tsv, 1000).cookies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'SAPISID', value: 'sap-val', domain: '.google.com' }),
+      expect.objectContaining({ name: '__Secure-1PSID', value: 'psid-val', domain: '.google.com' }),
+      expect.objectContaining({ name: 'OSID', value: 'gem-osid', domain: undefined, expirationDate: undefined })
+    ]))
+
+    const netscape = [
+      '# Netscape HTTP Cookie File',
+      '#HttpOnly_.google.com\tTRUE\t/\tTRUE\t2000000000\t__Secure-1PSID\tpsid-val',
+      '.google.com\tTRUE\t/\tTRUE\t2000000000\tSAPISID\tsap-val',
+      '#HttpOnly_gemini.google.com\tFALSE\t/\tTRUE\t2000000000\tOSID\tgem-osid'
+    ].join('\n')
+    expect(parseGeminiWebCredentials(netscape, 1000).cookies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'SAPISID', value: 'sap-val', domain: '.google.com', expirationDate: 2000000000 }),
+      expect.objectContaining({ name: '__Secure-1PSID', value: 'psid-val', domain: '.google.com' }),
+      expect.objectContaining({ name: 'OSID', value: 'gem-osid', domain: undefined, url: 'https://gemini.google.com/' })
+    ]))
+  })
 })
 
 function makeSession(initial: Cookie[]) {

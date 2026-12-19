@@ -12,21 +12,41 @@ export function isGoogleSessionCookie(name: string): boolean {
   return (GOOGLE_SESSION_COOKIE_NAMES as readonly string[]).includes(name)
 }
 
+const HOST_SCOPED_COOKIE_NAMES = new Set(['OSID', '__Secure-OSID', 'LSID', '__Host-1PLSID', '__Host-3PLSID', '__Host-GAPS'])
+
+function cookieScopeScore(cookie: { name: string; domain?: string; hostOnly?: boolean }): number {
+  if (cookie.domain === undefined && cookie.hostOnly === undefined) return 0
+  const host = cookie.domain?.replace(/^\./, '').toLowerCase() ?? ''
+  const hostOnly = cookie.hostOnly ?? Boolean(cookie.domain && !cookie.domain.startsWith('.'))
+  if (HOST_SCOPED_COOKIE_NAMES.has(cookie.name)) {
+    return hostOnly ? 3 : host === 'google.com' ? 1 : 2
+  }
+  // Shared Google session cookies belong to `.google.com`; a stale host-only cookie on a
+  // subdomain must not shadow the fresh domain cookie within the same origin query.
+  if (host === 'google.com' && !hostOnly) return 3
+  return hostOnly ? 1 : 2
+}
+
 /**
  * Merge cookies ordered from lowest to highest origin precedence, keeping at
  * most one value per cookie name within each origin.
  */
 export function mergeGoogleCookies(
-  cookieGroups: ReadonlyArray<ReadonlyArray<{ name: string; value: string }>>
+  cookieGroups: ReadonlyArray<ReadonlyArray<{ name: string; value: string; domain?: string; hostOnly?: boolean }>>
 ): Array<{ name: string; value: string }> {
   const merged = new Map<string, string>()
   for (const cookies of cookieGroups) {
-    const namesAtOrigin = new Set<string>()
+    const bestAtOrigin = new Map<string, { value: string; score: number }>()
     for (const cookie of cookies) {
-      if (cookie.value && !namesAtOrigin.has(cookie.name)) {
-        namesAtOrigin.add(cookie.name)
-        merged.set(cookie.name, cookie.value)
+      if (!cookie.value) continue
+      const score = cookieScopeScore(cookie)
+      const prev = bestAtOrigin.get(cookie.name)
+      if (!prev || score > prev.score) {
+        bestAtOrigin.set(cookie.name, { value: cookie.value, score })
       }
+    }
+    for (const [name, entry] of bestAtOrigin) {
+      merged.set(name, entry.value)
     }
   }
   return [...merged.entries()].map(([name, value]) => ({ name, value }))

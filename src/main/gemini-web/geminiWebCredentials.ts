@@ -13,6 +13,7 @@ import {
   invalidateGeminiWebBootstrap,
   probeGeminiWebSession
 } from './geminiWebClient'
+import { logGeminiWebAuthDiagnostic, summarizeGeminiWebCookies } from './geminiWebDiagnostics'
 import {
   GEMINI_WEB_COOKIE_ORIGINS,
   GEMINI_WEB_ORIGIN,
@@ -23,6 +24,17 @@ import {
 const invalidInput = '请粘贴 Gemini 网页版的 Cookie 请求标头、Copy as cURL 命令或 Cookie JSON。'
 
 export class GeminiWebCredentialError extends Error {}
+
+export function geminiWebCookieHostDefaults(name: string): { host: string; hostOnly?: boolean } {
+  // Since Google's 2026-11 cookie contract, gemini.google.com requires its own
+  // host-only OSID cookie; scoping OSID to .google.com sends Gemini's OSID to
+  // accounts.google.com / www.google.com and can leave Gemini without a valid OSID.
+  if (name === 'OSID' || name === '__Secure-OSID') return { host: 'gemini.google.com', hostOnly: true }
+  if (name === 'LSID' || name === '__Host-1PLSID' || name === '__Host-3PLSID' || name === '__Host-GAPS' || name === 'ACCOUNT_CHOOSER') {
+    return { host: 'accounts.google.com', hostOnly: name.startsWith('__Host-') }
+  }
+  return { host: 'google.com', hostOnly: false }
+}
 
 export function parseGeminiWebCredentials(
   rawInput: string,
@@ -36,6 +48,7 @@ export function parseGeminiWebCredentials(
     missingSigningCookieMessage: '缺少有效的 Google 登录 Cookie（SAPISID、__Secure-1PAPISID 或 __Secure-3PAPISID）。请从已登录的 gemini.google.com 请求重新复制。',
     authUserFromUrl: geminiWebAuthUserFromUrl,
     parseAuthUserHeader: parseGoogleAuthUser,
+    cookieHostDefaults: geminiWebCookieHostDefaults,
     onError: (message) => new GeminiWebCredentialError(message)
   }, now)
 }
@@ -61,7 +74,17 @@ export function withGeminiWebCredentials<T>(accountId: string, fn: () => Promise
 
 /** Runs with the account's credential lock held. */
 export async function importGeminiWebCredentials(accountId: string, rawInput: string): Promise<GeminiWebUserProfile> {
-  const imported = parseGeminiWebCredentials(rawInput)
+  let imported: ReturnType<typeof parseGeminiWebCredentials>
+  try {
+    imported = parseGeminiWebCredentials(rawInput)
+  } catch (error) {
+    logGeminiWebAuthDiagnostic({
+      stage: 'import-verify',
+      outcome: 'invalid-input',
+      cookiePresence: summarizeGeminiWebCookies([])
+    })
+    throw error
+  }
   const ses = electronSession.fromPartition(partitionForAccount(accountId))
   const snapshot = async () => (await ses.cookies.get({}))
     .filter((cookie): cookie is Cookie & { domain: string } => {

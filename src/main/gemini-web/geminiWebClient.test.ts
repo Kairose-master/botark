@@ -46,7 +46,8 @@ vi.mock('../muse/accountProxy', () => ({ applyProxyToPartition: async () => unde
 vi.mock('../webContentsViewManager', () => ({ partitionForAccount: (id: string) => id }))
 
 const APP_HTML = `<!doctype html><html><body>
-  <script>window.WIZ_global_data = {"SNlM0e":"at-fixture-token","FdrFJe":"bl-fixture","qNYULb":"-99","opf0pb":"person@example.com"};</script>
+  <script>window.WIZ_global_data = {"SNlM0e":"at-fixture-token","FdrFJe":"-8675658056195183585","cfb2h":"boq_gemini-web-uiserver_fixture","opf0pb":"person@example.com","eptZe":"/_/BardChatUi/"};</script>
+  <a class="gb_cd" href="https://accounts.google.com/ServiceLogin?passive=1209600&amp;osid=1&amp;continue=https://gemini.google.com/app">Add another account</a>
   <div>Google AI Ultra</div>
   <script>AF_initDataCallback({key: 'ds:0', data:[[["c_bootstrap1234567", "From bootstrap", [1700000000, 0]]]]});</script>
 </body></html>`
@@ -111,7 +112,7 @@ describe('Gemini Web session probing', () => {
     expect(fetchRpc).not.toHaveBeenCalled()
   })
 
-  it('verifies /app bootstrap with SAPISIDHASH and a clean Chrome User-Agent', async () => {
+  it('verifies /app bootstrap with browser navigation headers (no SAPISIDHASH) and accepts signed-in OneBar ServiceLogin links (#157)', async () => {
     fetchRpc.mockResolvedValueOnce(withUrl(htmlResponse(APP_HTML), `${GEMINI_WEB_ORIGIN}/app`))
     const probe = await probeGeminiWebSession('acct')
     expect(probe).toMatchObject({
@@ -121,27 +122,73 @@ describe('Gemini Web session probing', () => {
     const [url, req] = fetchRpc.mock.lastCall!
     expect(url).toBe(`${GEMINI_WEB_ORIGIN}/app`)
     const headers = new Headers(req.headers)
-    expect(headers.get('Authorization')).toMatch(/^SAPISIDHASH /)
+    expect(headers.get('Authorization')).toBeNull()
+    expect(headers.get('Origin')).toBeNull()
+    expect(headers.get('X-Same-Domain')).toBeNull()
+    expect(headers.get('Accept')).toContain('text/html')
+    expect(headers.get('Sec-Fetch-Mode')).toBe('navigate')
+    expect(headers.get('Sec-Fetch-Dest')).toBe('document')
     expect(headers.get('User-Agent')).toContain('Chrome/')
     expect(headers.get('User-Agent')).not.toContain('Electron')
     expect(headers.get('User-Agent')).not.toContain('BotArk')
     expect(req.credentials).toBe('include')
+    expect(req.redirect).toBe('manual')
   })
 
-  it('falls back across multi-account authuser indices on 401 and persists the verified index', async () => {
-    fetchRpc.mockImplementation(async (_url, req) => {
-      const authUser = new Headers(req.headers).get('X-Goog-AuthUser')
-      if (authUser !== '2') return new Response('Unauthorized', { status: 401 })
+  it('falls back across multi-account authuser indices on 401/404 and persists the verified index', async () => {
+    const requestedPaths: string[] = []
+    fetchRpc.mockImplementation(async (url) => {
+      const pathname = new URL(url).pathname
+      requestedPaths.push(pathname)
+      if (pathname === '/u/1/app') return new Response('Not found', { status: 404 })
+      if (!pathname.startsWith('/u/2/')) return new Response('Unauthorized', { status: 401 })
       return withUrl(htmlResponse(APP_HTML), `${GEMINI_WEB_ORIGIN}/u/2/app?authuser=2`)
     })
     await expect(probeGeminiWebSession('acct', '0')).resolves.toMatchObject({ signedIn: true })
-    expect(fetchRpc.mock.calls.map(([, req]) => new Headers(req.headers).get('X-Goog-AuthUser'))).toEqual(['0', '1', '2'])
+    expect(requestedPaths).toEqual(['/app', '/u/1/app', '/u/2/app'])
     await expect(getGeminiWebAuthUser('acct')).resolves.toBe('2')
   })
 
-  it('detects redirects to Google ServiceLogin as an expired / signed-out session', async () => {
+  it('follows the passive ServiceLogin?osid=1 -> SetOSID -> /app bootstrap chain and classifies /sorry as a security block', async () => {
+    fetchRpc
+      .mockResolvedValueOnce(new Response(null, {
+        status: 302,
+        headers: { location: 'https://accounts.google.com/ServiceLogin?passive=1209600&osid=1&continue=https://gemini.google.com/app' }
+      }))
+      .mockResolvedValueOnce(new Response(null, {
+        status: 302,
+        headers: {
+          location: 'https://gemini.google.com/accounts/SetOSID?osidt=fixture',
+          'set-cookie': 'OSID=fixture-osid; Domain=gemini.google.com; Path=/; Secure; HttpOnly'
+        }
+      }))
+      .mockResolvedValueOnce(new Response(null, {
+        status: 302,
+        headers: { location: 'https://gemini.google.com/app?pli=1' }
+      }))
+      .mockResolvedValueOnce(withUrl(htmlResponse(APP_HTML), 'https://gemini.google.com/app?pli=1'))
+
+    await expect(probeGeminiWebSession('acct')).resolves.toMatchObject({ signedIn: true })
+    expect(fetchRpc.mock.calls.map(([u]) => u)).toEqual([
+      'https://gemini.google.com/app',
+      'https://accounts.google.com/ServiceLogin?passive=1209600&osid=1&continue=https://gemini.google.com/app',
+      'https://gemini.google.com/accounts/SetOSID?osidt=fixture',
+      'https://gemini.google.com/app?pli=1'
+    ])
+
+    fetchRpc.mockReset()
+    fetchRpc.mockResolvedValueOnce(new Response(null, {
+      status: 302,
+      headers: { location: 'https://www.google.com/sorry/index?continue=https://gemini.google.com/app' }
+    }))
+    const blocked = await probeGeminiWebSession('acct')
+    expect(blocked).toMatchObject({ signedIn: false, reason: 'rate-limited' })
+    if (!blocked.signedIn) expect(blocked.message).toContain('人机验证')
+  })
+
+  it('detects redirects to Google ServiceLogin sign-in as an expired / signed-out session', async () => {
     fetchRpc.mockImplementation(async () =>
-      withUrl(new Response('<html>Sign in</html>'), 'https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app')
+      new Response(null, { status: 302, headers: { location: 'https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app' } })
     )
     await expect(probeGeminiWebSession('acct')).resolves.toMatchObject({ signedIn: false, reason: 'unauthorized' })
   })
@@ -193,21 +240,21 @@ describe('Gemini Web conversation RPCs', () => {
   it('loads, renames, and deletes cloud conversations', async () => {
     const convHtml = `<!doctype html><html><script>WIZ_global_data = {"SNlM0e":"tok"};</script>
       <script>AF_initDataCallback({key: 'ds:1', data:[null, [[["r_u1", ["Hi"], null, [1700000000, 0]], [["rc_a1", ["Hello!"], null, [1700000001, 0]]]]]]});</script></html>`
-    fetchRpc.mockResolvedValueOnce(htmlResponse(convHtml, `${GEMINI_WEB_ORIGIN}/app/c_conv1234567890`))
+    fetchRpc.mockResolvedValueOnce(htmlResponse(convHtml, `${GEMINI_WEB_ORIGIN}/app/conv1234567890`))
     const transcript = await fetchGeminiWebConversation('acct', 'conv1234567890')
     expect(transcript.messages.map((m) => [m.role, m.text])).toEqual([['user', 'Hi'], ['assistant', 'Hello!']])
     expect(transcript.lastTurn).toEqual({ conversationId: 'c_conv1234567890', responseId: 'r_u1', candidateId: 'rc_a1' })
 
     fetchRpc.mockResolvedValueOnce(htmlResponse(APP_HTML))
-    fetchRpc.mockResolvedValueOnce(new Response(`)]}'\n${wrb('z6a0Od', [])}`))
+    fetchRpc.mockResolvedValueOnce(new Response(`)]}'\n${wrb('MUAZcd', [null, ['c_conv1234567890', 'Renamed']])}`))
     await renameGeminiWebConversation('acct', 'c_conv1234567890', 'Renamed')
 
-    fetchRpc.mockResolvedValueOnce(new Response(`)]}'\n${wrb('ST9vvd', [])}`))
+    fetchRpc.mockResolvedValueOnce(new Response(`)]}'\n${wrb('GzXR5e', [])}`))
     await deleteGeminiWebConversation('acct', 'c_conv1234567890')
     const rpcIds = fetchRpc.mock.calls
       .filter(([, req]) => req.method === 'POST')
       .map(([, req]) => JSON.parse(new URLSearchParams(String(req.body)).get('f.req')!)[0][0][0])
-    expect(rpcIds).toEqual(['z6a0Od', 'ST9vvd'])
+    expect(rpcIds).toEqual(['MUAZcd', 'GzXR5e'])
   })
 })
 
@@ -262,10 +309,13 @@ describe('Gemini Web StreamGenerate turns', () => {
       onEvent: (e) => followEvents.push(e)
     })
     await vi.waitFor(() => expect(followEvents.some((e) => e.type === 'stream' && e.done)).toBe(true))
-    const [, followReq] = fetchRpc.mock.lastCall!
+    const [followUrl, followReq] = fetchRpc.mock.lastCall!
+    expect(followUrl).toContain('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate')
     const freq = JSON.parse(new URLSearchParams(String(followReq.body)).get('f.req')!)
-    const inner = JSON.parse(JSON.parse(freq[0][0][1])[1])
-    expect(inner).toEqual([['Next'], null, ['c_new1234567890', 'r_1', 'rc_1']])
+    expect(freq[0]).toBeNull()
+    const inner = JSON.parse(freq[1])
+    expect(inner[0][0]).toBe('Next')
+    expect(inner[2].slice(0, 3)).toEqual(['c_new1234567890', 'r_1', 'rc_1'])
   })
 
   it('rejects pre-acceptance HTTP errors without emitting accepted', async () => {
@@ -289,7 +339,7 @@ describe('Gemini Web StreamGenerate turns', () => {
     fetchRpc.mockResolvedValueOnce(streamResponse([
       ")]}'\n\n" + wrb('hNvQHb', [[[['c_rec1234567890', 'r_u1', 'rc_recovered']], ['Recov']]])
     ], { failAfterFirst: true }))
-    fetchRpc.mockResolvedValueOnce(htmlResponse(convHtml, `${GEMINI_WEB_ORIGIN}/app/c_rec1234567890`))
+    fetchRpc.mockResolvedValueOnce(htmlResponse(convHtml, `${GEMINI_WEB_ORIGIN}/app/rec1234567890`))
 
     const events: GeminiWebTurnEvent[] = []
     await sendAndStreamGeminiWebMessage({
@@ -336,7 +386,7 @@ describe('PR #146 review regressions (client & IPC)', () => {
   it('emits a terminal 502 error on an empty existing-chat stream when history recovery finds no reply', async () => {
     const emptyConvHtml = `<!doctype html><html><script>WIZ_global_data = {"SNlM0e":"tok"};</script>
       <script>AF_initDataCallback({key: 'ds:1', data:[null, [[["r_u1", ["Earlier"], null, [1700000000, 0]], [["rc_a1", ["Earlier reply"], null, [1700000001, 0]]]]]]});</script></html>`
-    fetchRpc.mockResolvedValueOnce(htmlResponse(emptyConvHtml, `${GEMINI_WEB_ORIGIN}/app/c_empty123456789`))
+    fetchRpc.mockResolvedValueOnce(htmlResponse(emptyConvHtml, `${GEMINI_WEB_ORIGIN}/app/empty123456789`))
     await fetchGeminiWebConversation('acct', 'c_empty123456789')
     fetchRpc.mockClear()
 
@@ -345,7 +395,7 @@ describe('PR #146 review regressions (client & IPC)', () => {
       ")]}'\n\n" + wrb('hNvQHb', [])
     ]))
     for (let i = 0; i < 3; i++) {
-      fetchRpc.mockResolvedValueOnce(htmlResponse(emptyConvHtml, `${GEMINI_WEB_ORIGIN}/app/c_empty123456789`))
+      fetchRpc.mockResolvedValueOnce(htmlResponse(emptyConvHtml, `${GEMINI_WEB_ORIGIN}/app/empty123456789`))
     }
     const events: GeminiWebTurnEvent[] = []
     await sendAndStreamGeminiWebMessage({
@@ -357,7 +407,7 @@ describe('PR #146 review regressions (client & IPC)', () => {
       done: true, error: { status: 502, message: expect.stringContaining('no StreamGenerate payload') }
     })
     // Exactly 3 recovery fetches (no duplicate loop in catch).
-    expect(fetchRpc.mock.calls.filter(([u]) => u.includes('/app/c_empty123456789'))).toHaveLength(3)
+    expect(fetchRpc.mock.calls.filter(([u]) => u.includes('/app/empty123456789'))).toHaveLength(3)
   })
 
   it('surfaces first-frame null-payload 401 before acceptance with HTTP status and neutral activity text', async () => {
@@ -384,9 +434,9 @@ describe('PR #146 review regressions (client & IPC)', () => {
     await fetchGeminiWebConversation('acct', 'bare1234567890')
 
     fetchRpc.mockResolvedValueOnce(htmlResponse(APP_HTML))
-    fetchRpc.mockResolvedValueOnce(new Response(`)]}'\n${wrb('z6a0Od', [])}`))
+    fetchRpc.mockResolvedValueOnce(new Response(`)]}'\n${wrb('MUAZcd', [null, ['c_bare1234567890', 'Renamed']])}`))
     await renameGeminiWebConversation('acct', 'bare1234567890', 'Renamed')
-    fetchRpc.mockResolvedValueOnce(new Response(`)]}'\n${wrb('ST9vvd', [])}`))
+    fetchRpc.mockResolvedValueOnce(new Response(`)]}'\n${wrb('GzXR5e', [])}`))
     await deleteGeminiWebConversation('acct', 'bare1234567890')
 
     const payloads = fetchRpc.mock.calls
@@ -396,12 +446,12 @@ describe('PR #146 review regressions (client & IPC)', () => {
         return [outer[0][0][0], JSON.parse(outer[0][0][1])]
       })
     expect(payloads).toEqual([
-      ['z6a0Od', ['c_bare1234567890', 'Renamed']],
-      ['ST9vvd', ['c_bare1234567890']]
+      ['MUAZcd', [null, [['title']], ['c_bare1234567890', 'Renamed']]],
+      ['GzXR5e', ['c_bare1234567890']]
     ])
 
-    // Cursor was cleared: next send must re-read /app/c_bare1234567890 before posting.
-    fetchRpc.mockResolvedValueOnce(htmlResponse(convHtml, `${GEMINI_WEB_ORIGIN}/app/c_bare1234567890`))
+    // Cursor was cleared: next send must re-read /app/bare1234567890 before posting.
+    fetchRpc.mockResolvedValueOnce(htmlResponse(convHtml, `${GEMINI_WEB_ORIGIN}/app/bare1234567890`))
     fetchRpc.mockResolvedValueOnce(htmlResponse(APP_HTML))
     fetchRpc.mockResolvedValueOnce(streamResponse([
       ")]}'\n\n" + wrb('hNvQHb', [[[['c_bare1234567890', 'r_2', 'rc_2']], ['Next']]])
@@ -411,7 +461,7 @@ describe('PR #146 review regressions (client & IPC)', () => {
       accountId: 'acct', conversationId: 'bot-1', sessionId: 'bare1234567890', text: 'Again', onEvent: (e) => events.push(e)
     })
     await vi.waitFor(() => expect(events.some((e) => e.type === 'stream' && e.done)).toBe(true))
-    expect(fetchRpc.mock.calls.some(([u]) => u.includes('/app/c_bare1234567890'))).toBe(true)
+    expect(fetchRpc.mock.calls.some(([u]) => u.includes('/app/bare1234567890'))).toBe(true)
   })
 
   it('fetches allowlisted Google media through the partition and follows same-allowlist redirects', async () => {
