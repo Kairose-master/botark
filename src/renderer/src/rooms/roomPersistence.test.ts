@@ -121,7 +121,7 @@ it('round-trips every room and message field in order across flush and rehydrate
           text: '[FINAL]\nDone',
           final: true,
           localOnly: true,
-          media: [{ path: '/tmp/chart.png', mimeType: 'image/png' }],
+          media: [{ kind: 'image', path: '/tmp/chart.png', mimeType: 'image/png' }],
           mediaSource: { accountId: 'acc-b', platform: 'grok', agentId: 'agent-b', sessionId: 'sess-b' },
           createdAt: 1_760_000_000_300
         },

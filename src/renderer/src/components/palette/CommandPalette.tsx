@@ -10,7 +10,7 @@ import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { useOverlayLock } from '@/lib/overlay'
 import { botMatches } from '@/lib/selectors'
-import { buildSearchSnippet, searchRoomMessages } from '@/lib/conversationSearch'
+import { buildSearchSnippet, messageTextIncludes, searchRoomMessages } from '@/lib/conversationSearch'
 import { focusRoomMessage } from '@/rooms/roomFocus'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { RoomAvatarCluster } from '@/rooms/RoomAvatarCluster'
@@ -162,7 +162,7 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
         if (!history) continue
         for (let i = history.length - 1; i >= 0; i--) {
           const message = history[i]!
-          if (!message.text.toLowerCase().includes(wanted)) continue
+          if (!messageTextIncludes(message, wanted)) continue
           hits.push({
             key: `msg:${bot.id}:${message.id}`,
             title: bot.name,

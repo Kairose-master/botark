@@ -1,11 +1,11 @@
 import { create } from 'zustand'
-import { persist, type PersistStorage } from 'zustand/middleware'
+import { persist } from 'zustand/middleware'
 import { adapterRegistry } from '@adapters/registry'
 import { AdapterError, type ConnectionStatus, type IncomingMessage, type SendReceipt } from '@adapters/types'
 import { createId } from '@shared/id'
 import { getBridge } from '@/lib/bridge'
 import { cancelPlatformTurn, useBotStore } from '@/store/botStore'
-import { createSafeStorage, SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout } from '@/store/delivery'
+import { SEND_HARD_TIMEOUT_MS, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout } from '@/store/delivery'
 import type { Bot } from '@/types'
 import {
   classifyRoomReply,
@@ -26,6 +26,7 @@ import {
   type RoomMessage,
   type RoomReference
 } from './model'
+import { createShardedRoomStorage } from './roomStorage'
 import { requestedTool } from './toolRequests'
 
 export interface RoomTurnProgress {
@@ -58,44 +59,26 @@ function roomStorageBacking(): Storage | undefined {
 }
 
 const ROOMS_STORAGE_KEY = 'botark-collaboration-rooms'
-let storedRooms: {
-  backing: Storage
-  name: string
-  rooms?: CollabRoom[]
-  version?: number
-} | undefined
-const safeRoomStorage = createSafeStorage(roomStorageBacking, () => { storedRooms = undefined }, { debounceMs: 350 })
+let warnedRoomStorage = false
+const roomPersistence = createShardedRoomStorage({
+  name: ROOMS_STORAGE_KEY,
+  backing: roomStorageBacking,
+  onError: (error) => {
+    if (warnedRoomStorage) return
+    warnedRoomStorage = true
+    console.warn('[rooms] could not save collaboration rooms:', error instanceof Error ? error.name : 'error')
+  },
+  debounceMs: 350
+})
 
-export const flushRoomPersistence = safeRoomStorage.flush
+export const flushRoomPersistence = roomPersistence.flush
 
 export function clearRoomPersistence(): void {
-  storedRooms = undefined
-  safeRoomStorage.removeItem(ROOMS_STORAGE_KEY)
+  roomPersistence.storage.removeItem(ROOMS_STORAGE_KEY)
 }
 
 if (typeof window !== 'undefined') {
   window.addEventListener?.('pagehide', flushRoomPersistence)
-}
-
-const roomStorage: PersistStorage<Pick<RoomState, 'rooms'>> = {
-  getItem(name) {
-    const backing = roomStorageBacking()
-    const value = safeRoomStorage.getItem(name)
-    storedRooms = backing ? { backing, name } : undefined
-    return value ? JSON.parse(value) : null
-  },
-  setItem(name, item) {
-    const backing = roomStorageBacking()
-    if (!backing) return
-    const previous = storedRooms?.backing === backing && storedRooms.name === name ? storedRooms : undefined
-    if (previous?.rooms === item.state.rooms && previous.version === item.version) return
-    storedRooms = { backing, name, rooms: item.state.rooms, version: item.version }
-    safeRoomStorage.setItem(name, () => JSON.stringify(item))
-  },
-  removeItem(name) {
-    storedRooms = undefined
-    safeRoomStorage.removeItem(name)
-  }
 }
 
 export const useRooms = create<RoomState>()(
@@ -111,13 +94,10 @@ export const useRooms = create<RoomState>()(
     }),
     {
       name: ROOMS_STORAGE_KEY,
-      storage: roomStorage,
+      storage: roomPersistence.storage,
       partialize: (s) => ({ rooms: s.rooms }),
       onRehydrateStorage: () => (state) => {
-        if (state && storedRooms) {
-          storedRooms.rooms = state.rooms
-          storedRooms.version = 0
-        }
+        if (state) roomPersistence.rebindRestored(state.rooms)
       },
       merge: (persisted, current) => {
         const raw = persisted && typeof persisted === 'object' ? (persisted as { rooms?: unknown }) : {}
