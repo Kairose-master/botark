@@ -17,6 +17,7 @@ import {
   findAntigravityTurn,
   isAllowedAntigravityUrl,
   JspbStreamBodyParser,
+  MESSAGE_DELIVERY_STRATEGY,
   mergeAntigravityCookies,
   mergeTrajectorySteps,
   parseAgentStateUpdate,
@@ -171,15 +172,89 @@ describe('antigravityProtocol JSPB builders & parsers', () => {
       cascadeId: 'cas-99',
       text: 'Follow up',
       modelEnum: 7,
+      clientMessageId: 'msg-2'
+    })
+    expect(JSON.parse(JSON.stringify(send))).toEqual([
+      'cas-99',
+      'Follow up',
+      null,
+      null,
+      MESSAGE_DELIVERY_STRATEGY.NEXT_INVOCATION,
+      null,
+      [7],
+      null,
+      null,
+      null,
+      null,
+      null,
+      'msg-2'
+    ])
+    expect(send[0]).toBe('cas-99') // field 1: cascadeId
+    expect(send[1]).toBe('Follow up') // field 2: messageText
+    expect(send[3]).toBeNull() // field 4: items omitted for plain text
+    expect(send[4]).toBe(MESSAGE_DELIVERY_STRATEGY.NEXT_INVOCATION) // field 5: deliveryStrategy
+    expect(send[5]).toBeNull() // field 6: continueExecution omitted when text is present
+    expect(send[6]).toEqual([7]) // field 7: configOverrides.model
+    expect(send[12]).toBe('msg-2') // field 13: clientMessageId
+  })
+
+  it('builds SendUserCascadeMessageRequest payloads accepted by the first-party server contract', () => {
+    const withModelAndText = buildSendUserCascadeMessageReq({
+      cascadeId: 'cas-99',
+      text: 'Follow up',
+      modelEnum: 7,
       continueExecution: true,
       clientMessageId: 'msg-2'
     })
-    expect(send[0]).toBe('cas-99') // field 1
-    expect(send[1]).toBe('Follow up') // field 2
-    expect(send[3]).toEqual([['Follow up']]) // field 4
-    expect(send[5]).toBe(true) // field 6
-    expect(send[6]).toEqual([7]) // field 7
-    expect(send[12]).toBe('msg-2') // field 13
+    expect(withModelAndText[3]).toBeNull()
+    expect(withModelAndText[4]).toBe(MESSAGE_DELIVERY_STRATEGY.NEXT_INVOCATION)
+    expect(withModelAndText[5]).toBeNull()
+
+    const queued = buildSendUserCascadeMessageReq({
+      cascadeId: 'cas-99',
+      text: 'Queue behind running turn',
+      deliveryStrategy: MESSAGE_DELIVERY_STRATEGY.WHEN_IDLE
+    })
+    expect(JSON.parse(JSON.stringify(queued))).toEqual([
+      'cas-99',
+      'Queue behind running turn',
+      null,
+      null,
+      MESSAGE_DELIVERY_STRATEGY.WHEN_IDLE
+    ])
+
+    const continueOnly = buildSendUserCascadeMessageReq({
+      cascadeId: 'cas-99',
+      text: '',
+      modelEnum: 7,
+      continueExecution: true,
+      clientMessageId: 'msg-continue'
+    })
+    expect(continueOnly[0]).toBe('cas-99')
+    expect(continueOnly[1]).toBeNull()
+    expect(continueOnly[3]).toBeNull()
+    expect(continueOnly[4]).toBeNull()
+    expect(continueOnly[5]).toBe(true)
+    expect(continueOnly[6]).toBeNull()
+    expect(continueOnly[12]).toBe('msg-continue')
+
+    const withScopeItems = buildSendUserCascadeMessageReq({
+      cascadeId: 'cas-99',
+      text: 'Check @file.ts',
+      items: [['Check '], [null, ['file:///file.ts']]]
+    })
+    expect(withScopeItems[1]).toBe('Check @file.ts')
+    expect(withScopeItems[3]).toEqual([['Check '], [null, ['file:///file.ts']]])
+    expect(withScopeItems[4]).toBe(MESSAGE_DELIVERY_STRATEGY.NEXT_INVOCATION)
+
+    expect(() => buildSendUserCascadeMessageReq({ cascadeId: 'cas-99', text: '   ' })).toThrow(
+      'message_text or items'
+    )
+    expect(() => buildSendUserCascadeMessageReq({
+      cascadeId: 'cas-99',
+      text: 'hi',
+      deliveryStrategy: MESSAGE_DELIVERY_STRATEGY.UNSPECIFIED
+    })).toThrow('delivery strategy')
   })
 
   it('parses UserProfile, Models, and ConversationsList', () => {
@@ -512,5 +587,149 @@ describe('Antigravity turn streaming', () => {
     expect(cancelReader).toHaveBeenCalledOnce()
     expect(releaseReader).toHaveBeenCalledOnce()
     expect(fetchRpc).toHaveBeenCalledTimes(2)
+  })
+
+  it('sends turn-2+ follow-ups accepted by the SendUserCascadeMessage server contract (#167)', async () => {
+    const { sendAndStreamAntigravityMessage, setAntigravityAccountPrefs } = await import('./antigravityClient')
+    const accountId = 'turn2-contract-account'
+    setAntigravityAccountPrefs(accountId, { modelEnum: 7 })
+
+    const validateFollowUp = (body: unknown): string | null => {
+      const req = Array.isArray(body) ? body : null
+      if (!req || typeof req[0] !== 'string' || !req[0]) return 'cascade_id is required'
+      const messageText = req[1]
+      const items = req[3]
+      const deliveryStrategy = req[4]
+      const continueExecution = req[5]
+      const configOverrides = req[6]
+      const clientMessageId = req[12]
+      const hasText = typeof messageText === 'string' && messageText.trim().length > 0
+      const hasItems = Array.isArray(items) && items.length > 0
+      if (continueExecution === true) {
+        return hasText || hasItems ? 'continue_execution cannot accompany message_text or items' : null
+      }
+      if (!hasText && !hasItems) return 'message_text or items is required'
+      if (deliveryStrategy !== 1 && deliveryStrategy !== 2) return 'delivery_strategy must be set'
+      if (
+        hasText &&
+        hasItems &&
+        items.length === 1 &&
+        Array.isArray(items[0]) &&
+        items[0].length === 1 &&
+        items[0][0] === messageText
+      ) {
+        return 'plain message_text must not be duplicated into items'
+      }
+      if (
+        configOverrides != null &&
+        (!Array.isArray(configOverrides) || typeof configOverrides[0] !== 'number' || configOverrides[0] <= 0)
+      ) {
+        return 'config_overrides.model must be a positive enum'
+      }
+      if (clientMessageId != null && typeof clientMessageId !== 'string') return 'client_message_id must be a string'
+      return null
+    }
+
+    expect(validateFollowUp([
+      'cas-1', 'Follow up', null, [['Follow up']], null, true, [7], null, null, null, null, null, 'msg-2'
+    ])).toBeTruthy()
+
+    const sentBodies: Array<{ method: string; body: unknown[] }> = []
+    fetchRpc.mockImplementation(async (url, init) => {
+      const method = url.split('/').pop()!
+      const body = JSON.parse(String(init.body)) as unknown[]
+      if (method === 'StartCascade') {
+        sentBodies.push({ method, body })
+        return Response.json(['cas-1'])
+      }
+      if (method === 'SendUserCascadeMessage') {
+        sentBodies.push({ method, body })
+        const violation = validateFollowUp(body)
+        if (violation) {
+          return Response.json([3, 'Request contains an invalid argument.'], { status: 400 })
+        }
+        return Response.json(['cas-1'])
+      }
+      if (method === 'StreamAgentStateUpdates') {
+        const latest = sentBodies[sentBodies.length - 1]!
+        const isStart = latest.method === 'StartCascade'
+        const prompt = String(latest.body[1])
+        const clientMessageId = String(isStart ? latest.body[13] : latest.body[12])
+        const baseIndex = sentBodies.length === 1 ? 0 : (sentBodies.length - 1) * 2
+        const input: unknown[] = [CORTEX_STEP_TYPE.USER_INPUT]
+        const userInput: unknown[] = [null, prompt]
+        userInput[18] = clientMessageId
+        input[18] = userInput
+        const reply: unknown[] = [CORTEX_STEP_TYPE.PLANNER_RESPONSE]
+        reply[19] = [`Reply to: ${prompt}`]
+        const update: unknown[] = ['cas-1', 'traj-1', CASCADE_RUN_STATUS.IDLE]
+        update[6] = [[[baseIndex, baseIndex + 1], [input, reply], baseIndex + 2]]
+        const wire = new TextEncoder().encode(JSON.stringify([[[update]], [0, 'OK']]))
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(wire)
+            controller.close()
+          }
+        }), { status: 200 })
+      }
+      throw new Error(`Unexpected RPC ${method}`)
+    })
+
+    let cascadeId: string | undefined
+    for (const [index, prompt] of ['Turn 1', 'Second turn', 'Third turn'].entries()) {
+      const messageId = `msg-${index + 1}`
+      const events = vi.fn<(_event: import('./antigravityProtocol').AntigravityTurnEvent) => void>()
+      const ack = await sendAndStreamAntigravityMessage({
+        accountId,
+        conversationId: 'bot-1to1',
+        sessionId: cascadeId,
+        clientMessageId: messageId,
+        text: prompt,
+        onEvent: events
+      })
+      cascadeId = ack.cascadeId
+      expect(cascadeId).toBe('cas-1')
+      await vi.waitFor(() => {
+        expect(events.mock.lastCall?.[0]).toMatchObject({
+          type: 'stream',
+          messageId,
+          sessionId: 'cas-1',
+          done: true,
+          text: `Reply to: ${prompt}`
+        })
+      })
+    }
+
+    expect(sentBodies.map((entry) => entry.method)).toEqual([
+      'StartCascade',
+      'SendUserCascadeMessage',
+      'SendUserCascadeMessage'
+    ])
+    for (const followUp of sentBodies.slice(1)) {
+      expect(validateFollowUp(followUp.body)).toBeNull()
+    }
+    setAntigravityAccountPrefs(accountId, { modelEnum: undefined })
+  })
+
+  it('does not retry SendUserCascadeMessage when the server rejects it with gRPC 3', async () => {
+    const { sendAndStreamAntigravityMessage } = await import('./antigravityClient')
+    fetchRpc.mockResolvedValue(Response.json([3, 'Request contains an invalid argument.'], { status: 400 }))
+    const events = vi.fn<(_event: import('./antigravityProtocol').AntigravityTurnEvent) => void>()
+
+    await expect(sendAndStreamAntigravityMessage({
+      accountId: 'grpc3-account',
+      conversationId: 'bot-1to1',
+      sessionId: 'cas-1',
+      clientMessageId: 'msg-2',
+      text: 'Follow up',
+      onEvent: events
+    })).rejects.toMatchObject({
+      name: 'AntigravityRpcError',
+      status: 400,
+      grpcCode: 3,
+      message: 'Request contains an invalid argument.'
+    })
+    expect(fetchRpc).toHaveBeenCalledOnce()
+    expect(events.mock.lastCall?.[0]).toMatchObject({ type: 'activity', activityCode: 'idle', busy: false })
   })
 })

@@ -43,6 +43,7 @@ import {
   findAntigravityTurn,
   isAntigravitySigningCookie,
   JspbStreamBodyParser,
+  MESSAGE_DELIVERY_STRATEGY,
   mergeAntigravityCookies,
   mergeTrajectorySteps,
   parseAgents,
@@ -637,7 +638,12 @@ export async function sendAndStreamAntigravityMessage(
     const method = cascadeId ? 'SendUserCascadeMessage' : 'StartCascade'
     const payload = cascadeId
       ? buildSendUserCascadeMessageReq({
-          cascadeId, text, modelEnum: prefs.modelEnum, continueExecution: true, clientMessageId: messageId
+          cascadeId,
+          text,
+          modelEnum: prefs.modelEnum,
+          deliveryStrategy: MESSAGE_DELIVERY_STRATEGY.NEXT_INVOCATION,
+          continueExecution: !text.trim(),
+          clientMessageId: messageId
         })
       : buildStartCascadeReq({
           text, modelEnum: prefs.modelEnum, capsuleId: prefs.capsuleId, agentPath: prefs.agentPath,

@@ -57,6 +57,12 @@ export const CASCADE_RUN_STATUS = {
   BUSY: 4
 } as const
 
+export const MESSAGE_DELIVERY_STRATEGY = {
+  UNSPECIFIED: 0,
+  NEXT_INVOCATION: 1,
+  WHEN_IDLE: 2
+} as const
+
 export const CORTEX_STEP_TYPE = {
   UNSPECIFIED: 0,
   FINISH: 2,
@@ -300,20 +306,41 @@ export function buildStartCascadeReq(opts: {
 export function buildSendUserCascadeMessageReq(opts: {
   cascadeId: string
   text: string
+  items?: unknown[][]
   modelEnum?: number
+  deliveryStrategy?: number
   continueExecution?: boolean
   clientMessageId?: string
 }): unknown[] {
+  const items = opts.items && opts.items.length > 0 ? opts.items : undefined
+  const hasMessage = Boolean(opts.text.trim()) || Boolean(items)
+  const continueOnly = !hasMessage && Boolean(opts.continueExecution)
+  if (!hasMessage && !continueOnly) {
+    throw new Error('Antigravity SendUserCascadeMessage requires message_text or items')
+  }
   const req: unknown[] = []
   setField(req, 1, opts.cascadeId)
-  setField(req, 2, opts.text)
-  // Field 4: repeated TextOrScopeItem (field 1 = text)
-  setField(req, 4, [[opts.text]])
-  if (opts.continueExecution) setField(req, 6, true)
-  if (opts.modelEnum && opts.modelEnum > 0) {
-    const cfg: unknown[] = []
-    setField(cfg, 1, opts.modelEnum)
-    setField(req, 7, cfg)
+  if (continueOnly) {
+    // Field 6 (continue_execution) is only valid for an empty continuation nudge.
+    setField(req, 6, true)
+  } else {
+    // Field 2: message_text. Field 4 (items) is only for explicit TextOrScopeItem entries.
+    if (opts.text) setField(req, 2, opts.text)
+    if (items) setField(req, 4, items)
+    const strategy = opts.deliveryStrategy ?? MESSAGE_DELIVERY_STRATEGY.NEXT_INVOCATION
+    if (
+      strategy !== MESSAGE_DELIVERY_STRATEGY.NEXT_INVOCATION &&
+      strategy !== MESSAGE_DELIVERY_STRATEGY.WHEN_IDLE
+    ) {
+      throw new Error(`Invalid Antigravity message delivery strategy: ${strategy}`)
+    }
+    // Field 5: MessageDeliveryStrategy (required for follow-up user messages).
+    setField(req, 5, strategy)
+    if (opts.modelEnum && opts.modelEnum > 0) {
+      const cfg: unknown[] = []
+      setField(cfg, 1, opts.modelEnum)
+      setField(req, 7, cfg)
+    }
   }
   if (opts.clientMessageId) setField(req, 13, opts.clientMessageId)
   return req
