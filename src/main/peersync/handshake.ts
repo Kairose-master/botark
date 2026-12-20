@@ -220,12 +220,14 @@ export function buildPairingMsg1(options: {
 
 export function beginReconnectResponder(message: Uint8Array, options: {
   identity: PeerSyncIdentity
+  /** Reused across peer attempts so the local static key is imported once. */
+  staticKey?: import('../crypto/noise/index').NoiseStaticKeyPair
   expectedRemoteStatic: Uint8Array
   remotePeerId: string
   transportNonce?: CipherStateOptions
 }): { session: NoiseIKResponder; body: HandshakeBody } {
   const session = new NoiseIKResponder({
-    staticKey: options.identity.toStaticKey(),
+    staticKey: options.staticKey ?? options.identity.toStaticKey(),
     expectedRemoteStatic: options.expectedRemoteStatic,
     prologue: reconnectPrologue(options.identity.peerId, options.remotePeerId),
     transportNonce: options.transportNonce

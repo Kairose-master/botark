@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
-import { t } from '@/lib/i18n'
+import { useT } from '@/lib/i18n'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
 
 /** Settings tab beside mobile sync. The QR is a peer invite, not a phone pairing code. */
 export function PeerSyncSettingsPanel() {
+  const tr = useT()
   const state = usePeerSyncState()
   const [qr, setQr] = useState('')
   const [error, setError] = useState<string>()
@@ -46,40 +47,40 @@ export function PeerSyncSettingsPanel() {
   return (
     <section className="space-y-4">
       <div>
-        <h2 className="text-[18px] font-semibold text-ink">{t('Peer Sync')}</h2>
+        <h2 className="text-[18px] font-semibold text-ink">{tr('Peer Sync')}</h2>
         <p className="mt-1 max-w-xl text-[13px] text-ink-secondary">
-          {t('Pair another BotArk desktop on your LAN or Tailscale network. Human messages stay on that direct socket. Platform logins never leave this machine.')}
+          {tr('Pair another BotArk desktop on your LAN or Tailscale network. Human messages stay on that direct socket. Platform logins never leave this machine.')}
         </p>
       </div>
       {state?.disabledReason && (
         <p className="rounded-xl border border-status-error/25 bg-status-error/8 px-3 py-2 text-[13px] text-status-error">
-          {state.disabledReason} {t('PeerSync stays disabled until the OS keychain can store the identity. There is no plaintext key file.')}
+          {state.disabledReason} {tr('PeerSync stays disabled until the OS keychain can store the identity. There is no plaintext key file.')}
         </p>
       )}
       <div className="flex flex-wrap gap-2">
         <Button size="sm" disabled={busy || !sync || Boolean(state?.disabledReason)} onClick={() => sync && void run(() => state?.running ? sync.stop() : sync.start())}>
-          {state?.running ? t('Stop') : t('Start')}
+          {state?.running ? tr('Stop') : tr('Start')}
         </Button>
         <Button size="sm" disabled={busy || !sync || !state?.running} onClick={() => sync && void run(() => sync.rotateInvite())}>
-          {t('New invite')}
+          {tr('New invite')}
         </Button>
       </div>
       {state?.running && (
         <p className="text-[12px] text-ink-secondary">
-          {state.hosts.length > 0 ? state.hosts.join(', ') : t('No private LAN or Tailscale address is available. PeerSync will not listen on all interfaces.')}
+          {state.hosts.length > 0 ? state.hosts.join(', ') : tr('No private LAN or Tailscale address is available. PeerSync will not listen on all interfaces.')}
           {state.port ? `:${state.port}` : ''}
         </p>
       )}
-      {qr && <img src={qr} alt={t('Peer invite QR')} className="size-[220px] rounded-xl bg-white p-2" />}
+      {qr && <img src={qr} alt={tr('Peer invite QR')} className="size-[220px] rounded-xl bg-white p-2" />}
       <ul className="space-y-2">
         {(state?.peers ?? []).map((peer) => (
           <li key={peer.peerId} className="flex items-center justify-between rounded-xl border border-line px-3 py-2">
             <div>
               <div className="text-[13px] font-medium text-ink">{peer.label || peer.peerId.slice(0, 10)}</div>
-              <div className="text-[12px] text-ink-secondary">{peer.status}{peer.sas ? ` · ${t('SAS')} ${peer.sas}` : ''}</div>
+              <div className="text-[12px] text-ink-secondary">{peerStatusLabel(tr, peer.status)}{peer.sas ? ` · ${tr('SAS')} ${peer.sas}` : ''}</div>
             </div>
             {sync && peer.status !== 'revoked' && (
-              <Button size="sm" variant="danger" onClick={() => void run(() => sync.revoke(peer.peerId))}>{t('Revoke')}</Button>
+              <Button size="sm" variant="danger" onClick={() => void run(() => sync.revoke(peer.peerId))}>{tr('Revoke')}</Button>
             )}
           </li>
         ))}
@@ -87,4 +88,10 @@ export function PeerSyncSettingsPanel() {
       {error && <p className="text-[12px] text-status-error">{error}</p>}
     </section>
   )
+}
+
+function peerStatusLabel(tr: (text: string) => string, status: 'pending' | 'paired' | 'revoked'): string {
+  if (status === 'pending') return tr('Pending')
+  if (status === 'paired') return tr('Paired')
+  return tr('Revoked')
 }

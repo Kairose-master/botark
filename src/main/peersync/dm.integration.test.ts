@@ -222,7 +222,13 @@ describe('direct human DM', () => {
     expect(alice.service.getState().peers[0]?.status).toBe('revoked')
     expect(alice.service.getState().transcripts[bobPeer.peerId]?.[0]?.body).toBe('keep me')
     const transcript = join(alice.dir, 'transcripts', `${bobPeer.peerId}.json`)
-    expect(JSON.parse(readFileSync(transcript, 'utf8')).messages).toHaveLength(1)
+    await waitFor(() => {
+      try {
+        return JSON.parse(readFileSync(transcript, 'utf8')).messages.length === 1
+      } catch {
+        return false
+      }
+    })
     await alice.service.stop()
     const alice2 = new PeerSyncService({
       directory: alice.dir,
@@ -312,11 +318,12 @@ describe('handshake policy helpers', () => {
     expect(strikes.noteBadToken()).toBe(true)
     const now = { t: 1_000 }
     const gate = new HandshakeAdmission(() => now.t, 2, 1_000, 1)
-    expect(gate.tryAdmit('10.0.0.2')).toBe(true)
-    expect(gate.tryAdmit('10.0.0.2')).toBe(false)
-    gate.release()
-    expect(gate.tryAdmit('10.0.0.2')).toBe(true)
-    expect(gate.tryAdmit('10.0.0.3')).toBe(false)
+    const first = gate.tryAdmit('10.0.0.2')
+    expect(first).toEqual(expect.any(Function))
+    expect(gate.tryAdmit('10.0.0.2')).toBeNull()
+    first!()
+    expect(gate.tryAdmit('10.0.0.2')).toEqual(expect.any(Function))
+    expect(gate.tryAdmit('10.0.0.3')).toBeNull()
     expect(keepExistingSocket(false, true)).toBe(false)
     expect(keepExistingSocket(true, false)).toBe(true)
     expect(initiatedBySmaller('a', 'b', true)).toBe(true)

@@ -1,0 +1,348 @@
+import { createServer, type Server } from 'node:http'
+import { connect as connectTcp } from 'node:net'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { decodeFrame, decodeHeader, encodeFrame } from './envelope'
+import { PeerFiles } from './files'
+import { PeerSyncIdentity, type IdentitySecretBox } from './identity'
+import { createInvite } from './invite'
+import { OUTBOX_PER_PEER } from './limits'
+import { HandshakeAdmission } from './strike'
+import { openSocket, PeerSyncService } from './service'
+
+const dirs: string[] = []
+const running: PeerSyncService[] = []
+const extras: Server[] = []
+
+afterEach(async () => {
+  await Promise.all(running.splice(0).map((service) => service.stop().catch(() => undefined)))
+  await Promise.all(extras.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))))
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+function box(): IdentitySecretBox {
+  return {
+    encrypt(plaintext) {
+      return new Uint8Array(Buffer.concat([Buffer.from([1]), plaintext]))
+    },
+    decrypt(ciphertext) {
+      return new Uint8Array(ciphertext.subarray(1))
+    }
+  }
+}
+
+function boot(name: string, port: number, extra?: { bufferedAmount?: () => number; allowTestFrames?: boolean; connectTimeoutMs?: number }): {
+  service: PeerSyncService
+  identity: PeerSyncIdentity
+  dir: string
+} {
+  const dir = mkdtempSync(join(tmpdir(), 'peersync-review-'))
+  dirs.push(dir)
+  const identity = PeerSyncIdentity.open(dir, box())
+  const service = new PeerSyncService({
+    directory: dir,
+    identity,
+    bindHosts: ['127.0.0.1'],
+    advertiseHosts: [name],
+    port,
+    allowLoopback: true,
+    resolveHost: async (host) => (host.endsWith('.local') ? ['127.0.0.1'] : ['8.8.8.8']),
+    bufferedAmount: extra?.bufferedAmount,
+    allowTestFrames: extra?.allowTestFrames,
+    connectTimeoutMs: extra?.connectTimeoutMs
+  })
+  running.push(service)
+  return { service, identity, dir }
+}
+
+async function listen(server: Server, port: number, host: string): Promise<number> {
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, host, () => resolve())
+  })
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('no port')
+  return address.port
+}
+
+function malformedUpgrade(port: number): Promise<void> {
+  return new Promise((resolve) => {
+    const socket = connectTcp(port, '127.0.0.1', () => {
+      socket.write(
+        'GET /peer-sync/v1 HTTP/1.1\r\n' +
+        'Host: 127.0.0.1\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        'Sec-WebSocket-Key: not-a-valid-key!!\r\n' +
+        'Sec-WebSocket-Version: 13\r\n\r\n'
+      )
+    })
+    const done = () => {
+      socket.destroy()
+      resolve()
+    }
+    socket.on('data', done)
+    socket.on('close', done)
+    socket.on('error', done)
+    socket.setTimeout(1000, done)
+  })
+}
+
+describe('review regressions', () => {
+  it('does not leak handshake slots on malformed upgrades and clears them on stop', async () => {
+    const alice = boot('a.local', 0)
+    await alice.service.start()
+    const port = alice.service.getState().port!
+    for (let attempt = 0; attempt < 6; attempt += 1) await malformedUpgrade(port)
+    expect(alice.service.handshakeSlots).toBe(0)
+    const bob = boot('b.local', 0)
+    await bob.service.start()
+    await bob.service.pair(alice.service.rotateInvite().inviteToken!)
+    expect(bob.service.getState().peers).toHaveLength(1)
+    await alice.service.stop()
+    expect(alice.service.handshakeSlots).toBe(0)
+    await alice.service.start()
+    expect(alice.service.handshakeSlots).toBe(0)
+    const carol = boot('c.local', 0)
+    await carol.service.start()
+    await carol.service.pair(alice.service.rotateInvite().inviteToken!)
+    expect(carol.service.getState().peers).toHaveLength(1)
+  })
+
+  it('ignores an ack that names another peer\'s queued message', async () => {
+    let blocked = true
+    const alice = boot('a.local', 47211, { bufferedAmount: () => (blocked ? 999999 : 0), allowTestFrames: true })
+    const bob = boot('b.local', 47212, { allowTestFrames: true })
+    const carol = boot('c.local', 47213, { allowTestFrames: true })
+    await alice.service.start()
+    await bob.service.start()
+    await carol.service.start()
+    await bob.service.pair(alice.service.rotateInvite().inviteToken!)
+    await carol.service.pair(alice.service.rotateInvite().inviteToken!)
+    const bobId = alice.service.getState().peers.find((peer) => peer.endpoints.some((endpoint) => endpoint.startsWith('b.local')))!.peerId
+    const carolId = alice.service.getState().peers.find((peer) => peer.endpoints.some((endpoint) => endpoint.startsWith('c.local')))!.peerId
+    const aliceForBob = bob.service.getState().peers[0]!.peerId
+    const aliceForCarol = carol.service.getState().peers[0]!.peerId
+    alice.service.accept(bobId)
+    alice.service.accept(carolId)
+    bob.service.accept(aliceForBob)
+    carol.service.accept(aliceForCarol)
+    await waitFor(() => alice.service.getState().peers.every((peer) => peer.remoteAccepted && peer.connected))
+    const sent = alice.service.send(bobId, 'for bob only')
+    expect(JSON.parse((await import('node:fs')).readFileSync(join(alice.dir, 'outbox.json'), 'utf8')).items).toEqual([
+      expect.objectContaining({ id: sent.id, peerId: bobId })
+    ])
+    carol.service.sendTestFrame(aliceForCarol, { v: 1, type: 'ack', id: sent.id })
+    await delay(80)
+    const queued = JSON.parse((await import('node:fs')).readFileSync(join(alice.dir, 'outbox.json'), 'utf8')).items as Array<{ id: string }>
+    expect(queued.map((item) => item.id)).toContain(sent.id)
+  })
+
+  it('frees the outbox for other peers when a peer is revoked', async () => {
+    const alice = boot('a.local', 47221, { bufferedAmount: () => 999999, allowTestFrames: true })
+    const bob = boot('b.local', 47222, { allowTestFrames: true })
+    const carol = boot('c.local', 47223)
+    await alice.service.start()
+    await bob.service.start()
+    await carol.service.start()
+    await bob.service.pair(alice.service.rotateInvite().inviteToken!)
+    await carol.service.pair(alice.service.rotateInvite().inviteToken!)
+    const bobId = alice.service.getState().peers.find((peer) => peer.endpoints.some((endpoint) => endpoint.startsWith('b.local')))!.peerId
+    const carolId = alice.service.getState().peers.find((peer) => peer.endpoints.some((endpoint) => endpoint.startsWith('c.local')))!.peerId
+    const aliceForBob = bob.service.getState().peers[0]!.peerId
+    const aliceForCarol = carol.service.getState().peers[0]!.peerId
+    alice.service.accept(bobId)
+    alice.service.accept(carolId)
+    bob.service.accept(aliceForBob)
+    carol.service.accept(aliceForCarol)
+    await waitFor(() => alice.service.getState().peers.every((peer) => peer.status === 'paired' && peer.remoteAccepted))
+    for (let index = 0; index < OUTBOX_PER_PEER; index += 1) alice.service.send(bobId, `queued ${index}`)
+    expect(alice.service.send(carolId, 'not starved').id).toBeTruthy()
+    alice.service.revoke(bobId)
+    const afterRevoke = JSON.parse((await import('node:fs')).readFileSync(join(alice.dir, 'outbox.json'), 'utf8')).items as Array<{ peerId: string }>
+    expect(afterRevoke.some((item) => item.peerId === bobId)).toBe(false)
+    expect(alice.service.send(carolId, 'after local revoke').id).toBeTruthy()
+
+    const alice2 = boot('a.local', 47231, { bufferedAmount: () => 999999, allowTestFrames: true })
+    const bob2 = boot('b.local', 47232, { allowTestFrames: true })
+    const carol2 = boot('c.local', 47233)
+    await alice2.service.start()
+    await bob2.service.start()
+    await carol2.service.start()
+    await bob2.service.pair(alice2.service.rotateInvite().inviteToken!)
+    await carol2.service.pair(alice2.service.rotateInvite().inviteToken!)
+    const bob2Id = alice2.service.getState().peers.find((peer) => peer.endpoints.some((endpoint) => endpoint.startsWith('b.local')))!.peerId
+    const carol2Id = alice2.service.getState().peers.find((peer) => peer.endpoints.some((endpoint) => endpoint.startsWith('c.local')))!.peerId
+    alice2.service.accept(bob2Id)
+    alice2.service.accept(carol2Id)
+    bob2.service.accept(bob2.service.getState().peers[0]!.peerId)
+    carol2.service.accept(carol2.service.getState().peers[0]!.peerId)
+    await waitFor(() => alice2.service.getState().peers.every((peer) => peer.remoteAccepted))
+    for (let index = 0; index < OUTBOX_PER_PEER; index += 1) alice2.service.send(bob2Id, `remote ${index}`)
+    bob2.service.sendTestFrame(bob2.service.getState().peers[0]!.peerId, { v: 1, type: 'pair.revoke' })
+    await waitFor(() => alice2.service.getState().peers.find((peer) => peer.peerId === bob2Id)?.status === 'revoked')
+    expect(alice2.service.send(carol2Id, 'after remote revoke').id).toBeTruthy()
+    await alice2.service.stop()
+    await carol2.service.stop()
+    const aliceSmaller = alice2.identity.peerId < carol2.identity.peerId
+    const restarted = new PeerSyncService({
+      directory: alice2.dir,
+      identity: alice2.identity,
+      bindHosts: ['127.0.0.1'],
+      advertiseHosts: ['a.local'],
+      port: 47231,
+      allowLoopback: true,
+      resolveHost: async () => ['127.0.0.1'],
+      bufferedAmount: () => 0
+    })
+    const carolAgain = new PeerSyncService({
+      directory: carol2.dir,
+      identity: carol2.identity,
+      bindHosts: ['127.0.0.1'],
+      advertiseHosts: ['c.local'],
+      port: 47233,
+      allowLoopback: true,
+      resolveHost: async () => ['127.0.0.1']
+    })
+    running.push(restarted, carolAgain)
+    if (aliceSmaller) {
+      await carolAgain.start()
+      await restarted.start()
+    } else {
+      await restarted.start()
+      await carolAgain.start()
+    }
+    await waitFor(() => restarted.getState().peers.some((peer) => peer.peerId === carol2Id && peer.connected && peer.remoteAccepted))
+    expect(restarted.send(carol2Id, 'after restart').id).toBeTruthy()
+  })
+
+  it('does not deliver a replayed id twice, even after the seen list drops it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'peersync-seen-'))
+    dirs.push(dir)
+    const peer = 'a'.repeat(43)
+    const other = 'b'.repeat(43)
+    const files = new PeerFiles(dir)
+    const original = { id: 'original1', from: peer, body: 'once', at: 1, direction: 'in' as const }
+    const inbound: string[] = []
+    const deliver = (entry: typeof original) => {
+      if (files.appendTranscript(peer, entry)) inbound.push(entry.id)
+    }
+    deliver(original)
+    deliver(original)
+    expect(inbound).toEqual(['original1'])
+    expect(files.transcript(peer)).toHaveLength(1)
+    for (let index = 0; index < 64; index += 1) {
+      files.appendTranscript(other, { id: `other${index}xxxx`, from: other, body: 'x', at: index + 2, direction: 'in' })
+    }
+    deliver(original)
+    expect(inbound).toEqual(['original1'])
+    expect(files.transcript(peer)).toHaveLength(1)
+    files.flush()
+    const { rmSync: removeSeen } = await import('node:fs')
+    removeSeen(join(dir, 'seen.json'))
+    const reloaded = new PeerFiles(dir)
+    expect(reloaded.appendTranscript(peer, original)).toBe(false)
+    expect(reloaded.transcript(peer)).toHaveLength(1)
+  })
+
+  it('aborts an in-flight dial on stop, times out a stalled connect, and rolls back a partial bind', async () => {
+    const hung = createServer()
+    extras.push(hung)
+    const hungPort = await listen(hung, 0, '127.0.0.1')
+    const alice = boot('a.local', 0, { connectTimeoutMs: 5000 })
+    await alice.service.start()
+    const invite = createInvite({
+      staticPublicKey: alice.identity.publicKey(),
+      signingPublicKey: alice.identity.signingPublicKey(),
+      endpoints: [`a.local:${hungPort}`]
+    })
+    const pending = alice.service.pair(invite.token)
+    const rejected = pending.then(() => false).catch(() => true)
+    await delay(30)
+    await alice.service.stop()
+    expect(await rejected).toBe(true)
+    expect(alice.service.getState().running).toBe(false)
+    await alice.service.start()
+    expect(alice.service.getState().running).toBe(true)
+
+    const started = Date.now()
+    await expect(openSocket(`ws://127.0.0.1:${hungPort}/peer-sync/v1`, { timeoutMs: 250 })).rejects.toThrow(/timed out/)
+    expect(Date.now() - started).toBeLessThan(2000)
+    const controller = new AbortController()
+    const aborted = openSocket(`ws://127.0.0.1:${hungPort}/peer-sync/v1`, { timeoutMs: 5000, signal: controller.signal })
+    controller.abort()
+    await expect(aborted).rejects.toThrow(/aborted/)
+
+    const blocker = createServer()
+    extras.push(blocker)
+    const blockedPort = await listen(blocker, 0, '127.0.0.2')
+    const partialDir = mkdtempSync(join(tmpdir(), 'peersync-bind-'))
+    dirs.push(partialDir)
+    const partialIdentity = PeerSyncIdentity.open(partialDir, box())
+    const partial = new PeerSyncService({
+      directory: partialDir,
+      identity: partialIdentity,
+      bindHosts: ['127.0.0.1', '127.0.0.2'],
+      port: blockedPort,
+      allowLoopback: true
+    })
+    running.push(partial)
+    await expect(partial.start()).rejects.toBeTruthy()
+    const again = new PeerSyncService({
+      directory: partialDir,
+      identity: partialIdentity,
+      bindHosts: ['127.0.0.1'],
+      port: blockedPort,
+      allowLoopback: true
+    })
+    running.push(again)
+    await again.start()
+    expect(again.getState().running).toBe(true)
+    expect(again.getState().port).toBe(blockedPort)
+  })
+})
+
+describe('envelope hardening', () => {
+  it('rejects empty bodies, lone surrogates, and unknown handshake headers', () => {
+    expect(() => decodeFrame(encodeFrame({ v: 1, type: 'dm', id: 'abcdefgh', from: 'peer-from-value', body: '' }))).toThrow(/body/)
+    const lone = JSON.stringify({ v: 1, type: 'dm', id: 'abcdefgh', from: 'peer-from-value', body: '\ud800' })
+    expect(() => decodeFrame(new TextEncoder().encode(lone))).toThrow(/body/)
+    expect(() => decodeHeader(new TextEncoder().encode(JSON.stringify({ v: 1, type: 'pair', extra: true })))).toThrow(/header/)
+    expect(() => decodeHeader(new TextEncoder().encode(JSON.stringify({ v: 2, type: 'pair' })))).toThrow(/version/)
+    expect(decodeHeader(new TextEncoder().encode(JSON.stringify({ v: 1, type: 'reconnect' })))).toBe('reconnect')
+  })
+})
+
+describe('admission reset', () => {
+  it('forgets idle addresses and ignores releases from the previous epoch', () => {
+    const now = { t: 0 }
+    const gate = new HandshakeAdmission(() => now.t, 5, 1000, 4)
+    const release = gate.tryAdmit('10.0.0.8')
+    expect(gate.inFlight).toBe(1)
+    gate.reset()
+    expect(gate.inFlight).toBe(0)
+    release!()
+    expect(gate.inFlight).toBe(0)
+    now.t = 5000
+    gate.tryAdmit('10.1.0.1')
+    gate.tryAdmit('10.1.0.2')
+    expect(gate.trackedIps).toBe(2)
+    now.t = 7000
+    gate.tryAdmit('10.1.0.3')
+    expect(gate.trackedIps).toBe(1)
+  })
+})
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+  const start = Date.now()
+  while (!predicate()) {
+    if (Date.now() - start > 4000) throw new Error('timed out waiting for peer sync')
+    await delay(20)
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}

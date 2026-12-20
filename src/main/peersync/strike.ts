@@ -23,8 +23,12 @@ export class InviteStrikes {
   }
 }
 
+const MAX_TRACKED_IPS = 1024
+
 export class HandshakeAdmission {
   private active = 0
+  /** Bumped by `reset()` so a release from a stopped listener cannot free a newer slot. */
+  private epoch = 0
   private readonly hits = new Map<string, number[]>()
 
   constructor(
@@ -35,31 +39,55 @@ export class HandshakeAdmission {
   ) {}
 
   /**
-   * Reserve a handshake slot. False means the IP is over its rate limit or
+   * Reserve a handshake slot. `null` means the IP is over its rate limit or
    * the process is at the concurrent cap. Neither case is a strike.
+   * The returned function is idempotent and a no-op after `reset()`.
    */
-  tryAdmit(ip: string): boolean {
+  tryAdmit(ip: string): (() => void) | null {
     const now = this.now()
-    const recent = (this.hits.get(ip) ?? []).filter((at) => now - at < this.windowMs)
-    if (recent.length >= this.limit) {
-      this.hits.set(ip, recent)
-      return false
-    }
-    if (this.active >= this.cap) {
-      this.hits.set(ip, recent)
-      return false
-    }
+    this.prune(now)
+    const recent = this.hits.get(ip) ?? []
+    if (recent.length >= this.limit) return null
+    if (this.active >= this.cap) return null
     recent.push(now)
+    this.hits.delete(ip)
     this.hits.set(ip, recent)
     this.active += 1
-    return true
+    const epoch = this.epoch
+    let released = false
+    return () => {
+      if (released || epoch !== this.epoch) return
+      released = true
+      if (this.active > 0) this.active -= 1
+    }
   }
 
-  release(): void {
-    if (this.active > 0) this.active -= 1
+  /** Drop idle IP buckets and forget the oldest ones past the cap. */
+  private prune(now: number): void {
+    for (const [ip, stamps] of this.hits) {
+      const recent = stamps.filter((at) => now - at < this.windowMs)
+      if (recent.length === 0) this.hits.delete(ip)
+      else this.hits.set(ip, recent)
+    }
+    while (this.hits.size > MAX_TRACKED_IPS) {
+      const oldest = this.hits.keys().next().value
+      if (oldest === undefined) break
+      this.hits.delete(oldest)
+    }
+  }
+
+  /** Clear in-flight slots and IP history. In-flight releases from the previous epoch do nothing. */
+  reset(): void {
+    this.epoch += 1
+    this.active = 0
+    this.hits.clear()
   }
 
   get inFlight(): number {
     return this.active
+  }
+
+  get trackedIps(): number {
+    return this.hits.size
   }
 }

@@ -154,10 +154,10 @@ function parseDm(raw: Record<string, unknown>): PeerFrame {
   if (typeof raw.id !== 'string' || !ID_PATTERN.test(raw.id)) {
     throw new PeerSyncError('handshake', 'DM id is invalid')
   }
-  if (typeof raw.from !== 'string' || raw.from.length < 8 || raw.from.length > 128) {
+  if (typeof raw.from !== 'string' || raw.from.length < 8 || raw.from.length > 128 || hasLoneSurrogate(raw.from)) {
     throw new PeerSyncError('handshake', 'DM sender is invalid')
   }
-  if (typeof raw.body !== 'string' || raw.body.length > 16000) {
+  if (typeof raw.body !== 'string' || raw.body.length === 0 || raw.body.length > 16000 || hasLoneSurrogate(raw.body)) {
     throw new PeerSyncError('handshake', 'DM body is invalid')
   }
   return { v: 1, type: 'dm', id: raw.id, from: raw.from, body: raw.body }
@@ -173,7 +173,7 @@ function parseAck(raw: Record<string, unknown>): PeerFrame {
 
 function parseError(raw: Record<string, unknown>): PeerFrame {
   assertKeys(raw, ['v', 'type', 'message'])
-  if (typeof raw.message !== 'string' || raw.message.length === 0 || raw.message.length > 200) {
+  if (typeof raw.message !== 'string' || raw.message.length === 0 || raw.message.length > 200 || hasLoneSurrogate(raw.message)) {
     throw new PeerSyncError('handshake', 'Error frame is invalid')
   }
   return { v: 1, type: 'error', message: raw.message }
@@ -208,6 +208,37 @@ function asStringArray(value: unknown): string[] {
 
 function isVersion(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 255
+}
+
+/** First websocket frame. `v` must be 1 and unknown fields are rejected. */
+export function decodeHeader(bytes: Uint8Array): 'pair' | 'reconnect' {
+  const raw = decodeUtf8Json(bytes)
+  if (!isRecord(raw)) throw new PeerSyncError('handshake', 'Handshake header is invalid')
+  const keys = Object.keys(raw)
+  if (keys.length !== 2 || !keys.includes('v') || !keys.includes('type')) {
+    throw new PeerSyncError('handshake', 'Handshake header is invalid')
+  }
+  if (raw.v !== 1) throw new PeerSyncError('handshake', 'Handshake header version is unsupported')
+  if (typeof raw.type !== 'string' || hasLoneSurrogate(raw.type)) {
+    throw new PeerSyncError('handshake', 'Handshake header is invalid')
+  }
+  if (raw.type === 'pair' || raw.type === 'reconnect') return raw.type
+  throw new PeerSyncError('handshake', 'Handshake header is invalid')
+}
+
+/** True when a UTF-16 string contains an unpaired surrogate. */
+export function hasLoneSurrogate(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(index + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true
+      index += 1
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
 }
 
 function isRecord(raw: unknown): raw is Record<string, unknown> {
