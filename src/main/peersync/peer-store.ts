@@ -73,11 +73,11 @@ export class PeerStore {
 
   /**
    * Pair the peer named by an invite.
-   * When `replay` is set, the invite nonce is consumed only after the pin check
-   * succeeds and before the peer record is written.
+   * When `replay` is set, the invite nonce is consumed only after the pin and
+   * capacity checks succeed, and before the peer record is written.
    */
   pairFromInvite(token: string, options?: PairFromInviteOptions): PeerRecord {
-    const now = options?.now ?? Date.now()
+    const now = options?.now ?? this.now()
     const invite = decodeInvite(token, { now })
     const input: AddPeerInput = {
       publicKey: invite.publicKey,
@@ -86,7 +86,10 @@ export class PeerStore {
       restoreRevoked: options?.restoreRevoked,
       now
     }
-    this.plan(input)
+    const planned = this.plan(input)
+    if (!this.peers.has(planned.peerId) && this.peers.size >= PEER_STORE_MAX) {
+      throw new PeerSyncError('store-full', 'PeerStore peer limit reached')
+    }
     options?.replay?.consume(token, now)
     return this.addPeer(input)
   }
@@ -123,7 +126,7 @@ export class PeerStore {
   updateEndpoints(peerId: string, endpoints: readonly string[], now = this.now()): PeerRecord {
     const existing = this.requireMutable(peerId)
     const normalized = normalizePeerEndpoints(endpoints)
-    const record: PeerRecord = { ...existing, endpoints: normalized, updatedAt: requireTime(now) }
+    const record: PeerRecord = { ...existing, endpoints: normalized, updatedAt: clampedUpdatedAt(existing, now) }
     this.commit(record)
     return cloneRecord(record)
   }
@@ -141,7 +144,7 @@ export class PeerStore {
     const record: PeerRecord = {
       ...existing,
       lastSeenAt: seenAt,
-      updatedAt: Math.max(existing.updatedAt, seenAt)
+      updatedAt: clampedUpdatedAt(existing, seenAt)
     }
     this.commit(record)
     return cloneRecord(record)
@@ -152,7 +155,7 @@ export class PeerStore {
     const existing = this.peers.get(peerId)
     if (!existing) throw new PeerSyncError('peer-not-found', 'Peer was not found')
     if (existing.status === 'revoked') return cloneRecord(existing)
-    const record: PeerRecord = { ...existing, status: 'revoked', updatedAt: requireTime(now) }
+    const record: PeerRecord = { ...existing, status: 'revoked', updatedAt: clampedUpdatedAt(existing, now) }
     this.commit(record)
     return cloneRecord(record)
   }
@@ -201,7 +204,7 @@ export class PeerStore {
       label: input.label === undefined ? existing.label : (normalizePeerLabel(input.label) ?? existing.label),
       endpoints: input.endpoints === undefined ? [...existing.endpoints] : normalizePeerEndpoints(input.endpoints),
       status: 'paired',
-      updatedAt: now
+      updatedAt: clampedUpdatedAt(existing, now)
     }
   }
 
@@ -340,6 +343,11 @@ function isFutureVersion(raw: unknown): boolean {
 
 function cloneRecord(record: PeerRecord): PeerRecord {
   return { ...record, endpoints: [...record.endpoints] }
+}
+
+/** A rolled-back clock must not write `updatedAt < createdAt`, or the next load quarantines the store. */
+function clampedUpdatedAt(existing: PeerRecord, now: number): number {
+  return Math.max(existing.createdAt, existing.updatedAt, requireTime(now))
 }
 
 function requireTime(value: number): number {

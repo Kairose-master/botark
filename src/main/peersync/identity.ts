@@ -233,7 +233,15 @@ export async function safeStorageIdentityBox(): Promise<IdentitySecretBox> {
   const { safeStorage } = (await import('electron')) as { safeStorage: SafeStorageLike }
   const guard = await import('../safeStorageGuard')
   const assertAvailable = (): void => {
-    guard.rejectLinuxBasicTextBackend(safeStorage)
+    try {
+      guard.rejectLinuxBasicTextBackend(safeStorage)
+    } catch (error) {
+      if (error instanceof PeerSyncError) throw error
+      const message = error instanceof Error && error.message
+        ? error.message
+        : 'Linux safeStorage basic_text backend is not allowed'
+      throw new PeerSyncError('identity-unavailable', message, { cause: error })
+    }
     if (safeStorage.isEncryptionAvailable?.() !== true) {
       throw new PeerSyncError('identity-unavailable', guard.keychainUnavailableMessage())
     }

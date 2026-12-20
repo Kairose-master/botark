@@ -144,7 +144,10 @@ describe('PeerSyncIdentity', () => {
     expect(readdirSync(dir)).toEqual([])
 
     state.backend = 'basic_text'
-    await expect(safeStorageIdentityBox()).rejects.toThrow(/basic_text|Secret Service|plaintext/)
+    await expect(safeStorageIdentityBox()).rejects.toMatchObject({
+      code: 'identity-unavailable',
+      message: expect.stringMatching(/basic_text|Secret Service|plaintext/)
+    })
     expect(state.encrypts).toBe(0)
 
     const path = join(dir, IDENTITY_FILE_NAME)

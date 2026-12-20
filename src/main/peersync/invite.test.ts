@@ -64,6 +64,18 @@ describe('PeerSync invites', () => {
     expect(() => decodeInvite(token, { now: invite.expiresAt })).toThrow(expect.objectContaining({ code: 'invite-expired' }))
     expect(() => createInvite({ publicKey: new Uint8Array(32), now: T })).toThrow(/all zeros/)
     expect(() => createInvite({ publicKey: X25519_LOW_ORDER_PUBLIC_KEYS[3]!, now: T })).toThrow(/low-order/)
+    expect(() => encodeInvite({ ...invite, expiresAt: invite.issuedAt + 999 })).toThrow(PeerSyncError)
+  })
+
+  it('rejects invisible label characters and malformed percent-encoding', () => {
+    const key = publicKey()
+    for (const label of ['ba\u0085d', 'ba\u2028d', 'ba\u200Ed', 'ba\u200Bd', 'ba\uFFFDd']) {
+      expect(() => createInvite({ publicKey: key, label, now: T }), label).toThrow(PeerSyncError)
+    }
+    const { token } = createInvite({ publicKey: key, label: 'Ada', now: T })
+    expect(() => decodeInvite(token.replace('label=Ada', 'label=%FF'), { now: T })).toThrow(
+      expect.objectContaining({ code: 'invite-malformed' })
+    )
   })
 
   it('accepts LAN and Tailscale endpoints and rejects loopback, public, and port 19472', () => {
@@ -74,7 +86,17 @@ describe('PeerSync invites', () => {
       now: T
     })
     expect(invite.endpoints).toEqual(['192.168.1.20:9', '100.64.1.8:443'])
-    for (const endpoint of ['127.0.0.1:9', '8.8.8.8:53', '192.168.0.1:19472']) {
+    expect(createInvite({ publicKey: key, endpoints: ['printer:9'], now: T }).invite.endpoints).toEqual(['printer:9'])
+    for (const endpoint of [
+      '127.0.0.1:9',
+      '8.8.8.8:53',
+      '192.168.0.1:19472',
+      '2130706433:9',
+      '0x7f000001:9',
+      '017700000001:9',
+      '0xa9fea9fe:9',
+      '127.1:9'
+    ]) {
       expect(() => createInvite({ publicKey: key, endpoints: [endpoint], now: T }), endpoint).toThrow(PeerSyncError)
     }
   })

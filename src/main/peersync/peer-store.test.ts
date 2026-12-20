@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { PeerSyncIdentity } from './identity'
-import { createInvite } from './invite'
+import { INVITE_TTL_MS, InviteReplayGuard, createInvite } from './invite'
 import { bytesToBase64Url, peerIdFromPublicKey } from './keys'
-import { PEER_STORE_FILE_NAME, PeerStore } from './peer-store'
+import { PEER_STORE_FILE_NAME, PEER_STORE_MAX, PeerStore } from './peer-store'
 
 const dirs: string[] = []
 const T = 1_760_000_000_000
@@ -93,6 +93,42 @@ describe('PeerStore', () => {
       createdAt: T
     })
     expect(new PeerStore(dir).getPeer(id)?.status).toBe('paired')
+  })
+
+  it('clamps updatedAt when the clock rolls back and still reloads', () => {
+    const dir = tempDir()
+    const alice = publicKey()
+    const store = new PeerStore(dir)
+    const id = store.addPeer({ publicKey: alice, endpoints: ['10.0.0.8:9'], now: T }).peerId
+    expect(store.updateEndpoints(id, ['10.1.1.1:9'], T - 5_000).updatedAt).toBe(T)
+    expect(store.revokePeer(id, T - 10_000).updatedAt).toBe(T)
+    expect(store.addPeer({ publicKey: alice, restoreRevoked: true, now: T - 20_000 }).updatedAt).toBe(T)
+    const reloaded = new PeerStore(dir)
+    expect(reloaded.getPeer(id)?.status).toBe('paired')
+    expect(reloaded.getPeer(id)?.updatedAt).toBe(T)
+    expect(readdirSync(dir).some((name) => name.includes('.corrupt-'))).toBe(false)
+  })
+
+  it('does not burn an invite when the store is full', () => {
+    const dir = tempDir()
+    const store = new PeerStore(dir)
+    for (let i = 0; i < PEER_STORE_MAX; i += 1) store.addPeer({ publicKey: publicKey(), now: T })
+    const alice = publicKey()
+    const { token, invite } = createInvite({ publicKey: alice, now: T })
+    const replay = new InviteReplayGuard({ directory: dir })
+    expect(() => store.pairFromInvite(token, { replay, now: T })).toThrow(expect.objectContaining({ code: 'store-full' }))
+    expect(replay.wasConsumed(invite.nonce, T)).toBe(false)
+    store.removePeer(store.listPeers()[0]!.peerId)
+    expect(store.pairFromInvite(token, { replay, now: T }).peerId).toBe(invite.peerId)
+    expect(replay.wasConsumed(invite.nonce, T)).toBe(true)
+  })
+
+  it('checks invite expiry against the store clock', () => {
+    const dir = tempDir()
+    const { token } = createInvite({ publicKey: publicKey(), now: T })
+    const store = new PeerStore(dir, { now: () => T + INVITE_TTL_MS })
+    expect(() => store.pairFromInvite(token)).toThrow(expect.objectContaining({ code: 'invite-expired' }))
+    expect(store.listPeers()).toEqual([])
   })
 
   it('quarantines a corrupt store instead of trusting it', () => {

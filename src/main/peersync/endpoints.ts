@@ -7,6 +7,8 @@
  * sits in `fc00::/7`), or a hostname that is a single label, `*.local`, or
  * `*.ts.net`. Loopback, unspecified, multicast, and public addresses are
  * rejected, as is port 19472 (the mobile-sync listener).
+ * Single-label names must start with a letter. Decimal, `0x` hex, and octal
+ * integers, plus dotted shorthand such as `127.1`, are legacy IPv4 literals.
  */
 import { PeerSyncError } from './errors'
 
@@ -93,6 +95,9 @@ function canonicalHost(host: string): string {
       throw new PeerSyncError('invite-endpoint', 'Endpoint host is not a private LAN or Tailscale address')
     }
     return canonicalIpv6(hextets)
+  }
+  if (isLegacyIpv4Literal(host)) {
+    throw new PeerSyncError('invite-endpoint', 'Endpoint host is not a private LAN or Tailscale address')
   }
   const name = host.toLowerCase()
   if (!isAllowedHostname(name)) {
@@ -181,10 +186,24 @@ function canonicalIpv6(hextets: number[]): string {
   return `${left}::${right}`
 }
 
+/**
+ * Decimal, `0x` hex, or leading-zero octal integer, including 2- and 3-part
+ * dotted shorthand (`127.1`, `0x7f.0.0.1`). Canonical dotted-quads are handled
+ * earlier by `parseIpv4` and never reach this check.
+ */
+function isLegacyIpv4Literal(host: string): boolean {
+  const parts = host.split('.')
+  if (parts.length < 1 || parts.length > 4) return false
+  return parts.every((part) => /^(?:0|[1-9]\d+|0[xX][0-9a-fA-F]+|0[0-7]+)$/.test(part))
+}
+
 function isAllowedHostname(host: string): boolean {
   if (host.length === 0 || host.length > 253 || host.endsWith('.')) return false
   const labels = host.split('.')
   if (!labels.every((label) => HOST_LABEL.test(label))) return false
-  if (labels.length === 1) return !RESERVED_SINGLE_LABELS.has(host)
+  if (labels.length === 1) {
+    if (!/^[a-z]/.test(host) || !/[a-z]/.test(host)) return false
+    return !RESERVED_SINGLE_LABELS.has(host)
+  }
   return host.endsWith('.local') || host.endsWith('.ts.net')
 }

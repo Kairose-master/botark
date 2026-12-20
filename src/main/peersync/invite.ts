@@ -38,7 +38,8 @@ export const INVITE_URI_PREFIX = 'botark://peer-invite?'
 const MIN_TTL_MS = 1000
 const LEDGER_VERSION = 1
 const QUERY_KEYS = new Set(['v', 'pk', 'nonce', 'iat', 'exp', 'label', 'ep'])
-const BIDI = /[\u202A-\u202E\u2066-\u2069]/
+/** Cc/Cf/Zl/Zp plus U+FFFD, which URLSearchParams substitutes for invalid UTF-8. */
+const FORBIDDEN_LABEL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uFFFD]/u
 
 export interface PeerInvite {
   version: 1
@@ -77,19 +78,19 @@ interface LedgerEntry {
   consumedAt: number
 }
 
-/** Trim a display label, or reject controls, bidi overrides, and oversized text. Empty becomes "no label". */
+/** Trim a display label. Empty becomes "no label". Controls, format, and line-separator characters are rejected. */
 export function normalizePeerLabel(label: string | undefined): string | undefined {
   if (label === undefined) return undefined
   if (typeof label !== 'string') {
     throw new PeerSyncError('invite-malformed', 'Invite label must be a string')
   }
+  if (FORBIDDEN_LABEL.test(label) || hasLoneSurrogate(label)) {
+    throw new PeerSyncError('invite-malformed', 'Invite label contains forbidden characters')
+  }
   const trimmed = label.trim()
   if (trimmed === '') return undefined
   if ([...trimmed].length > LABEL_MAX_CODE_POINTS || Buffer.byteLength(trimmed, 'utf8') > 256) {
     throw new PeerSyncError('invite-oversized', 'Invite label is too long')
-  }
-  if (/[\u0000-\u001F\u007F]/.test(trimmed) || BIDI.test(trimmed) || hasLoneSurrogate(trimmed)) {
-    throw new PeerSyncError('invite-malformed', 'Invite label contains forbidden characters')
   }
   return trimmed
 }
@@ -133,7 +134,8 @@ export function encodeInvite(invite: PeerInvite): string {
   if (!Number.isSafeInteger(invite.issuedAt) || !Number.isSafeInteger(invite.expiresAt) || invite.issuedAt < 1) {
     throw new PeerSyncError('invite-malformed', 'Invite timestamp is invalid')
   }
-  if (invite.expiresAt <= invite.issuedAt || invite.expiresAt - invite.issuedAt > INVITE_TTL_MS) {
+  const ttlMs = invite.expiresAt - invite.issuedAt
+  if (!Number.isSafeInteger(ttlMs) || ttlMs < MIN_TTL_MS || ttlMs > INVITE_TTL_MS) {
     throw new PeerSyncError('invite-malformed', 'Invite lifetime must be from 1 second through 10 minutes')
   }
   if (invite.label !== undefined && normalizePeerLabel(invite.label) !== invite.label) {
@@ -178,6 +180,7 @@ export function decodeInvite(token: string, options?: { now?: number }): PeerInv
   if (url.pathname !== '' && url.pathname !== '/') {
     throw new PeerSyncError('invite-malformed', 'Invite token is malformed')
   }
+  assertDecodableQuery(url.search)
   for (const key of url.searchParams.keys()) {
     if (!QUERY_KEYS.has(key)) {
       throw new PeerSyncError('invite-malformed', 'Invite token contains an unknown field')
@@ -332,6 +335,31 @@ export class InviteReplayGuard {
   private write(): void {
     const consumed = [...this.entries.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     writeJsonAtomic(this.path, { version: LEDGER_VERSION, consumed }, 0o600)
+  }
+}
+
+/** Reject `%FF` and other invalid UTF-8 before URLSearchParams turns them into U+FFFD. */
+function assertDecodableQuery(search: string): void {
+  const query = search.startsWith('?') ? search.slice(1) : search
+  if (query === '') return
+  for (const part of query.split('&')) {
+    const eq = part.indexOf('=')
+    const rawKey = eq < 0 ? part : part.slice(0, eq)
+    const rawValue = eq < 0 ? '' : part.slice(eq + 1)
+    decodeQueryComponent(rawKey)
+    decodeQueryComponent(rawValue)
+  }
+}
+
+function decodeQueryComponent(text: string): void {
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(text.replace(/\+/g, '%20'))
+  } catch {
+    throw new PeerSyncError('invite-malformed', 'Invite token contains malformed percent-encoding')
+  }
+  if (decoded.includes('\uFFFD')) {
+    throw new PeerSyncError('invite-malformed', 'Invite token contains malformed percent-encoding')
   }
 }
 
