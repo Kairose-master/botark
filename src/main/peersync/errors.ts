@@ -19,6 +19,7 @@ export type PeerSyncErrorCode =
   | 'peer-pinned'
   | 'peer-revoked'
   | 'peer-exists'
+  | 'peer-key-changed'
   | 'peer-invalid'
   | 'store-version'
   | 'store-corrupt'

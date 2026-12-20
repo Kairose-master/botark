@@ -9,6 +9,15 @@
  * rejected, as is port 19472 (the mobile-sync listener).
  * Single-label names must start with a letter. Decimal, `0x` hex, and octal
  * integers, plus dotted shorthand such as `127.1`, are legacy IPv4 literals.
+ *
+ * Cloud metadata addresses are denied even when they sit inside an otherwise
+ * allowed range: the whole `169.254.0.0/16` link-local block (including
+ * `169.254.169.254`), Alibaba `100.100.100.200` inside `100.64.0.0/10`, and
+ * AWS `fd00:ec2::254` inside IPv6 ULA. IPv6 `fe80::/10` stays allowed.
+ *
+ * PR 2b's dialer must not connect to a stored hint directly. Resolve the host,
+ * reject the endpoint unless every answer passes this same allowlist and
+ * metadata/loopback block, then connect to one of those validated IPs.
  */
 import { PeerSyncError } from './errors'
 
@@ -84,14 +93,14 @@ function canonicalHost(host: string): string {
   }
   const ipv4 = parseIpv4(host)
   if (ipv4) {
-    if (!isPrivateOrTailscaleIpv4(ipv4)) {
+    if (isCloudMetadataIpv4(ipv4) || !isPrivateOrTailscaleIpv4(ipv4)) {
       throw new PeerSyncError('invite-endpoint', 'Endpoint host is not a private LAN or Tailscale address')
     }
     return ipv4.join('.')
   }
   if (host.includes(':')) {
     const hextets = parseIpv6(host)
-    if (!hextets || !isPrivateOrTailscaleIpv6(hextets)) {
+    if (!hextets || isCloudMetadataIpv6(hextets) || !isPrivateOrTailscaleIpv6(hextets)) {
       throw new PeerSyncError('invite-endpoint', 'Endpoint host is not a private LAN or Tailscale address')
     }
     return canonicalIpv6(hextets)
@@ -124,9 +133,27 @@ function isPrivateOrTailscaleIpv4(octets: number[]): boolean {
   if (a === 10) return true
   if (a === 172 && b! >= 16 && b! <= 31) return true
   if (a === 192 && b === 168) return true
-  if (a === 169 && b === 254) return true
   if (a === 100 && (b! & 0xc0) === 64) return true
   return false
+}
+
+/** Link-local `169.254.0.0/16` and Alibaba IMDS `100.100.100.200`. */
+function isCloudMetadataIpv4(octets: number[]): boolean {
+  const [a, b, c, d] = octets
+  if (a === 169 && b === 254) return true
+  return a === 100 && b === 100 && c === 100 && d === 200
+}
+
+/** AWS IPv6 IMDS `fd00:ec2::254`. */
+function isCloudMetadataIpv6(hextets: number[]): boolean {
+  return hextets[0] === 0xfd00
+    && hextets[1] === 0x0ec2
+    && hextets[2] === 0
+    && hextets[3] === 0
+    && hextets[4] === 0
+    && hextets[5] === 0
+    && hextets[6] === 0
+    && hextets[7] === 0x0254
 }
 
 function parseIpv6(host: string): number[] | null {

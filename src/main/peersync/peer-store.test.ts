@@ -1,10 +1,10 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { PeerSyncIdentity } from './identity'
 import { INVITE_TTL_MS, InviteReplayGuard, createInvite } from './invite'
-import { bytesToBase64Url, peerIdFromPublicKey } from './keys'
+import { bytesToBase64Url } from './keys'
 import { PEER_STORE_FILE_NAME, PEER_STORE_MAX, PeerStore } from './peer-store'
 
 const dirs: string[] = []
@@ -16,11 +16,11 @@ function tempDir(): string {
   return dir
 }
 
-function publicKey(): Uint8Array {
+function keys(): { staticPublicKey: Uint8Array; signingPublicKey: Uint8Array } {
   const id = PeerSyncIdentity.generate()
-  const key = id.publicKey()
+  const pair = { staticPublicKey: id.publicKey(), signingPublicKey: id.signingPublicKey() }
   id.destroy()
-  return key
+  return pair
 }
 
 afterEach(() => {
@@ -28,12 +28,12 @@ afterEach(() => {
 })
 
 describe('PeerStore', () => {
-  it('pairs from an invite and reloads the pinned peer', () => {
+  it('stores an invite as pending until markVerified', () => {
     const dir = tempDir()
-    const alice = publicKey()
+    const alice = keys()
     const store = new PeerStore(dir)
     const { token, invite } = createInvite({
-      publicKey: alice,
+      ...alice,
       label: 'Ada',
       endpoints: ['10.0.0.8:4000'],
       now: T
@@ -41,54 +41,69 @@ describe('PeerStore', () => {
     const record = store.pairFromInvite(token, { now: T })
     expect(record).toMatchObject({
       peerId: invite.peerId,
-      staticPublicKey: bytesToBase64Url(alice),
+      staticPublicKey: bytesToBase64Url(alice.staticPublicKey),
+      signingPublicKey: bytesToBase64Url(alice.signingPublicKey),
       label: 'Ada',
       endpoints: ['10.0.0.8:4000'],
-      status: 'paired'
+      status: 'pending'
     })
+    expect(store.listVerifiedPeers()).toEqual([])
+    const other = keys()
+    expect(() => store.markVerified(record.peerId, alice.staticPublicKey, other.signingPublicKey)).toThrow(
+      expect.objectContaining({ code: 'peer-pinned' })
+    )
+    const verified = store.markVerified(record.peerId, alice.staticPublicKey, alice.signingPublicKey)
+    expect(verified.status).toBe('paired')
+    expect(store.listVerifiedPeers().map((peer) => peer.peerId)).toEqual([record.peerId])
+
+    const again = createInvite({ ...alice, now: T })
+    const replay = new InviteReplayGuard({ directory: tempDir() })
+    expect(() => store.pairFromInvite(again.token, { replay, now: T })).toThrow(expect.objectContaining({ code: 'peer-exists' }))
+    expect(replay.wasConsumed(again.invite.nonce, T)).toBe(false)
+    expect(store.getPeer(record.peerId)?.status).toBe('paired')
+
     const reloaded = new PeerStore(dir)
     expect(reloaded.getPeer(record.peerId)).toEqual(store.getPeer(record.peerId))
-    expect(reloaded.getPeerByPublicKey(alice)?.peerId).toBe(record.peerId)
+    expect(reloaded.getPeerByPublicKey(alice.staticPublicKey)?.peerId).toBe(record.peerId)
   })
 
-  it('rejects a pinned-key conflict and does not trust a swapped key', () => {
+  it('rejects a key change unless allowKeyChange is set, and keeps revocation tombstones', () => {
     const dir = tempDir()
-    const alice = publicKey()
-    const bob = publicKey()
+    const alice = keys()
+    const bob = keys()
     const store = new PeerStore(dir)
-    const id = store.addPeer({ publicKey: alice, label: 'Alice', now: T }).peerId
-    expect(() => store.addPeer({ publicKey: alice, label: 'Other', now: T + 1 })).toThrow(
-      expect.objectContaining({ code: 'peer-exists' })
+    const id = store.addPeer({ ...alice, label: 'Ada', endpoints: ['10.1.1.1:9'], now: T }).peerId
+    expect(() => store.addPeer({ ...bob, label: 'Ada', now: T + 1 })).toThrow(expect.objectContaining({ code: 'peer-key-changed' }))
+    expect(() => store.addPeer({ ...bob, endpoints: ['10.1.1.1:9'], now: T + 1 })).toThrow(
+      expect.objectContaining({ code: 'peer-key-changed' })
     )
-    expect(store.getPeer(id)?.staticPublicKey).toBe(bytesToBase64Url(alice))
-    expect(store.getPeer(id)?.label).toBe('Alice')
-
-    const path = join(dir, PEER_STORE_FILE_NAME)
-    const file = JSON.parse(readFileSync(path, 'utf8')) as { peers: Array<{ staticPublicKey: string }> }
-    file.peers[0]!.staticPublicKey = bytesToBase64Url(bob)
-    writeFileSync(path, JSON.stringify(file))
-    const quarantined = new PeerStore(dir)
-    expect(quarantined.listPeers()).toEqual([])
-    expect(quarantined.getPeer(peerIdFromPublicKey(alice))).toBeNull()
-    expect(quarantined.getPeer(peerIdFromPublicKey(bob))).toBeNull()
+    expect(store.revokePeer(id, T + 2).status).toBe('revoked')
+    expect(() => store.addPeer({ ...bob, label: 'Ada', now: T + 3 })).toThrow(expect.objectContaining({ code: 'peer-key-changed' }))
+    expect(() => store.markVerified(id, alice.staticPublicKey, alice.signingPublicKey)).toThrow(
+      expect.objectContaining({ code: 'peer-revoked' })
+    )
+    expect(() => store.removePeer(id)).toThrow(expect.objectContaining({ code: 'peer-revoked' }))
+    expect(store.getPeer(id)?.status).toBe('revoked')
+    const added = store.addPeer({ ...bob, label: 'Ada', allowKeyChange: true, now: T + 4 })
+    expect(added.peerId).not.toBe(id)
+    expect(store.listPeers()).toHaveLength(2)
+    store.removePeer(id, { confirmEraseTombstone: true })
+    expect(store.getPeer(id)).toBeNull()
+    expect(new PeerStore(dir).getPeer(added.peerId)?.status).toBe('paired')
   })
 
   it('blocks re-pair of a revoked peer unless restoreRevoked is set', () => {
     const dir = tempDir()
-    const alice = publicKey()
+    const alice = keys()
     const store = new PeerStore(dir)
-    const id = store.addPeer({ publicKey: alice, label: 'Alice', now: T }).peerId
+    const id = store.addPeer({ ...alice, label: 'Alice', now: T }).peerId
     expect(store.revokePeer(id, T + 10).status).toBe('revoked')
-    expect(() => store.addPeer({ publicKey: alice, now: T + 11 })).toThrow(expect.objectContaining({ code: 'peer-revoked' }))
-    const restored = store.addPeer({
-      publicKey: alice,
-      label: 'Alice again',
-      restoreRevoked: true,
-      now: T + 20
-    })
+    expect(() => store.addPeer({ ...alice, now: T + 11 })).toThrow(expect.objectContaining({ code: 'peer-revoked' }))
+    const restored = store.addPeer({ ...alice, label: 'Alice again', restoreRevoked: true, now: T + 20 })
     expect(restored).toMatchObject({
       peerId: id,
-      staticPublicKey: bytesToBase64Url(alice),
+      staticPublicKey: bytesToBase64Url(alice.staticPublicKey),
+      signingPublicKey: bytesToBase64Url(alice.signingPublicKey),
       status: 'paired',
       createdAt: T
     })
@@ -97,45 +112,57 @@ describe('PeerStore', () => {
 
   it('clamps updatedAt when the clock rolls back and still reloads', () => {
     const dir = tempDir()
-    const alice = publicKey()
+    const alice = keys()
     const store = new PeerStore(dir)
-    const id = store.addPeer({ publicKey: alice, endpoints: ['10.0.0.8:9'], now: T }).peerId
+    const id = store.addPeer({ ...alice, endpoints: ['10.0.0.8:9'], now: T }).peerId
     expect(store.updateEndpoints(id, ['10.1.1.1:9'], T - 5_000).updatedAt).toBe(T)
     expect(store.revokePeer(id, T - 10_000).updatedAt).toBe(T)
-    expect(store.addPeer({ publicKey: alice, restoreRevoked: true, now: T - 20_000 }).updatedAt).toBe(T)
+    expect(store.addPeer({ ...alice, restoreRevoked: true, now: T - 20_000 }).updatedAt).toBe(T)
     const reloaded = new PeerStore(dir)
     expect(reloaded.getPeer(id)?.status).toBe('paired')
     expect(reloaded.getPeer(id)?.updatedAt).toBe(T)
-    expect(readdirSync(dir).some((name) => name.includes('.corrupt-'))).toBe(false)
   })
 
   it('does not burn an invite when the store is full', () => {
     const dir = tempDir()
     const store = new PeerStore(dir)
-    for (let i = 0; i < PEER_STORE_MAX; i += 1) store.addPeer({ publicKey: publicKey(), now: T })
-    const alice = publicKey()
-    const { token, invite } = createInvite({ publicKey: alice, now: T })
-    const replay = new InviteReplayGuard({ directory: dir })
+    for (let i = 0; i < PEER_STORE_MAX; i += 1) store.addPeer({ ...keys(), now: T })
+    const alice = keys()
+    const { token, invite } = createInvite({ ...alice, now: T })
+    const replay = new InviteReplayGuard({ directory: tempDir() })
     expect(() => store.pairFromInvite(token, { replay, now: T })).toThrow(expect.objectContaining({ code: 'store-full' }))
     expect(replay.wasConsumed(invite.nonce, T)).toBe(false)
     store.removePeer(store.listPeers()[0]!.peerId)
-    expect(store.pairFromInvite(token, { replay, now: T }).peerId).toBe(invite.peerId)
+    expect(store.pairFromInvite(token, { replay, now: T })).toMatchObject({ peerId: invite.peerId, status: 'pending' })
     expect(replay.wasConsumed(invite.nonce, T)).toBe(true)
   })
 
   it('checks invite expiry against the store clock', () => {
     const dir = tempDir()
-    const { token } = createInvite({ publicKey: publicKey(), now: T })
+    const { token } = createInvite({ ...keys(), now: T })
     const store = new PeerStore(dir, { now: () => T + INVITE_TTL_MS })
     expect(() => store.pairFromInvite(token)).toThrow(expect.objectContaining({ code: 'invite-expired' }))
     expect(store.listPeers()).toEqual([])
   })
 
-  it('quarantines a corrupt store instead of trusting it', () => {
+  it('refuses a corrupt store and leaves the file untouched', () => {
     const dir = tempDir()
+    const store = new PeerStore(dir)
+    store.addPeer({ ...keys(), label: 'Ada', now: T })
+    store.addPeer({ ...keys(), label: 'Bob', now: T + 1 })
     const path = join(dir, PEER_STORE_FILE_NAME)
-    writeFileSync(path, '{')
-    expect(new PeerStore(dir).listPeers()).toEqual([])
-    expect(readdirSync(dir).some((name) => name.startsWith(`${PEER_STORE_FILE_NAME}.corrupt-`))).toBe(true)
+    const file = JSON.parse(readFileSync(path, 'utf8')) as { peers: Array<{ staticPublicKey: string; label: string }> }
+    file.peers[0]!.staticPublicKey = 'not-a-key'
+    const tampered = JSON.stringify(file)
+    writeFileSync(path, tampered)
+    expect(() => new PeerStore(dir)).toThrow(expect.objectContaining({ code: 'store-corrupt' }))
+    expect(readFileSync(path, 'utf8')).toBe(tampered)
+    expect(tampered).toContain('Bob')
+
+    const garbage = tempDir()
+    const garbagePath = join(garbage, PEER_STORE_FILE_NAME)
+    writeFileSync(garbagePath, '{')
+    expect(() => new PeerStore(garbage)).toThrow(expect.objectContaining({ code: 'store-corrupt' }))
+    expect(readFileSync(garbagePath, 'utf8')).toBe('{')
   })
 })

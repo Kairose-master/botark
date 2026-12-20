@@ -1,3 +1,4 @@
+import { createHash, sign, verify } from 'node:crypto'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,12 +11,13 @@ import {
   safeStorageIdentityBox,
   type IdentitySecretBox
 } from './identity'
-import { bytesToBase64Url, peerIdFromPublicKey } from './keys'
+import { bytesToBase64Url, peerIdFromPublicKeys } from './keys'
 
 const state = vi.hoisted(() => ({
   backend: 'gnome_libsecret',
   available: true,
-  encrypts: 0
+  encrypts: 0,
+  failEncrypt: false
 }))
 
 vi.mock('electron', () => ({
@@ -27,6 +29,7 @@ vi.mock('electron', () => ({
     isEncryptionAvailable: () => state.available,
     getSelectedStorageBackend: () => state.backend,
     encryptString: (plain: string) => {
+      if (state.failEncrypt) throw new Error('keychain write failed')
       state.encrypts += 1
       const buf = Buffer.from(plain, 'utf8')
       for (let i = 0; i < buf.length; i += 1) buf[i] = buf[i]! ^ 0xa5
@@ -49,7 +52,7 @@ function tempDir(): string {
   return dir
 }
 
-/** Test box. Not a substitute for safeStorage; it only hides the scalar from the JSON text. */
+/** Test box. Not a substitute for safeStorage; it only hides the seed from the JSON text. */
 function xorBox(): IdentitySecretBox {
   return {
     encrypt(plain) {
@@ -65,53 +68,70 @@ function xorBox(): IdentitySecretBox {
   }
 }
 
-function liveScalar(identity: PeerSyncIdentity): Uint8Array {
-  return (identity as unknown as { priv: Uint8Array }).priv
+function liveBytes(identity: PeerSyncIdentity, field: 'seed' | 'x25519Priv' | 'ed25519Seed'): Uint8Array {
+  return (identity as unknown as Record<string, Uint8Array>)[field]!
 }
 
 afterEach(() => {
   state.backend = 'gnome_libsecret'
   state.available = true
   state.encrypts = 0
+  state.failEncrypt = false
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
 describe('PeerSyncIdentity', () => {
-  it('persists a deterministic peerId and reloads the same static key', () => {
-    expect(peerIdFromPublicKey(new Uint8Array(32).fill(0x11))).toBe('aqYp_45S0ht8yaCc3z23mkRncdrmaiFqJvLysplWcbE')
+  it('persists a deterministic peerId and reloads the same seed', () => {
+    const staticKey = new Uint8Array(32).fill(0x11)
+    const signingKey = new Uint8Array(32).fill(0x22)
+    const expected = createHash('sha256').update('botark-peer-v1').update(staticKey).update(signingKey).digest('base64url')
+    expect(peerIdFromPublicKeys(staticKey, signingKey)).toBe(expected)
 
     const dir = tempDir()
     const box = xorBox()
     const created = PeerSyncIdentity.open(dir, box, { createdAt: 1_711_000_000_000 })
     const pub = created.publicKey()
-    const secret = bytesToBase64Url(created.toStaticKey().privateKey as Uint8Array)
+    const signPub = created.signingPublicKey()
+    const seed = bytesToBase64Url(liveBytes(created, 'seed'))
+    const scalar = bytesToBase64Url(created.toStaticKey().privateKey as Uint8Array)
     const path = join(dir, IDENTITY_FILE_NAME)
-    expect(readFileSync(path, 'utf8')).not.toContain(secret)
-    expect(created.peerId).toBe(peerIdFromPublicKey(pub))
+    const disk = readFileSync(path, 'utf8')
+    expect(disk).not.toContain(seed)
+    expect(disk).not.toContain(scalar)
+    expect(created.peerId).toBe(peerIdFromPublicKeys(pub, signPub))
+    expect(created.staticKeyObject().asymmetricKeyType).toBe('x25519')
+    expect(created.signingKeyObject().asymmetricKeyType).toBe('ed25519')
     if (process.platform !== 'win32') expect(statSync(path).mode & 0o777).toBe(0o600)
     created.destroy()
 
     const loaded = PeerSyncIdentity.load(dir, box)
-    expect(loaded!.peerId).toBe(peerIdFromPublicKey(pub))
+    expect(loaded!.peerId).toBe(peerIdFromPublicKeys(pub, signPub))
     expect(loaded!.createdAt).toBe(1_711_000_000_000)
     expect(loaded!.publicKey()).toEqual(pub)
+    expect(loaded!.signingPublicKey()).toEqual(signPub)
     loaded!.destroy()
   })
 
-  it('handshakes Noise XX, and destroy() zeroes only its own scalar', () => {
+  it('handshakes Noise XX, and destroy() zeroes only its own secrets', () => {
     const alice = PeerSyncIdentity.generate({ createdAt: 1_700_000_000_000 })
     const bob = PeerSyncIdentity.generate({ createdAt: 1_700_000_000_100 })
     const alicePub = alice.publicKey()
     const bobPub = bob.publicKey()
-    const aliceLive = liveScalar(alice)
+    const aliceLive = liveBytes(alice, 'x25519Priv')
+    const aliceSeed = liveBytes(alice, 'seed')
+    const aliceSign = liveBytes(alice, 'ed25519Seed')
     const aliceCopy = alice.toStaticKey()
     const bobCopy = bob.toStaticKey()
+    const signer = alice.signingKeyObject()
+    const message = Buffer.from('peersync-sign')
+    const signature = sign(null, message, signer)
     expect(aliceCopy.privateKey).not.toBe(aliceLive)
 
     alice.destroy()
     bob.destroy()
-    expect([...aliceLive].every((byte) => byte === 0)).toBe(true)
+    expect([...aliceLive, ...aliceSeed, ...aliceSign].every((byte) => byte === 0)).toBe(true)
     expect([...(aliceCopy.privateKey as Uint8Array)].some((byte) => byte !== 0)).toBe(true)
+    expect(verify(null, message, signer, signature)).toBe(true)
     expect(() => alice.toStaticKey()).toThrow(PeerSyncError)
 
     const init = new NoiseXXInitiator({ staticKey: aliceCopy })
@@ -123,17 +143,16 @@ describe('PeerSyncIdentity', () => {
     expect(resp.remoteStatic()).toEqual(alicePub)
     expect(init.remoteStatic()).toEqual(bobPub)
     const [initSend, initRecv] = init.split()
-    const [respSend, respRecv] = resp.split()
+    const [, respRecv] = resp.split()
     expect(respRecv.decryptWithAd(EMPTY, initSend.encryptWithAd(EMPTY, payload))).toEqual(payload)
     initSend.destroy()
     initRecv.destroy()
-    respSend.destroy()
     respRecv.destroy()
     init.destroy()
     resp.destroy()
   })
 
-  it('fails closed on a plaintext box, basic_text, or a corrupt file', async () => {
+  it('fails closed on a plaintext box, basic_text, encrypt failure, or a corrupt file', async () => {
     const dir = tempDir()
     const id = PeerSyncIdentity.generate({ createdAt: 1_720_000_000_000 })
     const plaintext: IdentitySecretBox = {
@@ -149,6 +168,12 @@ describe('PeerSyncIdentity', () => {
       message: expect.stringMatching(/basic_text|Secret Service|plaintext/)
     })
     expect(state.encrypts).toBe(0)
+
+    state.backend = 'gnome_libsecret'
+    state.failEncrypt = true
+    const box = await safeStorageIdentityBox()
+    expect(() => id.save(tempDir(), box)).toThrow(expect.objectContaining({ code: 'identity-unavailable' }))
+    state.failEncrypt = false
 
     const path = join(dir, IDENTITY_FILE_NAME)
     writeFileSync(path, '{')

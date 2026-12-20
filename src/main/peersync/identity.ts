@@ -1,36 +1,47 @@
 /**
- * Local PeerSync identity: one persistent X25519 static key.
+ * Local PeerSync identity: one persistent 32-byte seed.
  *
- * The raw scalar and public key are the `staticKey` shape consumed by
- * `NoiseXXInitiator` and `NoiseXXResponder`. `toStaticKey()` hands those
- * classes copies. `destroy()` zeroes only this object's scalar.
+ * HKDF-SHA256 splits the seed into two scalars. The salt is empty:
+ *   info "botark/peer-sync/x25519/v1"  → Noise static key
+ *   info "botark/peer-sync/ed25519/v1" → signing key
  *
- * The private key is never written as plaintext. `save` takes an
- * `IdentitySecretBox`; `safeStorageIdentityBox()` is the production box and
- * refuses the Linux `basic_text` backend and a missing OS keychain, matching
- * `dsBotStore`. The file is `identity.json`, mode `0600`, via `writeJsonAtomic`.
+ * `toStaticKey()` is the byte shape `NoiseXXInitiator` / `NoiseXXResponder`
+ * already accept. `staticKeyObject()` and `signingKeyObject()` are KeyObjects
+ * built on demand; destroying this identity does not wipe those objects.
+ * `destroy()` zeroes the seed and both derived private buffers.
+ *
+ * The seed is never written as plaintext. `save` takes an `IdentitySecretBox`;
+ * `safeStorageIdentityBox()` is the production box and refuses the Linux
+ * `basic_text` backend and a missing OS keychain, matching `dsBotStore`.
+ * The file is `identity.json`, mode `0600`, via `writeJsonAtomic`.
  * A missing file loads as "no identity". A corrupt or different identity is
- * not replaced, so a bad read cannot mint a new static key.
+ * not replaced, so a bad read cannot mint a new seed.
  */
-import { generateKeyPairSync } from 'node:crypto'
+import { hkdfSync, randomBytes, type KeyObject } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { JsonStoreReadError, writeJsonAtomic } from '../jsonFile'
 import type { NoiseStaticKeyPair } from '../crypto/noise/index'
 import { PeerSyncError } from './errors'
 import {
+  assertEd25519PublicKey,
   assertX25519PublicKey,
   bytesToBase64Url,
-  peerIdFromPublicKey,
+  ed25519KeyObjectFromSeed,
+  ed25519PublicKeyFromSeed,
+  peerIdFromPublicKeys,
   safeEqualBytes,
+  x25519KeyObjectFromPrivate,
   x25519PublicKeyFromPrivate
 } from './keys'
 
 export const IDENTITY_FILE_NAME = 'identity.json'
 const FILE_VERSION = 1
+const X25519_INFO = 'botark/peer-sync/x25519/v1'
+const ED25519_INFO = 'botark/peer-sync/ed25519/v1'
 
 export interface IdentitySecretBox {
-  /** Encrypt the 32-byte scalar. Must not return those same bytes. */
+  /** Encrypt the 32-byte seed. Must not return those same bytes. */
   encrypt(plaintext: Uint8Array): Uint8Array
   /** Decrypt to exactly 32 bytes. */
   decrypt(ciphertext: Uint8Array): Uint8Array
@@ -46,24 +57,38 @@ interface SafeStorageLike {
 interface IdentityDocument {
   version: 1
   peerId: string
-  publicKey: string
-  privateKeyEnc: string
+  staticPublicKey: string
+  signingPublicKey: string
+  seedEnc: string
   createdAt: number
 }
 
 export class PeerSyncIdentity {
-  private priv: Uint8Array | null
-  private pub: Uint8Array | null
+  private seed: Uint8Array | null
+  private x25519Priv: Uint8Array | null
+  private ed25519Seed: Uint8Array | null
+  private xPub: Uint8Array | null
+  private ePub: Uint8Array | null
   private destroyedFlag = false
-  /** Fingerprint of the static public key. Stable for the life of the key. */
+  /** Fingerprint of the static public key and the signing public key. */
   readonly peerId: string
   /** Unix milliseconds when this identity was first generated. */
   readonly createdAt: number
 
-  private constructor(priv: Uint8Array, pub: Uint8Array, createdAt: number) {
-    this.priv = priv
-    this.pub = pub
-    this.peerId = peerIdFromPublicKey(pub)
+  private constructor(
+    seed: Uint8Array,
+    x25519Priv: Uint8Array,
+    ed25519Seed: Uint8Array,
+    xPub: Uint8Array,
+    ePub: Uint8Array,
+    createdAt: number
+  ) {
+    this.seed = seed
+    this.x25519Priv = x25519Priv
+    this.ed25519Seed = ed25519Seed
+    this.xPub = xPub
+    this.ePub = ePub
+    this.peerId = peerIdFromPublicKeys(xPub, ePub)
     this.createdAt = createdAt
   }
 
@@ -71,30 +96,15 @@ export class PeerSyncIdentity {
     return this.destroyedFlag
   }
 
-  /** New X25519 static identity. Not saved until `save` or `open`. */
+  /** New seed and both derived keypairs. Not saved until `save` or `open`. */
   static generate(options?: { createdAt?: number }): PeerSyncIdentity {
     const createdAt = options?.createdAt ?? Date.now()
     assertTimestamp(createdAt, 'createdAt')
-    const { privateKey, publicKey } = generateKeyPairSync('x25519')
-    const privJwk = privateKey.export({ format: 'jwk' })
-    const pubJwk = publicKey.export({ format: 'jwk' })
-    if (typeof privJwk.d !== 'string' || typeof pubJwk.x !== 'string') {
-      throw new PeerSyncError('identity-unavailable', 'X25519 key generation failed')
-    }
-    const privRaw = Buffer.from(privJwk.d, 'base64url')
-    const pubRaw = Buffer.from(pubJwk.x, 'base64url')
-    const priv = new Uint8Array(privRaw)
-    const pub = new Uint8Array(pubRaw)
-    privRaw.fill(0)
-    pubRaw.fill(0)
+    const seed = new Uint8Array(randomBytes(32))
     try {
-      if (priv.byteLength !== 32 || pub.byteLength !== 32 || !safeEqualBytes(x25519PublicKeyFromPrivate(priv), pub)) {
-        throw new PeerSyncError('identity-unavailable', 'X25519 key generation failed')
-      }
-      assertX25519PublicKey(pub)
-      return new PeerSyncIdentity(priv, pub, createdAt)
+      return PeerSyncIdentity.fromSeed(seed, createdAt)
     } catch (error) {
-      priv.fill(0)
+      seed.fill(0)
       throw error
     }
   }
@@ -107,29 +117,30 @@ export class PeerSyncIdentity {
   static load(directory: string, box: IdentitySecretBox): PeerSyncIdentity | null {
     const document = readIdentityDocument(identityPath(directory))
     if (!document) return null
-    const publicKey = decodePublicKey(document.publicKey)
-    if (peerIdFromPublicKey(publicKey) !== document.peerId) {
-      throw new PeerSyncError('identity-mismatch', 'Stored peerId does not match the static public key')
+    const staticPublicKey = decodeStoredPublicKey(document.staticPublicKey, 'x25519')
+    const signingPublicKey = decodeStoredPublicKey(document.signingPublicKey, 'ed25519')
+    if (peerIdFromPublicKeys(staticPublicKey, signingPublicKey) !== document.peerId) {
+      throw new PeerSyncError('identity-mismatch', 'Stored peerId does not match the public keys')
     }
-    const ciphertext = decodeCiphertext(document.privateKeyEnc)
-    let scalar: Uint8Array | null = null
+    const ciphertext = decodeCiphertext(document.seedEnc)
+    let seed: Uint8Array | null = null
     try {
       const decrypted = box.decrypt(ciphertext)
       if (!(decrypted instanceof Uint8Array) || decrypted.byteLength !== 32) {
         if (decrypted instanceof Uint8Array) decrypted.fill(0)
-        throw new PeerSyncError('identity-corrupt', 'Decrypted PeerSync identity key is not 32 bytes')
+        throw new PeerSyncError('identity-corrupt', 'Decrypted PeerSync identity seed is not 32 bytes')
       }
-      scalar = new Uint8Array(decrypted)
+      seed = new Uint8Array(decrypted)
       decrypted.fill(0)
-      const derived = x25519PublicKeyFromPrivate(scalar)
-      if (!safeEqualBytes(derived, publicKey)) {
-        throw new PeerSyncError('identity-mismatch', 'Stored public key does not match the private key')
+      const identity = PeerSyncIdentity.fromSeed(seed, document.createdAt)
+      seed = null
+      if (!safeEqualBytes(identity.publicKey(), staticPublicKey) || !safeEqualBytes(identity.signingPublicKey(), signingPublicKey)) {
+        identity.destroy()
+        throw new PeerSyncError('identity-mismatch', 'Stored public keys do not match the seed')
       }
-      const identity = new PeerSyncIdentity(scalar, publicKey, document.createdAt)
-      scalar = null
       return identity
     } catch (error) {
-      scalar?.fill(0)
+      seed?.fill(0)
       if (error instanceof PeerSyncError) throw error
       throw new PeerSyncError('identity-corrupt', 'Could not decrypt the PeerSync identity', { cause: error })
     } finally {
@@ -151,10 +162,16 @@ export class PeerSyncIdentity {
     }
   }
 
-  /** Copy of the 32-byte static public key. */
+  /** Copy of the 32-byte X25519 static public key. */
   publicKey(): Uint8Array {
     this.assertLive()
-    return new Uint8Array(this.pub!)
+    return new Uint8Array(this.xPub!)
+  }
+
+  /** Copy of the 32-byte Ed25519 signing public key. */
+  signingPublicKey(): Uint8Array {
+    this.assertLive()
+    return new Uint8Array(this.ePub!)
   }
 
   /**
@@ -164,23 +181,41 @@ export class PeerSyncIdentity {
   toStaticKey(): NoiseStaticKeyPair {
     this.assertLive()
     return {
-      privateKey: new Uint8Array(this.priv!),
-      publicKey: new Uint8Array(this.pub!)
+      privateKey: new Uint8Array(this.x25519Priv!),
+      publicKey: new Uint8Array(this.xPub!)
     }
   }
 
+  /** X25519 private KeyObject. Independent of `destroy()` on this identity. */
+  staticKeyObject(): KeyObject {
+    this.assertLive()
+    return x25519KeyObjectFromPrivate(this.x25519Priv!)
+  }
+
+  /** Ed25519 private KeyObject. Independent of `destroy()` on this identity. */
+  signingKeyObject(): KeyObject {
+    this.assertLive()
+    return ed25519KeyObjectFromSeed(this.ed25519Seed!)
+  }
+
   /**
-   * Encrypt the scalar and write `identity.json`.
-   * Refuses to replace a file that belongs to a different public key.
+   * Encrypt the seed and write `identity.json`.
+   * Refuses to replace a file that belongs to a different peer.
    */
   save(directory: string, box: IdentitySecretBox): void {
     this.assertLive()
     const path = identityPath(directory)
     const existing = readIdentityDocument(path)
-    if (existing && (existing.peerId !== this.peerId || existing.publicKey !== bytesToBase64Url(this.pub!))) {
+    const staticPublicKey = bytesToBase64Url(this.xPub!)
+    const signingPublicKey = bytesToBase64Url(this.ePub!)
+    if (existing && (
+      existing.peerId !== this.peerId
+      || existing.staticPublicKey !== staticPublicKey
+      || existing.signingPublicKey !== signingPublicKey
+    )) {
       throw new PeerSyncError('identity-mismatch', 'Refusing to overwrite a different PeerSync identity')
     }
-    const scratch = new Uint8Array(this.priv!)
+    const scratch = new Uint8Array(this.seed!)
     let cipher: Uint8Array | null = null
     try {
       const produced = box.encrypt(scratch)
@@ -190,13 +225,14 @@ export class PeerSyncIdentity {
       cipher = new Uint8Array(produced)
       if (produced !== scratch) produced.fill(0)
       if (cipher.byteLength === scratch.byteLength && safeEqualBytes(cipher, scratch)) {
-        throw new PeerSyncError('identity-unavailable', 'Identity secret box returned the private key in plaintext')
+        throw new PeerSyncError('identity-unavailable', 'Identity secret box returned the seed in plaintext')
       }
       const document: IdentityDocument = {
         version: FILE_VERSION,
         peerId: this.peerId,
-        publicKey: bytesToBase64Url(this.pub!),
-        privateKeyEnc: Buffer.from(cipher).toString('base64'),
+        staticPublicKey,
+        signingPublicKey,
+        seedEnc: Buffer.from(cipher).toString('base64'),
         createdAt: this.createdAt
       }
       writeJsonAtomic(path, document, 0o600)
@@ -207,27 +243,58 @@ export class PeerSyncIdentity {
   }
 
   /**
-   * Idempotent. Zeroes this object's scalar and drops the public key.
-   * Copies already returned by `toStaticKey()` stay intact, and the saved file is not deleted.
+   * Idempotent. Zeroes the seed and both derived private buffers.
+   * Copies already returned by `toStaticKey()` / KeyObject accessors stay intact,
+   * and the saved file is not deleted.
    */
   destroy(): void {
     if (this.destroyedFlag) return
     this.destroyedFlag = true
-    this.priv?.fill(0)
-    this.priv = null
-    this.pub = null
+    this.seed?.fill(0)
+    this.x25519Priv?.fill(0)
+    this.ed25519Seed?.fill(0)
+    this.seed = null
+    this.x25519Priv = null
+    this.ed25519Seed = null
+    this.xPub = null
+    this.ePub = null
   }
 
   private assertLive(): void {
-    if (this.destroyedFlag || !this.priv || !this.pub) {
+    if (this.destroyedFlag || !this.seed || !this.x25519Priv || !this.ed25519Seed || !this.xPub || !this.ePub) {
       throw new PeerSyncError('identity-destroyed', 'PeerSync identity has been destroyed')
+    }
+  }
+
+  private static fromSeed(seed: Uint8Array, createdAt: number): PeerSyncIdentity {
+    const x25519Priv = hkdf32(seed, X25519_INFO)
+    const ed25519Seed = hkdf32(seed, ED25519_INFO)
+    try {
+      const xPub = x25519PublicKeyFromPrivate(x25519Priv)
+      const ePub = ed25519PublicKeyFromSeed(ed25519Seed)
+      assertX25519PublicKey(xPub)
+      assertEd25519PublicKey(ePub)
+      return new PeerSyncIdentity(seed, x25519Priv, ed25519Seed, xPub, ePub, createdAt)
+    } catch (error) {
+      x25519Priv.fill(0)
+      ed25519Seed.fill(0)
+      throw error
     }
   }
 }
 
+function hkdf32(seed: Uint8Array, info: string): Uint8Array {
+  const raw = hkdfSync('sha256', seed, '', info, 32)
+  const view = Buffer.from(raw)
+  const out = new Uint8Array(view)
+  view.fill(0)
+  new Uint8Array(raw).fill(0)
+  return out
+}
+
 /**
  * OS-keychain box. Fails closed on the Linux `basic_text` backend and when
- * `safeStorage` encryption is unavailable, so the scalar is never written in plaintext.
+ * `safeStorage` encryption is unavailable, so the seed is never written in plaintext.
  */
 export async function safeStorageIdentityBox(): Promise<IdentitySecretBox> {
   const { safeStorage } = (await import('electron')) as { safeStorage: SafeStorageLike }
@@ -251,10 +318,17 @@ export async function safeStorageIdentityBox(): Promise<IdentitySecretBox> {
     encrypt(plaintext: Uint8Array): Uint8Array {
       assertAvailable()
       if (plaintext.byteLength !== 32) {
-        throw new PeerSyncError('identity-unavailable', 'Refusing to encrypt a non-32-byte identity scalar')
+        throw new PeerSyncError('identity-unavailable', 'Refusing to encrypt a non-32-byte identity seed')
       }
       const encoded = Buffer.from(plaintext).toString('base64url')
-      return new Uint8Array(safeStorage.encryptString(encoded))
+      let encrypted: Buffer
+      try {
+        encrypted = safeStorage.encryptString(encoded)
+      } catch (error) {
+        if (error instanceof PeerSyncError) throw error
+        throw new PeerSyncError('identity-unavailable', 'Could not encrypt the PeerSync identity', { cause: error })
+      }
+      return new Uint8Array(encrypted)
     },
     decrypt(ciphertext: Uint8Array): Uint8Array {
       assertAvailable()
@@ -267,7 +341,7 @@ export async function safeStorageIdentityBox(): Promise<IdentitySecretBox> {
       const raw = Buffer.from(text, 'base64url')
       if (raw.byteLength !== 32 || raw.toString('base64url') !== text) {
         raw.fill(0)
-        throw new PeerSyncError('identity-corrupt', 'Decrypted PeerSync identity key is not 32 bytes')
+        throw new PeerSyncError('identity-corrupt', 'Decrypted PeerSync identity seed is not 32 bytes')
       }
       const out = new Uint8Array(raw)
       raw.fill(0)
@@ -320,20 +394,20 @@ function isFutureVersion(raw: unknown): boolean {
 
 function isIdentityDocument(raw: unknown): raw is IdentityDocument {
   if (!isRecord(raw)) return false
+  const allowed = ['version', 'peerId', 'staticPublicKey', 'signingPublicKey', 'seedEnc', 'createdAt']
   const keys = Object.keys(raw)
-  if (keys.length !== 5 || keys.some((key) => !['version', 'peerId', 'publicKey', 'privateKeyEnc', 'createdAt'].includes(key))) {
-    return false
-  }
+  if (keys.length !== allowed.length || keys.some((key) => !allowed.includes(key))) return false
   return raw.version === FILE_VERSION
     && typeof raw.peerId === 'string'
-    && typeof raw.publicKey === 'string'
-    && typeof raw.privateKeyEnc === 'string'
+    && typeof raw.staticPublicKey === 'string'
+    && typeof raw.signingPublicKey === 'string'
+    && typeof raw.seedEnc === 'string'
     && typeof raw.createdAt === 'number'
     && Number.isSafeInteger(raw.createdAt)
     && raw.createdAt >= 0
 }
 
-function decodePublicKey(text: string): Uint8Array {
+function decodeStoredPublicKey(text: string, kind: 'x25519' | 'ed25519'): Uint8Array {
   if (!/^[A-Za-z0-9_-]{43}$/.test(text)) {
     throw new PeerSyncError('identity-corrupt', 'Stored public key encoding is invalid')
   }
@@ -342,7 +416,8 @@ function decodePublicKey(text: string): Uint8Array {
     throw new PeerSyncError('identity-corrupt', 'Stored public key encoding is invalid')
   }
   const publicKey = new Uint8Array(raw)
-  assertX25519PublicKey(publicKey)
+  if (kind === 'x25519') assertX25519PublicKey(publicKey)
+  else assertEd25519PublicKey(publicKey)
   return publicKey
 }
 

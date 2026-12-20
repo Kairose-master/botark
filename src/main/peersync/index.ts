@@ -7,11 +7,16 @@ export type { PeerSyncErrorCode } from './errors'
 
 export {
   X25519_LOW_ORDER_PUBLIC_KEYS,
+  assertEd25519PublicKey,
   assertX25519PublicKey,
   bytesToBase64Url,
+  ed25519KeyObjectFromSeed,
+  ed25519PublicKeyFromSeed,
   inviteIdFromNonce,
   isLowOrderX25519PublicKey,
-  peerIdFromPublicKey
+  peerIdFromPublicKeys,
+  x25519KeyObjectFromPrivate,
+  x25519PublicKeyFromPrivate
 } from './keys'
 
 export { MAX_ENDPOINTS, MOBILE_SYNC_PORT, normalizePeerEndpoint, normalizePeerEndpoints } from './endpoints'
@@ -21,6 +26,7 @@ export type { IdentitySecretBox } from './identity'
 
 export {
   INVITE_LEDGER_FILE_NAME,
+  INVITE_LEDGER_MAX,
   INVITE_MAX_CLOCK_SKEW_MS,
   INVITE_REPLAY_RETENTION_MS,
   INVITE_TTL_MS,
@@ -35,5 +41,12 @@ export {
 } from './invite'
 export type { CreateInviteOptions, InviteReplayGuardOptions, PeerInvite } from './invite'
 
-export { PEER_STORE_FILE_NAME, PeerStore } from './peer-store'
-export type { AddPeerInput, PairFromInviteOptions, PeerRecord, PeerStatus, PeerStoreOptions } from './peer-store'
+export { PEER_STORE_FILE_NAME, PEER_STORE_MAX, PeerStore } from './peer-store'
+export type {
+  AddPeerInput,
+  PairFromInviteOptions,
+  PeerRecord,
+  PeerStatus,
+  PeerStoreOptions,
+  RemovePeerOptions
+} from './peer-store'

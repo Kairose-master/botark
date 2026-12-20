@@ -1,24 +1,23 @@
 /**
- * X25519 key checks and the PeerSync `peerId` fingerprint.
+ * X25519 / Ed25519 checks and the PeerSync `peerId` fingerprint.
  *
- * `peerId` is the full SHA-256 digest, base64url (no padding):
+ * `docs/peer-sync/README.md` binds both public keys, verbatim:
  *
- *   SHA-256( UTF-8("botark-peer-v1") || 0x00 || staticPublicKey )
+ *   base64url(SHA-256( UTF-8("botark-peer-v1") || staticPublicKey || signingPublicKey ))
  *
- * `staticPublicKey` is the canonical 32-byte X25519 public key. The digest is
- * not truncated. This layer has no Ed25519 signing key, so the fingerprint is
- * only the Noise static key that `NoiseXXInitiator` / `NoiseXXResponder` pin.
- * A later signing key must be a new field. It must not silently change this digest.
+ * Both keys are 32 bytes, so the domain string is concatenated directly.
+ * The digest is not truncated. A later field must not silently change this input.
  *
- * Low-order public keys are the seven Montgomery u-coordinates from
+ * Low-order X25519 public keys are the seven Montgomery u-coordinates from
  * curve25519-dalek (`X25519_LOW_ORDER_POINTS`, adapted from https://cr.yp.to/ecdh.html).
- * Any X25519 shared secret with one of them is the all-zero output. The high bit
- * is also rejected so one curve point has one encoding and one `peerId`.
+ * The high bit is also rejected so one X25519 point has one encoding.
  */
-import { createHash, createPrivateKey, timingSafeEqual } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, timingSafeEqual, type KeyObject } from 'node:crypto'
 import { PeerSyncError } from './errors'
 
-const PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex')
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const PEER_ID_DOMAIN = 'botark-peer-v1'
 
 /**
@@ -45,8 +44,9 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
 
 /** Decode unpadded base64url. Returns null when the text is not that encoding of `size` bytes. */
 export function decodeBase64Url(text: string, size: number): Uint8Array | null {
-  const expectedChars = size === 32 ? 43 : size === 16 ? 22 : 0
-  if (expectedChars === 0 || text.length !== expectedChars || !/^[A-Za-z0-9_-]+$/.test(text)) return null
+  const padded = size % 3 === 0 ? 0 : size % 3 === 1 ? 2 : 1
+  const expectedChars = Math.ceil(size / 3) * 4 - padded
+  if (expectedChars <= 0 || text.length !== expectedChars || !/^[A-Za-z0-9_-]+$/.test(text)) return null
   const raw = Buffer.from(text, 'base64url')
   if (raw.byteLength !== size || raw.toString('base64url') !== text) return null
   return new Uint8Array(raw)
@@ -79,49 +79,96 @@ export function assertX25519PublicKey(publicKey: Uint8Array): void {
   }
 }
 
-/** Derive the Montgomery u-coordinate Node and Noise associate with this scalar. */
-export function x25519PublicKeyFromPrivate(privateKey: Uint8Array): Uint8Array {
-  if (!(privateKey instanceof Uint8Array) || privateKey.byteLength !== 32) {
-    throw new PeerSyncError('public-key', 'X25519 private key must be 32 bytes')
+/** Accept a canonical 32-byte Ed25519 public key. The high bit is part of the point encoding. */
+export function assertEd25519PublicKey(publicKey: Uint8Array): void {
+  if (!(publicKey instanceof Uint8Array) || publicKey.byteLength !== 32) {
+    throw new PeerSyncError('public-key', 'Ed25519 public key must be 32 bytes')
   }
-  const raw = Buffer.from(privateKey)
-  const pkcs8 = Buffer.concat([PKCS8_PREFIX, raw])
+  if (publicKey.every((byte) => byte === 0)) {
+    throw new PeerSyncError('public-key', 'Ed25519 public key is all zeros')
+  }
+  const spki = Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(publicKey)])
   try {
-    const priv = createPrivateKey({ key: pkcs8, format: 'der', type: 'pkcs8' })
-    if (priv.asymmetricKeyType !== 'x25519') {
-      throw new PeerSyncError('public-key', 'X25519 private key is not an X25519 scalar')
+    const key = createPublicKey({ key: spki, format: 'der', type: 'spki' })
+    if (key.asymmetricKeyType !== 'ed25519') {
+      throw new PeerSyncError('public-key', 'Ed25519 public key is not an Ed25519 point')
     }
-    const jwk = priv.export({ format: 'jwk' })
-    if (typeof jwk.x !== 'string') {
-      throw new PeerSyncError('public-key', 'X25519 private key has no public coordinate')
+  } catch (error) {
+    if (error instanceof PeerSyncError) throw error
+    throw new PeerSyncError('public-key', 'Ed25519 public key is not an Ed25519 point', { cause: error })
+  } finally {
+    spki.fill(0)
+  }
+}
+
+function privateKeyObject(prefix: Buffer, scalar: Uint8Array, type: 'x25519' | 'ed25519'): KeyObject {
+  if (!(scalar instanceof Uint8Array) || scalar.byteLength !== 32) {
+    throw new PeerSyncError('public-key', `${type} private key must be 32 bytes`)
+  }
+  const raw = Buffer.from(scalar)
+  const pkcs8 = Buffer.concat([prefix, raw])
+  try {
+    const key = createPrivateKey({ key: pkcs8, format: 'der', type: 'pkcs8' })
+    if (key.asymmetricKeyType !== type) {
+      throw new PeerSyncError('public-key', `${type} private key is not a ${type} scalar`)
     }
-    const pub = Buffer.from(jwk.x, 'base64url')
-    if (pub.byteLength !== 32) {
-      throw new PeerSyncError('public-key', 'X25519 public coordinate is not 32 bytes')
-    }
-    return new Uint8Array(pub)
+    return key
   } finally {
     raw.fill(0)
     pkcs8.fill(0)
   }
 }
 
-/** Full-digest fingerprint of a canonical X25519 static public key. */
-export function peerIdFromPublicKey(publicKey: Uint8Array): string {
-  assertX25519PublicKey(publicKey)
+function publicCoordinate(key: KeyObject): Uint8Array {
+  const jwk = key.export({ format: 'jwk' })
+  if (typeof jwk.x !== 'string') {
+    throw new PeerSyncError('public-key', 'Key has no public coordinate')
+  }
+  const pub = Buffer.from(jwk.x, 'base64url')
+  if (pub.byteLength !== 32) {
+    throw new PeerSyncError('public-key', 'Public coordinate is not 32 bytes')
+  }
+  return new Uint8Array(pub)
+}
+
+/** Derive the Montgomery u-coordinate Node and Noise associate with this scalar. */
+export function x25519PublicKeyFromPrivate(privateKey: Uint8Array): Uint8Array {
+  return publicCoordinate(privateKeyObject(X25519_PKCS8_PREFIX, privateKey, 'x25519'))
+}
+
+/** Ed25519 public key for a 32-byte seed. */
+export function ed25519PublicKeyFromSeed(seed: Uint8Array): Uint8Array {
+  return publicCoordinate(privateKeyObject(ED25519_PKCS8_PREFIX, seed, 'ed25519'))
+}
+
+/** X25519 private KeyObject. The PKCS#8 buffer is wiped before return. */
+export function x25519KeyObjectFromPrivate(privateKey: Uint8Array): KeyObject {
+  return privateKeyObject(X25519_PKCS8_PREFIX, privateKey, 'x25519')
+}
+
+/** Ed25519 private KeyObject from the 32-byte seed. The PKCS#8 buffer is wiped before return. */
+export function ed25519KeyObjectFromSeed(seed: Uint8Array): KeyObject {
+  return privateKeyObject(ED25519_PKCS8_PREFIX, seed, 'ed25519')
+}
+
+/** Full-digest fingerprint of the pinned X25519 static key and Ed25519 signing key. */
+export function peerIdFromPublicKeys(staticPublicKey: Uint8Array, signingPublicKey: Uint8Array): string {
+  assertX25519PublicKey(staticPublicKey)
+  assertEd25519PublicKey(signingPublicKey)
   const digest = createHash('sha256')
     .update(PEER_ID_DOMAIN, 'utf8')
-    .update(Uint8Array.of(0))
-    .update(publicKey)
+    .update(staticPublicKey)
+    .update(signingPublicKey)
     .digest()
   const id = Buffer.from(digest).toString('base64url')
   digest.fill(0)
   return id
 }
 
+/** Hash of the 32-byte invite secret. The raw secret is not stored. */
 export function inviteIdFromNonce(nonce: Uint8Array): string {
-  if (!(nonce instanceof Uint8Array) || nonce.byteLength !== 16) {
-    throw new PeerSyncError('invite-malformed', 'Invite nonce must be 16 bytes')
+  if (!(nonce instanceof Uint8Array) || nonce.byteLength !== 32) {
+    throw new PeerSyncError('invite-malformed', 'Invite nonce must be 32 bytes')
   }
   const digest = createHash('sha256')
     .update('botark-peer-invite-v1', 'utf8')

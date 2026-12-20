@@ -4,12 +4,17 @@
  * Canonical form: `botark://peer-invite?v=1&pk&nonce&iat&exp[&label][&ep]`
  * This is not `botark://pair`, so mobile-sync `parsePairingUri` cannot redeem it.
  *
- * The token carries the peer's canonical X25519 static public key, an optional
- * label, optional LAN/Tailscale endpoint hints, issued/expiry timestamps, and a
- * 16-byte single-use nonce. Lifetime is at most 10 minutes. Nothing in the token
- * is a signature: `InviteReplayGuard` remembers `SHA-256` of the nonce (not the
- * nonce and not the raw token) so a rewrite of the same nonce cannot be consumed
- * again until the retention window passes.
+ * The token carries the peer's canonical X25519 static public key (`pk`),
+ * Ed25519 signing public key (`spk`), an optional label, optional LAN/Tailscale
+ * endpoint hints, issued/expiry timestamps, and a 32-byte invite secret (`nonce`).
+ * That secret is the `Noise_IKpsk2` PSK for the next transport layer. Lifetime is
+ * at most 10 minutes. Nothing in the token is a signature.
+ *
+ * `InviteReplayGuard` is invitee-side best-effort UX. It remembers `SHA-256` of
+ * the secret (not the secret and not the raw token) and, at 256 entries, evicts
+ * the oldest consume instead of failing closed for a day. The inviter-side
+ * active-invite registry in the next layer is what enforces single-use and the
+ * 10-minute TTL.
  */
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -18,11 +23,12 @@ import { JsonStoreReadError, writeJsonAtomic } from '../jsonFile'
 import { normalizePeerEndpoints } from './endpoints'
 import { PeerSyncError } from './errors'
 import {
+  assertEd25519PublicKey,
   assertX25519PublicKey,
   bytesToBase64Url,
   decodeBase64Url,
   inviteIdFromNonce,
-  peerIdFromPublicKey
+  peerIdFromPublicKeys
 } from './keys'
 
 export const INVITE_VERSION = 1
@@ -31,23 +37,26 @@ export const INVITE_MAX_CLOCK_SKEW_MS = 60 * 1000
 export const INVITE_TOKEN_MAX_BYTES = 2048
 export const LABEL_MAX_CODE_POINTS = 64
 export const INVITE_REPLAY_RETENTION_MS = 24 * 60 * 60 * 1000
+/** Invitee-side cap. The oldest consume is evicted so a full ledger does not block pairing. */
 export const INVITE_LEDGER_MAX = 256
 export const INVITE_LEDGER_FILE_NAME = 'invite-ledger.json'
 export const INVITE_URI_PREFIX = 'botark://peer-invite?'
 
 const MIN_TTL_MS = 1000
 const LEDGER_VERSION = 1
-const QUERY_KEYS = new Set(['v', 'pk', 'nonce', 'iat', 'exp', 'label', 'ep'])
+const QUERY_KEYS = new Set(['v', 'pk', 'spk', 'nonce', 'iat', 'exp', 'label', 'ep'])
 /** Cc/Cf/Zl/Zp plus U+FFFD, which URLSearchParams substitutes for invalid UTF-8. */
 const FORBIDDEN_LABEL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uFFFD]/u
 
 export interface PeerInvite {
   version: 1
   /** Canonical 32-byte X25519 static public key. */
-  publicKey: Uint8Array
-  /** Fingerprint of `publicKey`. */
+  staticPublicKey: Uint8Array
+  /** Canonical 32-byte Ed25519 signing public key. */
+  signingPublicKey: Uint8Array
+  /** Fingerprint of both public keys. */
   peerId: string
-  /** 16-byte single-use pairing nonce. */
+  /** 32-byte invite secret. Also the Noise_IKpsk2 PSK. */
   nonce: Uint8Array
   issuedAt: number
   expiresAt: number
@@ -56,14 +65,15 @@ export interface PeerInvite {
 }
 
 export interface CreateInviteOptions {
-  publicKey: Uint8Array
+  staticPublicKey: Uint8Array
+  signingPublicKey: Uint8Array
   label?: string
   endpoints?: readonly string[]
   /** Unix milliseconds. Defaults to `Date.now()`. */
   now?: number
   /** Lifetime in milliseconds. Defaults to 10 minutes and cannot exceed it. */
   ttlMs?: number
-  /** 16-byte nonce. Generated when omitted. */
+  /** 32-byte secret. Generated when omitted. */
   nonce?: Uint8Array
 }
 
@@ -96,8 +106,9 @@ export function normalizePeerLabel(label: string | undefined): string | undefine
 }
 
 export function createInvite(options: CreateInviteOptions): { invite: PeerInvite; token: string } {
-  const publicKey = copyKey(options.publicKey)
-  const nonce = options.nonce === undefined ? new Uint8Array(randomBytes(16)) : copyNonce(options.nonce)
+  const staticPublicKey = copyStaticKey(options.staticPublicKey)
+  const signingPublicKey = copySigningKey(options.signingPublicKey)
+  const nonce = options.nonce === undefined ? new Uint8Array(randomBytes(32)) : copyNonce(options.nonce)
   const now = options.now ?? Date.now()
   const ttlMs = options.ttlMs ?? INVITE_TTL_MS
   if (!Number.isSafeInteger(now) || now < 1) {
@@ -108,8 +119,9 @@ export function createInvite(options: CreateInviteOptions): { invite: PeerInvite
   }
   const invite: PeerInvite = {
     version: INVITE_VERSION,
-    publicKey,
-    peerId: peerIdFromPublicKey(publicKey),
+    staticPublicKey,
+    signingPublicKey,
+    peerId: peerIdFromPublicKeys(staticPublicKey, signingPublicKey),
     nonce,
     issuedAt: now,
     expiresAt: now + ttlMs,
@@ -124,12 +136,13 @@ export function encodeInvite(invite: PeerInvite): string {
   if (invite.version !== INVITE_VERSION) {
     throw new PeerSyncError('invite-version', 'Unsupported invite version')
   }
-  assertX25519PublicKey(invite.publicKey)
-  if (invite.peerId !== peerIdFromPublicKey(invite.publicKey)) {
-    throw new PeerSyncError('invite-malformed', 'Invite peerId does not match the static public key')
+  assertX25519PublicKey(invite.staticPublicKey)
+  assertEd25519PublicKey(invite.signingPublicKey)
+  if (invite.peerId !== peerIdFromPublicKeys(invite.staticPublicKey, invite.signingPublicKey)) {
+    throw new PeerSyncError('invite-malformed', 'Invite peerId does not match the public keys')
   }
-  if (!(invite.nonce instanceof Uint8Array) || invite.nonce.byteLength !== 16) {
-    throw new PeerSyncError('invite-malformed', 'Invite nonce must be 16 bytes')
+  if (!(invite.nonce instanceof Uint8Array) || invite.nonce.byteLength !== 32) {
+    throw new PeerSyncError('invite-malformed', 'Invite nonce must be 32 bytes')
   }
   if (!Number.isSafeInteger(invite.issuedAt) || !Number.isSafeInteger(invite.expiresAt) || invite.issuedAt < 1) {
     throw new PeerSyncError('invite-malformed', 'Invite timestamp is invalid')
@@ -147,7 +160,8 @@ export function encodeInvite(invite: PeerInvite): string {
   }
   const params = new URLSearchParams()
   params.set('v', String(INVITE_VERSION))
-  params.set('pk', bytesToBase64Url(invite.publicKey))
+  params.set('pk', bytesToBase64Url(invite.staticPublicKey))
+  params.set('spk', bytesToBase64Url(invite.signingPublicKey))
   params.set('nonce', bytesToBase64Url(invite.nonce))
   params.set('iat', String(invite.issuedAt))
   params.set('exp', String(invite.expiresAt))
@@ -196,9 +210,11 @@ export function decodeInvite(token: string, options?: { now?: number }): PeerInv
     }
     throw new PeerSyncError('invite-malformed', 'Invite version is malformed')
   }
-  const publicKey = requireBytes(url.searchParams.getAll('pk'), 32, 'public key')
-  assertX25519PublicKey(publicKey)
-  const nonce = requireBytes(url.searchParams.getAll('nonce'), 16, 'nonce')
+  const staticPublicKey = requireBytes(url.searchParams.getAll('pk'), 32, 'public key')
+  assertX25519PublicKey(staticPublicKey)
+  const signingPublicKey = requireBytes(url.searchParams.getAll('spk'), 32, 'signing public key')
+  assertEd25519PublicKey(signingPublicKey)
+  const nonce = requireBytes(url.searchParams.getAll('nonce'), 32, 'nonce')
   const issuedAt = requireMillis(url.searchParams.getAll('iat'))
   const expiresAt = requireMillis(url.searchParams.getAll('exp'))
   if (expiresAt <= issuedAt || expiresAt - issuedAt > INVITE_TTL_MS || expiresAt - issuedAt < MIN_TTL_MS) {
@@ -228,8 +244,9 @@ export function decodeInvite(token: string, options?: { now?: number }): PeerInv
   const endpoints = normalizePeerEndpoints(url.searchParams.getAll('ep'))
   const invite: PeerInvite = {
     version: INVITE_VERSION,
-    publicKey,
-    peerId: peerIdFromPublicKey(publicKey),
+    staticPublicKey,
+    signingPublicKey,
+    peerId: peerIdFromPublicKeys(staticPublicKey, signingPublicKey),
     nonce,
     issuedAt,
     expiresAt,
@@ -240,9 +257,10 @@ export function decodeInvite(token: string, options?: { now?: number }): PeerInv
 }
 
 /**
- * Persistent single-use ledger. Stores a hash of each consumed nonce until
- * 24 hours after it was consumed, so rewriting expiry or the label cannot replay it.
- * A corrupt ledger fails closed and is left in place.
+ * Invitee-side replay ledger. Best-effort UX only: at `INVITE_LEDGER_MAX` the
+ * oldest consume is dropped, so a busy ledger cannot block pairing for 24 hours.
+ * The inviter-side active-invite registry (next layer) enforces single-use and
+ * the 10-minute TTL. A corrupt ledger fails closed and is left in place.
  */
 export class InviteReplayGuard {
   private readonly path: string
@@ -270,8 +288,9 @@ export class InviteReplayGuard {
     if (previous && !this.isStale(previous, now)) {
       throw new PeerSyncError('invite-replay', 'Invite nonce has already been consumed')
     }
+    let evicted: LedgerEntry | undefined
     if (!previous && this.entries.size >= INVITE_LEDGER_MAX) {
-      throw new PeerSyncError('invite-ledger-full', 'Invite replay ledger is full')
+      evicted = this.evictOldest()
     }
     this.entries.set(id, { id, expiresAt: invite.expiresAt, consumedAt: now })
     try {
@@ -279,6 +298,7 @@ export class InviteReplayGuard {
     } catch (error) {
       if (previous) this.entries.set(id, previous)
       else this.entries.delete(id)
+      if (evicted) this.entries.set(evicted.id, evicted)
       throw error
     }
     return invite
@@ -289,6 +309,24 @@ export class InviteReplayGuard {
     this.prune(now)
     const entry = this.entries.get(id)
     return entry !== undefined && !this.isStale(entry, now)
+  }
+
+  private evictOldest(): LedgerEntry {
+    let oldest: LedgerEntry | undefined
+    for (const entry of this.entries.values()) {
+      if (
+        !oldest
+        || entry.consumedAt < oldest.consumedAt
+        || (entry.consumedAt === oldest.consumedAt && entry.id < oldest.id)
+      ) {
+        oldest = entry
+      }
+    }
+    if (!oldest) {
+      throw new PeerSyncError('invite-ledger-full', 'Invite replay ledger is full')
+    }
+    this.entries.delete(oldest.id)
+    return oldest
   }
 
   private isStale(entry: LedgerEntry, now: number): boolean {
@@ -385,7 +423,7 @@ function requireMillis(values: string[]): number {
   return value
 }
 
-function copyKey(publicKey: Uint8Array): Uint8Array {
+function copyStaticKey(publicKey: Uint8Array): Uint8Array {
   if (!(publicKey instanceof Uint8Array)) {
     throw new PeerSyncError('public-key', 'X25519 public key must be 32 bytes')
   }
@@ -394,9 +432,18 @@ function copyKey(publicKey: Uint8Array): Uint8Array {
   return copy
 }
 
+function copySigningKey(publicKey: Uint8Array): Uint8Array {
+  if (!(publicKey instanceof Uint8Array)) {
+    throw new PeerSyncError('public-key', 'Ed25519 public key must be 32 bytes')
+  }
+  const copy = new Uint8Array(publicKey)
+  assertEd25519PublicKey(copy)
+  return copy
+}
+
 function copyNonce(nonce: Uint8Array): Uint8Array {
-  if (!(nonce instanceof Uint8Array) || nonce.byteLength !== 16) {
-    throw new PeerSyncError('invite-malformed', 'Invite nonce must be 16 bytes')
+  if (!(nonce instanceof Uint8Array) || nonce.byteLength !== 32) {
+    throw new PeerSyncError('invite-malformed', 'Invite nonce must be 32 bytes')
   }
   return new Uint8Array(nonce)
 }
