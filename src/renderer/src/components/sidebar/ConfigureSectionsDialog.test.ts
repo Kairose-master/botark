@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
+import type { Bot } from '@/types'
 import { ConfigureSectionsDialog } from './ConfigureSectionsDialog'
 
 vi.hoisted(() => {
@@ -390,5 +391,46 @@ describe('ConfigureSectionsDialog', () => {
 
     expect(input.blurCount).toBe(0)
     expect(useBotStore.getState().groups[0]!.name).toBe('Alpha')
+  })
+
+  it('counts only workspace-visible bots in each section', async () => {
+    const base = {
+      emoji: '🤖',
+      description: '',
+      memory: [],
+      notes: '',
+      createdAt: 1,
+      unread: 0
+    }
+    const bots: Bot[] = [
+      {
+        ...base,
+        id: 'bot-a',
+        name: 'Workspace Bot',
+        platformId: 'hermes',
+        groupId: 'grp-a',
+        accountIds: ['acc-a'],
+        activeAccountId: 'acc-a'
+      },
+      {
+        ...base,
+        id: 'room-a',
+        name: 'Research Room',
+        platformId: 'grok',
+        groupId: 'grp-a',
+        isGroup: true,
+        accountIds: ['acc-b'],
+        activeAccountId: 'acc-b'
+      }
+    ]
+    useBotStore.setState({ bots })
+    await act(async () => {
+      root.render(createElement(Harness))
+    })
+    await fire(findButton(container, 'Open configure')!, 'click')
+    const counts = allNodes(container)
+      .filter((node) => node.nodeName === 'LI')
+      .map((node) => node.textContent.trim())
+    expect(counts).toEqual(['1', '0'])
   })
 })

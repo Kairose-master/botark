@@ -7,7 +7,7 @@ import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot, BotAccount } from '@/types'
 import { GeneralSettingsSection } from './GeneralSettingsSection'
-import { OverviewSection } from './OverviewSection'
+import { BotConnectionsSection } from './BotConnectionsSection'
 
 vi.hoisted(() => {
   class FakeEvent {
@@ -271,7 +271,7 @@ function makeAccount(): BotAccount {
   return { id: 'acc_1', platformId: 'meta-muse', status: 'online', displayName: 'alice@example.com', handle: '@alice', label: 'Work Account' }
 }
 
-describe('OverviewSection inline bot rename', () => {
+describe('Bot Connections inline bot rename', () => {
   const originalLocale = usePrefsStore.getState().locale
   const originalBots = useBotStore.getState().bots
   const originalAccounts = useBotStore.getState().accounts
@@ -311,13 +311,16 @@ describe('OverviewSection inline bot rename', () => {
   async function renderAndStartRename(): Promise<TestNode> {
     await act(async () => {
       root.render(
-        createElement(OverviewSection, {
+        createElement(BotConnectionsSection, {
           active: true,
+          tab: 'bot-connections',
           accountsByPlatform: new Map<Bot['platformId'], BotAccount[]>([['meta-muse', [makeAccount()]]]),
-          dotMetaMap: {},
-          poolCount: 0,
-          busy: false,
-          onReconnectOffline: vi.fn()
+          botsByAccountId: new Map(),
+          activity: { busy: false, setBusy: vi.fn(), setHint: vi.fn(), setError: vi.fn() },
+          credentialRevision: 0,
+          proxyPool: { pool: [], accountProxies: {}, refresh: vi.fn(), assignMuseProxies: vi.fn() } as never,
+          dot: { dotMetaMap: {}, refresh: vi.fn() },
+          onSelectTab: vi.fn()
         })
       )
       await Promise.resolve()

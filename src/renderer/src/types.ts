@@ -61,6 +61,8 @@ export interface Bot {
   unread: number
   /** Local-only: shown in the sidebar Pinned row. */
   pinned?: boolean
+  /** Platform-side group chat / room (e.g. Grok room, DS Bot room); listed under Group chats instead of Workspace. */
+  isGroup?: boolean
 }
 
 export type MessageRole = 'user' | 'bot'

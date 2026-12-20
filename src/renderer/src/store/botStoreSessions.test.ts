@@ -8,6 +8,7 @@ import type { Bot, BotAccount, ChatMediaPart, ChatMessage } from '@/types'
 import { collectNeedsYou } from '@/workspace/canvasModel'
 import { collectLiveRuns } from '@/workspace/liveRunsModel'
 import { disambiguateGrokBotName, grokNamesForOtherAccounts, materializeAccounts, newCueBotName, syncedCueBotName, uniqueGroupName } from './botNaming'
+import { groupChatSidebarBots, workspaceSidebarBots } from '@/lib/sidebarSections'
 import { usePrefsStore } from './prefsStore'
 import { cancelPlatformTurn, flushWorkspacePersistence, poolAccountIds, PROXY_POOL_PLATFORMS, proxyPoolArgsForAccounts, uniqueBotName, useBotStore } from './botStore'
 import { SEND_HARD_TIMEOUT_MS, SEND_STILL_PENDING_TEXT, SEND_TIMEOUT_TEXT } from './delivery'
@@ -102,7 +103,7 @@ describe('bot naming', () => {
 
   it('preserves existing proxy slots during targeted assignment', () => {
     const accounts = { dot: connected('dot', 'dot'), muse: connected('meta-muse', 'muse'), hermes: connected('hermes', 'hermes') }
-    expect([...PROXY_POOL_PLATFORMS]).toEqual(['meta-muse', 'grok', 'dot', 'hark', 'gemini', 'gemini-web', 'antigravity', 'cue'])
+    expect([...PROXY_POOL_PLATFORMS]).toEqual(['meta-muse', 'grok', 'dot', 'hark', 'gemini', 'gemini-web', 'antigravity', 'cue', 'today'])
     expect(poolAccountIds(accounts)).toMatchObject({ assignableIds: ['muse', 'dot'], keepIds: ['dot', 'hermes'] })
     expect(proxyPoolArgsForAccounts(accounts, ['dot', 'new', 'dot', 'hermes'])).toEqual({
       accountIds: ['dot', 'new'], keepIds: ['muse', 'hermes']
@@ -137,7 +138,7 @@ describe('bot name locking', () => {
     ...(selectedAgentId ? { selectedAgentId } : {})
   })
 
-  function stubRosters(rosters: Record<string, Array<{ id: string; name: string }>>) {
+  function stubRosters(rosters: Record<string, Array<{ id: string; name: string; isGroup?: boolean }>>) {
     vi.stubGlobal('window', {
       electron: {
         cue: {
@@ -267,6 +268,34 @@ describe('bot name locking', () => {
     expect(names['bot-grok-placeholder']).toBe('Writer')
     expect(names['bot-ds-exact']).toBe('Helper')
     expect(names['bot-ds-placeholder']).toBe('Coder')
+  })
+
+  it('marks Grok rooms and DS Bot group chats separately from workspace bots', async () => {
+    const grokAcc = { ...connected('grok', 'acc-grok'), handle: 'work' }
+    const dsAcc = { ...connected('ds-bot', 'acc-ds'), displayName: 'work' }
+    useBotStore.setState({
+      accounts: { [grokAcc.id]: grokAcc, [dsAcc.id]: dsAcc },
+      bots: [],
+      groups: [{ id: 'g-work', name: 'Workspace' }]
+    })
+    stubRosters({
+      'acc-grok': [
+        { id: 'agent-1', name: 'Editor' },
+        { id: 'room-1', name: 'Research Room', isGroup: true }
+      ],
+      'acc-ds': [
+        { id: 'bot:chief', name: 'Chief' },
+        { id: 'room:dev', name: 'Dev Group' }
+      ]
+    })
+
+    await store().syncGrokAccountBots(grokAcc.id)
+    await store().syncDsBotAccountBots(dsAcc.id)
+
+    const bots = store().bots
+    expect(groupChatSidebarBots(bots).map((b) => b.name).sort()).toEqual(['Dev Group', 'Research Room'])
+    expect(workspaceSidebarBots(bots).map((b) => b.name).sort()).toEqual(['Chief', 'Editor'])
+    expect(bots.every((b) => b.groupId === 'g-work')).toBe(true)
   })
 
   it('still disambiguates unlocked bot names across accounts while respecting locked names', async () => {
@@ -748,6 +777,19 @@ describe('section ordering', () => {
   afterEach(() => {
     useBotStore.setState({ groups: original })
     flushWorkspacePersistence()
+  })
+
+  it('creates a local section without adding anything to the workspace bots or group chats', () => {
+    const originalBots = store().bots
+    const botsBefore = [{ ...bot, groupId: 'group-a' }]
+    useBotStore.setState({ bots: botsBefore })
+    try {
+      const id = store().addGroup('Research')
+      expect(store().groups.some((g) => g.id === id && g.name === 'Research')).toBe(true)
+      expect(store().bots).toBe(botsBefore)
+    } finally {
+      useBotStore.setState({ bots: originalBots })
+    }
   })
 
   it('moves a section before another section', () => {
@@ -1461,5 +1503,96 @@ describe('session navigation', () => {
     expect(rpc).toHaveBeenNthCalledWith(5, expect.objectContaining({
       sessionId: undefined, sessionKey: secondKey
     }))
+  })
+})
+
+describe('selected agent group classification', () => {
+  const initialBots = useBotStore.getState().bots
+  const initialAccounts = useBotStore.getState().accounts
+
+  afterEach(() => {
+    flushWorkspacePersistence()
+    useBotStore.setState({ bots: initialBots, accounts: initialAccounts, messages: {} })
+    vi.restoreAllMocks()
+  })
+
+  it('updates isGroup when switching between a Grok room and a regular agent before roster sync', () => {
+    const account = connected('grok')
+    const grokBot: Bot = {
+      ...bot,
+      id: 'bot_grok_group',
+      platformId: 'grok',
+      accountIds: [account.id],
+      activeAccountId: account.id,
+      selectedAgentId: 'room-1',
+      isGroup: true
+    }
+    useBotStore.setState({ bots: [grokBot], accounts: { [account.id]: account }, messages: {} })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({
+      listCachedAgents: () => [
+        { id: 'room-1', name: 'Room', isGroup: true },
+        { id: 'agent-1', name: 'Agent', isGroup: false }
+      ],
+      bindConversationAgent: vi.fn()
+    } as unknown as PlatformAdapter)
+
+    store().setSelectedAgent(grokBot.id, 'agent-1')
+    expect(store().bots[0]?.selectedAgentId).toBe('agent-1')
+    expect(store().bots[0]?.isGroup).toBeUndefined()
+
+    store().setSelectedAgent(grokBot.id, 'room-1')
+    expect(store().bots[0]?.selectedAgentId).toBe('room-1')
+    expect(store().bots[0]?.isGroup).toBe(true)
+  })
+
+  it('clears stale isGroup when switching a Grok room bot to an uncached regular agent, but keeps it on same-agent reselect', () => {
+    const account = connected('grok')
+    const grokBot: Bot = {
+      ...bot,
+      id: 'bot_grok_group_uncached',
+      platformId: 'grok',
+      accountIds: [account.id],
+      activeAccountId: account.id,
+      selectedAgentId: 'room-uncached',
+      isGroup: true
+    }
+    useBotStore.setState({ bots: [grokBot], accounts: { [account.id]: account }, messages: {} })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({
+      listCachedAgents: () => [],
+      bindConversationAgent: vi.fn()
+    } as unknown as PlatformAdapter)
+
+    store().setSelectedAgent(grokBot.id, 'room-uncached')
+    expect(store().bots[0]?.isGroup).toBe(true)
+
+    store().setSelectedAgent(grokBot.id, 'new-regular-agent')
+    expect(store().bots[0]?.selectedAgentId).toBe('new-regular-agent')
+    expect(store().bots[0]?.isGroup).toBeUndefined()
+  })
+
+  it('updates isGroup when switching between a DS Bot room and a regular member', () => {
+    const account = connected('ds-bot')
+    const dsBot: Bot = {
+      ...bot,
+      id: 'bot_ds_member',
+      platformId: 'ds-bot',
+      accountIds: [account.id],
+      activeAccountId: account.id,
+      selectedAgentId: 'bot:chief'
+    }
+    useBotStore.setState({ bots: [dsBot], accounts: { [account.id]: account }, messages: {} })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({
+      listCachedAgents: () => [
+        { id: 'bot:chief', name: 'Chief' },
+        { id: 'room:dev', name: 'Dev Group' }
+      ],
+      bindConversationAgent: vi.fn()
+    } as unknown as PlatformAdapter)
+
+    store().setSelectedAgent(dsBot.id, 'room:dev')
+    expect(store().bots[0]?.isGroup).toBe(true)
+
+    store().setSelectedAgent(dsBot.id, 'bot:chief')
+    expect(store().bots[0]?.isGroup).toBeUndefined()
   })
 })

@@ -1,12 +1,14 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
-import { memo, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
+import { memo, useMemo, useRef, useState, type DragEvent } from 'react'
 import { ChevronRight, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react'
 import { ArkProjectStackSvg } from '@/components/ui/ArkGlyphs'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { cn } from '@/lib/cn'
 import { useOverlayLock } from '@/lib/overlay'
+import { moveBetweenBotRows } from '@/lib/rowNavigation'
 import { getBotStatus, lastMessage } from '@/lib/selectors'
+import { isGroupChatBot } from '@/lib/sidebarSections'
 import { useBotStore } from '@/store/botStore'
 import { applyDropOutOfRoom, BOT_DRAG_MIME, isRoomMemberDrag, showRoomDndNotice } from '@/rooms/roomDnd'
 import type { Bot, BotGroup } from '@/types'
@@ -16,20 +18,6 @@ import { t } from '@/lib/i18n'
 
 /** Private drag type for reordering sidebar sections (ignored by room/bot DnD). */
 const GROUP_DRAG_MIME = 'application/x-botark-group'
-
-/** ↑/↓ move between rows; Enter opens the focused one. */
-function moveBetweenRows(event: KeyboardEvent<HTMLElement>) {
-  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-  if (event.altKey || event.metaKey || event.ctrlKey) return
-  const rows = [...event.currentTarget.querySelectorAll<HTMLElement>('[data-bot-row]')]
-  const index = rows.findIndex((row) => row === document.activeElement)
-  if (index < 0) return
-  const next = rows[index + (event.key === 'ArrowDown' ? 1 : -1)]
-  if (next) {
-    event.preventDefault()
-    next.focus()
-  }
-}
 
 function SectionHeader({
   group,
@@ -177,7 +165,7 @@ export function BotList() {
   const [groupDragId, setGroupDragId] = useState<string | null>(null)
   const [groupDrop, setGroupDrop] = useState<{ beforeId: string | null } | null>(null)
   const [memberOver, setMemberOver] = useState(false)
-  const pinnedBots = useMemo(() => bots.filter((b) => b.pinned), [bots])
+  const pinnedBots = useMemo(() => bots.filter((b) => b.pinned && !isGroupChatBot(b)), [bots])
   const [configureOpen, setConfigureOpen] = useState(false)
 
   // `beforeId === null` means "drop at the end". Ignore no-op slots and
@@ -206,13 +194,13 @@ export function BotList() {
   // Always-on Grok-like section chrome — include empty sections so New section is visible.
   const sections = useMemo(() => groups.map((group) => ({
     group,
-    bots: bots.filter((b) => b.groupId === group.id && !b.pinned)
+    bots: bots.filter((b) => b.groupId === group.id && !b.pinned && !isGroupChatBot(b))
   })), [bots, groups])
 
   // Compact Rail Mode (Grok Bot `isCollapsed`)
   if (sidebarCollapsed) {
     return (
-      <div className="flex h-full min-h-0 w-full flex-col items-center overflow-y-auto" onKeyDown={moveBetweenRows}>
+      <div className="flex h-full min-h-0 w-full flex-col items-center overflow-y-auto" onKeyDown={moveBetweenBotRows}>
         <div className="flex flex-col items-center gap-1.5 py-1">
           {pinnedBots.map((bot) => (
             <BotRow key={bot.id} bot={bot} layout="collapsed" />
@@ -262,7 +250,7 @@ export function BotList() {
       {memberOver && (
         <div className="pointer-events-none absolute inset-x-2 top-1 z-10 rounded-lg bg-status-error/90 px-2 py-1 text-center text-[11.5px] font-medium text-white shadow">{desktopCopy("松开即可将该 Bot 移出群聊", "Drop here to remove this bot from the group chat")}</div>
       )}
-      <div className="min-h-0 flex-1 overflow-y-auto" onKeyDown={moveBetweenRows}>
+      <div className="min-h-0 flex-1 overflow-y-auto" onKeyDown={moveBetweenBotRows}>
         <div className="flex min-h-full flex-col gap-2.5 px-0 pt-1.5">
           {/* Grok Bot Pinned Tiles Grid (`sand-pinned-grid`) */}
           {pinnedBots.length > 0 && (

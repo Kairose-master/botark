@@ -1,6 +1,6 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { roomDisplayTitle } from './roomTitle'
-import { memo, useRef, useState } from 'react'
+import { memo, useMemo, useRef, useState } from 'react'
 import { ChevronRight, MoreHorizontal, Pencil, Pin, PinOff, Plus, Trash2 } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { ArkExportDocSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
@@ -15,9 +15,14 @@ import {
   MenuSeparator,
   MenuTrigger
 } from '@/components/ui/Menu'
+import { BotListItem } from '@/components/sidebar/BotListItem'
 import { cn } from '@/lib/cn'
 import { useT } from '@/lib/i18n'
+import { moveBetweenBotRows } from '@/lib/rowNavigation'
+import { getBotStatus, lastMessage } from '@/lib/selectors'
+import { groupChatSidebarBots } from '@/lib/sidebarSections'
 import { useBotStore } from '@/store/botStore'
+import type { Bot } from '@/types'
 import { stripFinalPrefix, type CollabRoom } from './model'
 import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
@@ -265,6 +270,44 @@ const RoomSidebarItem = memo(function RoomSidebarItem({
   )
 })
 
+/** Platform-side group chats (Grok rooms, DS Bot rooms) share the Group chats section. */
+const GroupBotSidebarItem = memo(function GroupBotSidebarItem({
+  bot,
+  compact = false
+}: {
+  bot: Bot
+  compact?: boolean
+}) {
+  const status = useBotStore((s) => getBotStatus(bot, s.accounts))
+  const typing = useBotStore((s) => s.typing[bot.id] === true)
+  const activity = useBotStore((s) => s.activity[bot.activeAccountId])
+  const last = useBotStore((s) =>
+    !compact && !typing && !activity?.busy ? lastMessage(s.messages[bot.id]) : undefined
+  )
+  const selected = useBotStore((s) => s.selectedBotId === bot.id && !s.settingsOpen && !s.canvasOpen)
+  const selectBot = useBotStore((s) => s.selectBot)
+  const handleSelect = (botId: string) => {
+    const state = useBotStore.getState()
+    if (state.settingsOpen) state.setSettingsOpen(false)
+    selectBot(botId)
+  }
+
+  return (
+    <div data-group-chat-bot={bot.id} className={compact ? 'shrink-0' : undefined}>
+      <BotListItem
+        bot={bot}
+        layout={compact ? 'collapsed' : 'expanded'}
+        status={status}
+        last={last}
+        typing={typing}
+        activity={activity}
+        selected={selected}
+        onSelect={handleSelect}
+      />
+    </div>
+  )
+})
+
 export function PinnedRoomsList({ compact = false }: { compact?: boolean }) {
   const t = useT()
   const rooms = useRooms(useShallow((s) => s.rooms.filter((room) => room.pinned === true)))
@@ -286,14 +329,22 @@ export function PinnedRoomsList({ compact = false }: { compact?: boolean }) {
 export function RoomList({ compact = false }: { compact?: boolean }) {
   const tr = useT()
   const rooms = useRooms(useShallow((s) => s.rooms.filter((room) => room.pinned !== true)))
+  const bots = useBotStore((s) => s.bots)
+  const groupBots = useMemo(() => groupChatSidebarBots(bots), [bots])
   const creating = useBotStore((s) => s.selectedBotId === NEW_ROOM_ID && !s.settingsOpen)
   const [collapsed, setCollapsed] = useState(false)
   const items = rooms.map((room) => <RoomSidebarItem key={room.id} room={room} compact={compact} />)
+  const groupItems = groupBots.map((bot) => (
+    <GroupBotSidebarItem key={bot.id} bot={bot} compact={compact} />
+  ))
+  const hasGroups = rooms.length > 0 || groupBots.length > 0
+  const totalGroups = rooms.length + groupBots.length
 
   if (compact) {
     return (
       <section
         aria-label={tr("Group chats")}
+        onKeyDown={moveBetweenBotRows}
         className="no-drag mt-1 flex max-h-[45%] w-full shrink-0 flex-col items-center gap-1.5 border-t border-ink/[0.06] pt-2"
       >
         <button
@@ -311,9 +362,10 @@ export function RoomList({ compact = false }: { compact?: boolean }) {
         >
           <ArkRelayOrbSvg active={creating} className="size-4.5" />
         </button>
-        {rooms.length > 0 && (
+        {hasGroups && (
           <div className="flex min-h-0 w-full flex-col items-center gap-1.5 overflow-y-auto py-0.5">
             {items}
+            {groupItems}
           </div>
         )}
         <RoomDndNotice />
@@ -322,7 +374,7 @@ export function RoomList({ compact = false }: { compact?: boolean }) {
   }
 
   return (
-    <section aria-label={tr("Group chats")} className="no-drag mt-1 shrink-0 border-t border-ink/[0.06] pt-1.5">
+    <section aria-label={tr("Group chats")} onKeyDown={moveBetweenBotRows} className="no-drag mt-1 shrink-0 border-t border-ink/[0.06] pt-1.5">
       <div className="group/rsec flex h-7 items-center gap-0.5 px-0.5">
         <button
           type="button"
@@ -332,8 +384,8 @@ export function RoomList({ compact = false }: { compact?: boolean }) {
         >
           <ArkRelayOrbSvg className="size-3.5 text-ink-secondary" />
           <span className="truncate text-[12px] font-medium tracking-tight">{tr("Group chats")}</span>
-          {collapsed && rooms.length > 0 && (
-            <span className="ml-auto text-[11px] tabular-nums opacity-70">{rooms.length}</span>
+          {collapsed && totalGroups > 0 && (
+            <span className="ml-auto text-[11px] tabular-nums opacity-70">{totalGroups}</span>
           )}
           <ChevronRight
             aria-hidden
@@ -359,9 +411,10 @@ export function RoomList({ compact = false }: { compact?: boolean }) {
         </button>
       </div>
 
-      {!collapsed && rooms.length > 0 && (
+      {!collapsed && hasGroups && (
         <div className="mt-0.5 flex max-h-48 flex-col gap-0.5 overflow-y-auto">
           {items}
+          {groupItems}
         </div>
       )}
       <RoomDndNotice />

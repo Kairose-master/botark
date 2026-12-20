@@ -41,7 +41,7 @@ export function useProxyPool(
 
   const refresh = useCallback(async () => {
     const { settingsOpen, settingsTab, accounts } = useBotStore.getState()
-    if (cleaning.current || !settingsOpen || !['overview', 'muse-accounts', 'proxy-pool'].includes(settingsTab)) return
+    if (cleaning.current || !settingsOpen || !['overview', 'bot-connections', 'muse-accounts', 'proxy-pool'].includes(settingsTab)) return
     const muse = getBridge()?.muse
     if (!muse) return
     const request = ++requestId.current

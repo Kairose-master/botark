@@ -1,11 +1,7 @@
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
-import { GeminiAccountsSettingsPanel } from '@/components/gemini/GeminiAccountsSettingsPanel'
 import { useMemo, useRef, useState } from 'react'
-import { Activity, ArrowLeft, Cable, LayoutDashboard, Server, Settings, Smartphone, Sparkles, Users, type LucideIcon } from 'lucide-react'
+import { Activity, ArrowLeft, Cable, LayoutDashboard, Server, Settings, Smartphone, Users, type LucideIcon } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
-import { HermesAccountsSettingsPanel } from '@/components/hermes/HermesAccountsSettingsPanel'
-import { DsBotAccountsSettingsPanel } from '@/components/dsbot/DsBotAccountsSettingsPanel'
-import { OrcaAccountsSettingsPanel } from '@/components/orca/OrcaAccountsSettingsPanel'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { MobileSyncSettingsPanel } from '@/components/mobile-sync/MobileSyncSettingsPanel'
 import { PeerSyncSettingsPanel } from '@/components/peers/PeerSyncSettingsPanel'
@@ -19,9 +15,11 @@ import type { BotAccount } from '@/types'
 import { DispatchMcpSettingsPanel } from './DispatchMcpSettingsPanel'
 import { GeneralSettingsSection } from './GeneralSettingsSection'
 import { McpSettingsSection } from './McpSettingsSection'
+import { BotConnectionsSection } from './BotConnectionsSection'
 import { OverviewSection } from './OverviewSection'
-import { PlatformAccountsSection, indexBotsByAccount, useDotStoredMeta } from './PlatformAccountsSection'
+import { indexBotsByAccount, useDotStoredMeta } from './PlatformAccountsSection'
 import { ProxyPoolSection, useProxyPool } from './ProxyPoolSection'
+import { isBotConnectionsTab } from './settingsTabs'
 
 export type SettingsTab = BotHubState['settingsTab']
 
@@ -96,41 +94,7 @@ export function SettingsView() {
 
   const nav: SettingsNavItem[] = [
     { id: 'overview', label: tr('Overview'), icon: LayoutDashboard, count: bots.length },
-    { id: 'muse-accounts', label: 'Meta Muse', icon: Users, platformId: 'meta-muse', count: museAccountCount },
-    { id: 'dot-accounts', label: 'ChatGPT Dot', icon: Users, platformId: 'dot', count: accountCount('dot') },
-    { id: 'grok-accounts', label: 'Grok Bot', icon: Users, platformId: 'grok', count: accountCount('grok') },
-    { id: 'hark-accounts', label: 'Hark', icon: Users, platformId: 'hark', count: accountCount('hark') },
-    { id: 'gemini-accounts', label: 'Gemini API Key', icon: Sparkles, platformId: 'gemini', count: accountCount('gemini') },
-    { id: 'gemini-web-accounts', label: 'Gemini Web', icon: Sparkles, platformId: 'gemini-web', count: accountCount('gemini-web') },
-    { id: 'hermes-accounts', label: 'Hermes', icon: Server, platformId: 'hermes', count: accountCount('hermes') },
-    {
-      id: 'antigravity-accounts',
-      label: 'Antigravity',
-      icon: Users,
-      platformId: 'antigravity',
-      count: accountCount('antigravity')
-    },
-    {
-      id: 'cue-accounts',
-      label: 'Cue (Manus)',
-      icon: Sparkles,
-      platformId: 'cue',
-      count: accountCount('cue')
-    },
-    {
-      id: 'ds-bot-accounts',
-      label: 'DS Bot',
-      icon: Server,
-      platformId: 'ds-bot',
-      count: accountCount('ds-bot')
-    },
-    {
-      id: 'orca-accounts',
-      label: 'Orca',
-      icon: Server,
-      platformId: 'orca',
-      count: accountCount('orca')
-    },
+    { id: 'bot-connections', label: tr('Bot Connections'), icon: Users, count: allAccounts.length },
     { id: 'mcp-hub', label: tr('MCP & Workspace'), icon: Server },
     { id: 'dispatch-mcp', label: tr('Dot MCP Connector'), icon: Cable },
     { id: 'mobile-sync', label: tr('Mobile Sync'), icon: Smartphone },
@@ -171,7 +135,7 @@ export function SettingsView() {
           {nav.map((item) => {
             const Icon = item.icon
             const pIcon = platformIcon(item.platformId)
-            const active = settingsTab === item.id
+            const active = settingsTab === item.id || (item.id === 'bot-connections' && isBotConnectionsTab(settingsTab))
             return (
               <button
                 key={item.id}
@@ -223,12 +187,12 @@ export function SettingsView() {
             <OverviewSection
               active={settingsTab === 'overview'}
               accountsByPlatform={accountsByPlatform}
-              dotMetaMap={dot.dotMetaMap}
               poolCount={proxyPool.pool.length}
               busy={busy}
               onReconnectOffline={() => void handleReconnectAll(true)}
             />
-            <PlatformAccountsSection
+            <BotConnectionsSection
+              active={isBotConnectionsTab(settingsTab)}
               tab={settingsTab}
               accountsByPlatform={accountsByPlatform}
               botsByAccountId={botsByAccountId}
@@ -236,11 +200,8 @@ export function SettingsView() {
               credentialRevision={credentialRevision}
               proxyPool={proxyPool}
               dot={dot}
+              onSelectTab={openTab}
             />
-            {settingsTab === 'gemini-accounts' && <GeminiAccountsSettingsPanel />}
-            {settingsTab === 'hermes-accounts' && <HermesAccountsSettingsPanel />}
-            {settingsTab === 'ds-bot-accounts' && <DsBotAccountsSettingsPanel />}
-            {settingsTab === 'orca-accounts' && <OrcaAccountsSettingsPanel />}
             {settingsTab === 'dispatch-mcp' && <DispatchMcpSettingsPanel />}
             {settingsTab === 'mobile-sync' && <MobileSyncSettingsPanel />}
             {settingsTab === 'peer-sync' && <PeerSyncSettingsPanel />}

@@ -497,4 +497,40 @@ describe('coordinator room title localization', () => {
     })
     expect(roomDisplayTitle(renamed)).toBe('Muse 2 · 管理者管理')
   })
+
+  it('lists platform group chat bots under Group chats with bot actions except Pin', async () => {
+    useBotStore.setState({
+      bots: [{
+        ...museBot,
+        id: 'room-bot',
+        name: 'Research Room',
+        platformId: 'grok',
+        isGroup: true,
+        unread: 3,
+        accountIds: ['acc_room'],
+        activeAccountId: 'acc_room'
+      }],
+      accounts: {
+        acc_room: { id: 'acc_room', platformId: 'grok', displayName: 'Grok', handle: 'grok', status: 'online' }
+      },
+      selectedBotId: undefined,
+      settingsOpen: false
+    })
+    root = createRoot(container as unknown as Element)
+    await act(async () => {
+      root!.render(createElement(RoomList))
+    })
+
+    expect(container.textContent).toContain('Research Room')
+    expect(allNodes(container).some((node) => node.attributes?.['data-group-chat-bot'] === 'room-bot')).toBe(true)
+    expect(allNodes(container).some((node) => node.attributes?.['data-bot-row'] !== undefined)).toBe(true)
+    expect(allNodes(container).some((node) => node.textContent.trim() === '3')).toBe(true)
+
+    await fire(findButton(container, 'Actions for Research Room')!, 'click')
+    expect(findButton(container, 'Rename')).toBeDefined()
+    expect(findButton(container, 'Bot appearance')).toBeDefined()
+    expect(findButton(container, 'Pin')).toBeUndefined()
+    expect(findButton(container, 'Unpin')).toBeUndefined()
+    expect(findButton(container, 'Delete bot')).toBeDefined()
+  })
 })
