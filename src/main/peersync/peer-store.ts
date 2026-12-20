@@ -15,6 +15,8 @@
  * `0600`. A missing file is an empty store. Unparseable JSON and a record
  * that breaks the pin throw `store-corrupt` and leave the file untouched.
  * An unsupported `version` is left untouched and the constructor throws.
+ * Before each write the store re-reads the file and throws `store-conflict`
+ * when the bytes are no longer the ones this instance loaded or last wrote.
  *
  * `pairFromInvite` always consumes the store's replay guard (or the guard
  * passed in) after the pin and capacity checks, so a full store does not
@@ -31,7 +33,8 @@ import {
   assertX25519PublicKey,
   bytesToBase64Url,
   decodeBase64Url,
-  peerIdFromPublicKeys
+  peerIdFromPublicKeys,
+  safeEqualBytes
 } from './keys'
 
 export const PEER_STORE_FILE_NAME = 'peers.json'
@@ -98,6 +101,8 @@ export class PeerStore {
   private readonly now: () => number
   private readonly replay: InviteReplayGuard
   private peers = new Map<string, PeerRecord>()
+  /** Exact file text last loaded or written. Null when the file was absent. */
+  private snapshot: string | null = null
 
   constructor(directory: string, options?: PeerStoreOptions) {
     if (typeof directory !== 'string' || directory.trim() === '') {
@@ -182,13 +187,15 @@ export class PeerStore {
   }
 
   /**
-   * Move `pending` to `paired` when the presented keys match the pin.
+   * Move `pending` to `paired` when both presented keys match the pin.
+   * The signing key is required. Both pins are decoded once, both inputs are
+   * validated, and both comparisons run before the results are combined.
    * Rejects `revoked` and a key that does not match. Already `paired` is idempotent.
    */
   markVerified(
     peerId: string,
     expectedStaticPublicKey: Uint8Array,
-    expectedSigningPublicKey?: Uint8Array,
+    expectedSigningPublicKey: Uint8Array,
     now = this.now()
   ): PeerRecord {
     const existing = this.peers.get(peerId)
@@ -196,18 +203,29 @@ export class PeerStore {
     if (existing.status === 'revoked') {
       throw new PeerSyncError('peer-revoked', 'Refusing to verify a revoked peer')
     }
+    const storedStatic = decodeBase64Url(existing.staticPublicKey, 32)
+    const storedSigning = decodeBase64Url(existing.signingPublicKey, 32)
+    if (!storedStatic || !storedSigning) {
+      throw new PeerSyncError('store-corrupt', 'Stored peer public key is not canonical')
+    }
+    const staticIsKey = expectedStaticPublicKey instanceof Uint8Array
+    const signingIsKey = expectedSigningPublicKey instanceof Uint8Array
+    if (!staticIsKey) {
+      throw new PeerSyncError('public-key', 'X25519 public key must be 32 bytes')
+    }
+    if (!signingIsKey) {
+      throw new PeerSyncError('public-key', 'Ed25519 public key must be 32 bytes')
+    }
     const staticKey = new Uint8Array(expectedStaticPublicKey)
-    assertX25519PublicKey(staticKey)
-    if (existing.staticPublicKey !== bytesToBase64Url(staticKey)) {
-      throw new PeerSyncError('peer-pinned', 'Presented static public key does not match the pin')
-    }
-    if (!(expectedSigningPublicKey instanceof Uint8Array)) {
-      throw new PeerSyncError('peer-pinned', 'Signing public key was not presented')
-    }
     const signingKey = new Uint8Array(expectedSigningPublicKey)
+    assertX25519PublicKey(staticKey)
     assertEd25519PublicKey(signingKey)
-    if (existing.signingPublicKey !== bytesToBase64Url(signingKey)) {
-      throw new PeerSyncError('peer-pinned', 'Presented signing public key does not match the pin')
+    const staticMatch = safeEqualBytes(storedStatic, staticKey)
+    const signingMatch = safeEqualBytes(storedSigning, signingKey)
+    // Both comparisons have already run. `&&` only joins the two booleans.
+    const keysMatch = staticMatch && signingMatch
+    if (!keysMatch) {
+      throw new PeerSyncError('peer-pinned', 'Presented public keys do not match the pin')
     }
     if (existing.status === 'paired') return cloneRecord(existing)
     const record: PeerRecord = { ...existing, status: 'paired', updatedAt: clampedUpdatedAt(existing, now) }
@@ -360,6 +378,9 @@ export class PeerStore {
   }
 
   private persist(peers: Map<string, PeerRecord>): void {
+    if (this.readSnapshot() !== this.snapshot) {
+      throw new PeerSyncError('store-conflict', 'PeerStore file changed on disk; refusing to overwrite it')
+    }
     const payload = {
       version: FILE_VERSION,
       peers: [...peers.values()]
@@ -367,16 +388,13 @@ export class PeerStore {
         .sort((a, b) => compareText(a.peerId, b.peerId))
     }
     writeJsonAtomic(this.path, payload, 0o600)
+    this.snapshot = JSON.stringify(payload, null, 2)
   }
 
   private load(): void {
-    let text: string
-    try {
-      text = readFileSync(this.path, 'utf8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-      throw new PeerSyncError('store-unreadable', 'Could not read the PeerStore file', { cause: error })
-    }
+    const text = this.readSnapshot()
+    this.snapshot = text
+    if (text === null) return
     let raw: unknown
     try {
       raw = JSON.parse(text) as unknown
@@ -391,6 +409,16 @@ export class PeerStore {
       throw new PeerSyncError('store-corrupt', 'PeerStore file has an invalid record')
     }
     this.peers = parsed
+  }
+
+  /** Bytes currently on disk, or null when peers.json is absent. */
+  private readSnapshot(): string | null {
+    try {
+      return readFileSync(this.path, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw new PeerSyncError('store-unreadable', 'Could not read the PeerStore file', { cause: error })
+    }
   }
 }
 

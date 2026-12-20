@@ -15,6 +15,7 @@ export type PeerSyncErrorCode =
   | 'invite-ledger-corrupt'
   | 'invite-ledger-version'
   | 'invite-ledger-full'
+  | 'invite-ledger-conflict'
   | 'peer-not-found'
   | 'peer-pinned'
   | 'peer-revoked'
@@ -25,6 +26,7 @@ export type PeerSyncErrorCode =
   | 'store-corrupt'
   | 'store-unreadable'
   | 'store-full'
+  | 'store-conflict'
 
 export class PeerSyncError extends Error {
   readonly code: PeerSyncErrorCode

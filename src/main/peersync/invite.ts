@@ -14,7 +14,8 @@
  * the secret (not the secret and not the raw token) and, at 256 entries, evicts
  * the oldest consume instead of failing closed for a day. The inviter-side
  * active-invite registry in the next layer is what enforces single-use and the
- * 10-minute TTL.
+ * 10-minute TTL. Two guards on one directory re-read the ledger before each
+ * write and throw `invite-ledger-conflict` instead of clobbering the other.
  */
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -261,11 +262,14 @@ export function decodeInvite(token: string, options?: { now?: number }): PeerInv
  * oldest consume is dropped, so a busy ledger cannot block pairing for 24 hours.
  * The inviter-side active-invite registry (next layer) enforces single-use and
  * the 10-minute TTL. A corrupt ledger fails closed and is left in place.
+ * A ledger that changed since this guard loaded or last wrote is left in place.
  */
 export class InviteReplayGuard {
   private readonly path: string
   private readonly now: () => number
   private readonly entries = new Map<string, LedgerEntry>()
+  /** Exact file text last loaded or written. Null when the file was absent. */
+  private snapshot: string | null = null
 
   constructor(options: InviteReplayGuardOptions) {
     if (typeof options.directory !== 'string' || options.directory.trim() === '') {
@@ -340,13 +344,9 @@ export class InviteReplayGuard {
   }
 
   private read(): void {
-    let text: string
-    try {
-      text = readFileSync(this.path, 'utf8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-      throw new JsonStoreReadError(this.path, error)
-    }
+    const text = this.readSnapshot()
+    this.snapshot = text
+    if (text === null) return
     let raw: unknown
     try {
       raw = JSON.parse(text) as unknown
@@ -371,8 +371,23 @@ export class InviteReplayGuard {
   }
 
   private write(): void {
+    if (this.readSnapshot() !== this.snapshot) {
+      throw new PeerSyncError('invite-ledger-conflict', 'Invite replay ledger changed on disk; refusing to overwrite it')
+    }
     const consumed = [...this.entries.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    writeJsonAtomic(this.path, { version: LEDGER_VERSION, consumed }, 0o600)
+    const payload = { version: LEDGER_VERSION, consumed }
+    writeJsonAtomic(this.path, payload, 0o600)
+    this.snapshot = JSON.stringify(payload, null, 2)
+  }
+
+  /** Bytes currently on disk, or null when the ledger file is absent. */
+  private readSnapshot(): string | null {
+    try {
+      return readFileSync(this.path, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw new JsonStoreReadError(this.path, error)
+    }
   }
 }
 
