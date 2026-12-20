@@ -145,7 +145,10 @@ it('keeps a declined tool request and the failure local while continuing the Sla
 
   await vi.waitFor(() => expect(useRooms.getState().rooms[0]?.finalId).toBeTruthy())
   expect(send.mock.calls.map(([msg]) => msg.accountId)).toEqual(['grok-account', 'grok-account'])
-  expect(run).toHaveBeenCalledWith(parent.id, 'search', { query: secret }, expect.stringContaining('Slack C1'))
+  expect(run).toHaveBeenCalledWith(parent.id, 'search', { query: secret }, expect.stringContaining('Slack C1'), {
+    botId: 'grok',
+    accountId: 'grok-account'
+  })
   expect(request.mock.calls.map(([req]) => req)).toEqual([
     { op: 'received', id: event.id },
     { op: 'post', roomId: parent.id, channel: 'C1', thread: '1.0', text: '[Grok] [FINAL]\nReviewed with existing evidence' }

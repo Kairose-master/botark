@@ -12,18 +12,22 @@ function isTransientRenameError(error: unknown): boolean {
 /**
  * Write JSON via a temp file + rename so a crash mid-write cannot leave a
  * truncated file behind (which used to read back as `{}` and then be
- * overwritten, losing every entry).
+ * overwritten, losing every entry). Returns the exact text written so callers
+ * tracking a file snapshot do not have to serialize the payload twice.
  */
-export function writeJsonAtomic(path: string, data: unknown, mode = 0o600): void {
+export function writeJsonAtomic(path: string, data: unknown, mode = 0o600): string {
   const payload = JSON.stringify(data, null, 2)
   mkdirSync(dirname(path), { recursive: true })
   const tmp = `${path}.${randomUUID()}.tmp`
   try {
     writeFileSync(tmp, payload, { encoding: 'utf8', mode, flag: 'wx' })
-    try {
-      chmodSync(tmp, mode)
-    } catch {
-      /* Windows / unsupported fs */
+    // Windows honors only the read-only bit, which writeFileSync already set from mode.
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(tmp, mode)
+      } catch {
+        /* unsupported fs */
+      }
     }
     try {
       renameSync(tmp, path)
@@ -39,6 +43,7 @@ export function writeJsonAtomic(path: string, data: unknown, mode = 0o600): void
     }
     throw error
   }
+  return payload
 }
 
 /** Retry transient file locks without blocking the main thread. */

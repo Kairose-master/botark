@@ -1171,7 +1171,10 @@ export async function submitBrief(
           const bridge = getBridge()?.workspace
           if (!bridge) throw new Error('工作区不可用')
           const recipient = roomRecipient(latest, destination ? `Slack ${destination.channel}` : undefined)
-          resultText = await bridge.run(id, tool.name, tool.args, recipient)
+          resultText = await bridge.run(id, tool.name, tool.args, recipient, {
+            botId: member.botId,
+            accountId: member.accountId
+          })
         } catch (error) {
           signal.throwIfAborted()
           const toolError = `工具请求失败：${error instanceof Error ? error.message : String(error)}`

@@ -168,6 +168,7 @@ export class PeerSyncService {
       skipUTF8Validation: true
     })
     let port = requested
+    let assigned = false
     try {
       for (const host of hosts) {
         const server = createServer((_req, res) => {
@@ -176,7 +177,9 @@ export class PeerSyncService {
         })
         server.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head))
         this.http.push(server)
-        port = await listen(server, hosts[0] === host ? requested : port, host)
+        // Later hosts share the port the first bind actually received, including a second 127.0.0.1.
+        port = await listen(server, assigned ? port : requested, host)
+        assigned = true
       }
     } catch (error) {
       await this.closeListeners()

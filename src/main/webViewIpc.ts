@@ -1,11 +1,11 @@
-import { ipcMain, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
+import { ipcMain, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import {
   WEB_VIEW_CHANNELS,
   type CreateWebViewRequest,
   type OpenInPartitionRequest,
   type WebViewBounds
 } from '@shared/ipc'
-import { WebContentsViewManager } from './webContentsViewManager'
+import { isHttpUrl, WebContentsViewManager, webViewId } from './webContentsViewManager'
 
 /** One manager per window, keyed by the window's own webContents id. */
 const managers = new Map<number, WebContentsViewManager>()
@@ -30,6 +30,54 @@ export function reloadAccountWebViews(
   let count = 0
   for (const manager of managers.values()) count += manager.reloadAccount(accountId, resolveUrl)
   return count
+}
+
+/**
+ * Resolve the isolated WebContentsView for a bot + account for credential autofill (#234).
+ * Never hijacks an already-loaded http(s) page on another origin: existing live pages are
+ * returned as-is so the broker's origin check can fail closed; only uncreated or placeholder
+ * views are navigated to the requested login URL.
+ */
+export async function resolveAutofillWebContents(
+  botId: string,
+  accountId: string,
+  url: string
+): Promise<WebContents | undefined> {
+  for (const manager of managers.values()) {
+    if (!manager.isAlive()) continue
+    const existing = manager.getView(webViewId(botId, accountId))
+    const existingContents = existing?.webContents
+    if (existingContents && !existingContents.isDestroyed() && isHttpUrl(existingContents.getURL())) {
+      return existingContents
+    }
+    const info = await manager.createReady({
+      botId,
+      accountId,
+      url,
+      label: 'BotArk Secure Login'
+    })
+    const view = manager.getView(info.viewId)
+    const contents = view?.webContents
+    if (!contents || contents.isDestroyed()) return undefined
+    if (isHttpUrl(contents.getURL())) return contents
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const done = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        contents.removeListener('did-finish-load', done)
+        contents.removeListener('did-navigate', done)
+        resolve()
+      }
+      const timer = setTimeout(done, 15_000)
+      timer.unref?.()
+      contents.once('did-finish-load', done)
+      contents.once('did-navigate', done)
+    })
+    return contents.isDestroyed() ? undefined : contents
+  }
+  return undefined
 }
 
 function managerFor(event: IpcMainEvent | IpcMainInvokeEvent): WebContentsViewManager {

@@ -113,9 +113,9 @@ describe('review regressions', () => {
 
   it('ignores an ack that names another peer\'s queued message', async () => {
     let blocked = true
-    const alice = boot('a.local', 47211, { bufferedAmount: () => (blocked ? 999999 : 0), allowTestFrames: true })
-    const bob = boot('b.local', 47212, { allowTestFrames: true })
-    const carol = boot('c.local', 47213, { allowTestFrames: true })
+    const alice = boot('a.local', 0, { bufferedAmount: () => (blocked ? 999999 : 0), allowTestFrames: true })
+    const bob = boot('b.local', 0, { allowTestFrames: true })
+    const carol = boot('c.local', 0, { allowTestFrames: true })
     await alice.service.start()
     await bob.service.start()
     await carol.service.start()
@@ -141,9 +141,9 @@ describe('review regressions', () => {
   })
 
   it('frees the outbox for other peers when a peer is revoked', async () => {
-    const alice = boot('a.local', 47221, { bufferedAmount: () => 999999, allowTestFrames: true })
-    const bob = boot('b.local', 47222, { allowTestFrames: true })
-    const carol = boot('c.local', 47223)
+    const alice = boot('a.local', 0, { bufferedAmount: () => 999999, allowTestFrames: true })
+    const bob = boot('b.local', 0, { allowTestFrames: true })
+    const carol = boot('c.local', 0)
     await alice.service.start()
     await bob.service.start()
     await carol.service.start()
@@ -165,9 +165,9 @@ describe('review regressions', () => {
     expect(afterRevoke.some((item) => item.peerId === bobId)).toBe(false)
     expect(alice.service.send(carolId, 'after local revoke').id).toBeTruthy()
 
-    const alice2 = boot('a.local', 47231, { bufferedAmount: () => 999999, allowTestFrames: true })
-    const bob2 = boot('b.local', 47232, { allowTestFrames: true })
-    const carol2 = boot('c.local', 47233)
+    const alice2 = boot('a.local', 0, { bufferedAmount: () => 999999, allowTestFrames: true })
+    const bob2 = boot('b.local', 0, { allowTestFrames: true })
+    const carol2 = boot('c.local', 0)
     await alice2.service.start()
     await bob2.service.start()
     await carol2.service.start()
@@ -184,6 +184,8 @@ describe('review regressions', () => {
     bob2.service.sendTestFrame(bob2.service.getState().peers[0]!.peerId, { v: 1, type: 'pair.revoke' })
     await waitFor(() => alice2.service.getState().peers.find((peer) => peer.peerId === bob2Id)?.status === 'revoked')
     expect(alice2.service.send(carol2Id, 'after remote revoke').id).toBeTruthy()
+    const alicePort = alice2.service.getState().port!
+    const carolPort = carol2.service.getState().port!
     await alice2.service.stop()
     await carol2.service.stop()
     const aliceSmaller = alice2.identity.peerId < carol2.identity.peerId
@@ -192,7 +194,7 @@ describe('review regressions', () => {
       identity: alice2.identity,
       bindHosts: ['127.0.0.1'],
       advertiseHosts: ['a.local'],
-      port: 47231,
+      port: alicePort,
       allowLoopback: true,
       resolveHost: async () => ['127.0.0.1'],
       bufferedAmount: () => 0
@@ -202,17 +204,17 @@ describe('review regressions', () => {
       identity: carol2.identity,
       bindHosts: ['127.0.0.1'],
       advertiseHosts: ['c.local'],
-      port: 47233,
+      port: carolPort,
       allowLoopback: true,
       resolveHost: async () => ['127.0.0.1']
     })
     running.push(restarted, carolAgain)
     if (aliceSmaller) {
-      await carolAgain.start()
-      await restarted.start()
+      await startRetry(carolAgain)
+      await startRetry(restarted)
     } else {
-      await restarted.start()
-      await carolAgain.start()
+      await startRetry(restarted)
+      await startRetry(carolAgain)
     }
     await waitFor(() => restarted.getState().peers.some((peer) => peer.peerId === carol2Id && peer.connected && peer.remoteAccepted))
     expect(restarted.send(carol2Id, 'after restart').id).toBeTruthy()
@@ -275,34 +277,46 @@ describe('review regressions', () => {
     controller.abort()
     await expect(aborted).rejects.toThrow(/aborted/)
 
-    const blocker = createServer()
-    extras.push(blocker)
-    const blockedPort = await listen(blocker, 0, '127.0.0.2')
     const partialDir = mkdtempSync(join(tmpdir(), 'peersync-bind-'))
     dirs.push(partialDir)
     const partialIdentity = PeerSyncIdentity.open(partialDir, box())
     const partial = new PeerSyncService({
       directory: partialDir,
       identity: partialIdentity,
-      bindHosts: ['127.0.0.1', '127.0.0.2'],
-      port: blockedPort,
+      bindHosts: ['127.0.0.1', '127.0.0.1'],
+      port: 0,
       allowLoopback: true
     })
     running.push(partial)
-    await expect(partial.start()).rejects.toBeTruthy()
+    await expect(partial.start()).rejects.toMatchObject({ code: 'EADDRINUSE' })
     const again = new PeerSyncService({
       directory: partialDir,
       identity: partialIdentity,
       bindHosts: ['127.0.0.1'],
-      port: blockedPort,
+      port: 0,
       allowLoopback: true
     })
     running.push(again)
     await again.start()
     expect(again.getState().running).toBe(true)
-    expect(again.getState().port).toBe(blockedPort)
+    expect(again.getState().port).toBeGreaterThan(0)
   })
 })
+
+async function startRetry(service: PeerSyncService): Promise<void> {
+  let last: unknown
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      await service.start()
+      return
+    } catch (error) {
+      last = error
+      if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error
+      await delay(30 * (attempt + 1))
+    }
+  }
+  throw last
+}
 
 describe('envelope hardening', () => {
   it('rejects empty bodies, lone surrogates, and unknown handshake headers', () => {

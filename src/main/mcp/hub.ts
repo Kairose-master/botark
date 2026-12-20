@@ -30,6 +30,10 @@ import {
   type WorkspaceView
 } from '@shared/workspace'
 import { createMutex } from '@shared/proxyPool'
+import {
+  getCredentialWorkspaceTools,
+  runCredentialWorkspaceTool
+} from '../credentials/credentialIpc'
 import * as hermesStore from '../hermes/hermesStore'
 import { proxyFetch } from '../proxyTransport'
 import { writeJsonAtomic } from '../jsonFile'
@@ -280,7 +284,10 @@ function view(
 ): WorkspaceView {
   const entries = effectiveEntries(scopeId, binding)
   const externalTools = Array.from(advertisedTools(entries).values(), ({ tool }) => tool)
-  const tools = binding?.root ? [...fileTools, ...externalTools] : externalTools
+  const credentialTools = getCredentialWorkspaceTools()
+  const tools = binding?.root
+    ? [...fileTools, ...credentialTools, ...externalTools]
+    : [...credentialTools, ...externalTools]
   return {
     ...(binding?.root ? { directory: binding.root, trusted: binding.trusted } : {}),
     persistedCount,
@@ -682,10 +689,13 @@ async function invoke(
   scopeId: string,
   tool: string,
   args: Record<string, unknown>,
-  recipient: string
+  recipient: string,
+  caller?: { botId?: string; accountId?: string }
 ): Promise<string | CallToolResult> {
   await ensureHydrated()
   if (disposedScopes.has(scopeId)) throw new Error('工作区已关闭')
+  const credentialResult = await runCredentialWorkspaceTool(scopeId, tool, args, caller, recipient)
+  if (credentialResult !== undefined) return credentialResult
   const binding = scopes.get(scopeId)
   const bindingRevision = binding?.revision
   const registryRevision = registryGeneration
@@ -1726,7 +1736,14 @@ export function registerWorkspaceIpc(owner: () => BrowserWindow | null) {
     }
     const assertCurrent = captureScope(scopeId)
     if (request.op === 'run') {
-      return toolResultText(await invoke(win, scopeId, request.tool, request.args, request.recipient))
+      const caller =
+        request.caller && typeof request.caller === 'object'
+          ? {
+              ...(typeof request.caller.botId === 'string' ? { botId: request.caller.botId.slice(0, 160) } : {}),
+              ...(typeof request.caller.accountId === 'string' ? { accountId: request.caller.accountId.slice(0, 160) } : {})
+            }
+          : undefined
+      return toolResultText(await invoke(win, scopeId, request.tool, request.args, request.recipient, caller))
     }
     if (request.op === 'clearApprovals') {
       if (request.all) clearAllApprovals()

@@ -18,7 +18,18 @@ import { errorMessage, PLATFORM_LABELS } from './PlatformAccountsSection'
 import type { SettingsActivity } from './SettingsView'
 
 const PURGED_VAULT_STORES = new Set([
-  'proxy', 'proxy-pool', 'grok-tokens', 'dot-tokens', 'cue-tokens', 'hermes-accounts', 'dsbot-accounts', 'secrets-vault'
+  'proxy',
+  'proxy-pool',
+  'grok-tokens',
+  'dot-tokens',
+  'cue-tokens',
+  'hermes-accounts',
+  'dsbot-accounts',
+  'secrets-vault',
+  'credential-vault',
+  'credential-bitwarden',
+  'credential-policies',
+  'credential-audit'
 ])
 
 async function purgeCredentials() {
@@ -143,6 +154,17 @@ async function purgeCredentials() {
     })
   }
 
+  await attempt(t('Password Vault'), async () => {
+    const credentialVault = bridge?.credentialVault
+    if (!credentialVault) return
+    const result = await credentialVault.request({ op: 'purge' })
+    if (!result.operationResult?.ok) {
+      throw new Error(result.operationResult?.message || t('Could not clear the security vault'))
+    }
+    if (result.lockState !== 'unconfigured' || result.entries.length > 0 || result.bitwarden.configured) {
+      throw new Error(t('Could not clear the security vault'))
+    }
+  })
   await attempt(t('Security vault'), clearVaultCredentials)
   const vault = bridge?.vault
   if (vault?.status) {

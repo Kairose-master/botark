@@ -498,4 +498,36 @@ describe('BotConnectionsSection row actions', () => {
     await fire(findItem(container, 'Click again to delete')!, 'click')
     expect(useBotStore.getState().bots).toEqual([])
   })
+
+  it('filters the All bots list to Today accounts from the platform dropdown', async () => {
+    const grokBot = makeBot('grok-1', { name: 'Grok Helper', platformId: 'grok' })
+    const todayBot = makeBot('today-1', { name: 'Today Assistant', platformId: 'today' })
+    useBotStore.setState({ bots: [grokBot, todayBot] })
+    await renderSection()
+
+    const platformSelect = findByAttr(container, 'title', 'All platforms (2)')!
+    expect(platformSelect).toBeDefined()
+    await fire(platformSelect, 'click')
+
+    const todayOption = findItem(container, 'Today (1)')
+    expect(todayOption).toBeDefined()
+    await fire(todayOption!, 'click')
+
+    expect(findByAttr(container, 'title', 'Today (1)')).toBeDefined()
+    const rows = allNodes(container).filter((node) => node.nodeName === 'LI')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.textContent).toContain('Today Assistant')
+    expect(findByAttr(container, 'aria-label', 'More actions for Grok Helper')).toBeUndefined()
+    expect(findByAttr(container, 'aria-label', 'More actions for Today Assistant')).toBeDefined()
+  })
+
+  it('keeps the Today platform brand name in the filter dropdown across locales', async () => {
+    usePrefsStore.setState({ locale: 'zh' })
+    useBotStore.setState({ bots: [makeBot('today-1', { name: 'Today Assistant', platformId: 'today' })] })
+    await renderSection()
+
+    await fire(findByAttr(container, 'title', translate('zh', 'All platforms ({count})', { count: 1 }))!, 'click')
+    expect(findItem(container, 'Today (1)')).toBeDefined()
+    expect(findItem(container, `${translate('zh', 'Today')} (1)`)).toBeUndefined()
+  })
 })

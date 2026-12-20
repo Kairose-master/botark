@@ -245,6 +245,10 @@ const vaultLabels: Record<string, string> = {
   "mcp-registry": "MCP service key vault",
   "mobile-sync": "iOS paired-device token hash store",
   "secrets-vault": "Memory snapshot and private data vault",
+  "credential-vault": "Unified password vault (encrypted entries)",
+  "credential-bitwarden": "Bitwarden / Vaultwarden connection",
+  "credential-policies": "Password vault access scopes",
+  "credential-audit": "Password vault audit log",
 }
 
 export function keychainEncryptionLabel(

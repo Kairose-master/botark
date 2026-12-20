@@ -1,3 +1,9 @@
+import {
+  CREDENTIAL_VAULT_CHANNEL,
+  CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL,
+  CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL,
+  type CredentialOpenWebSessionEvent
+} from '@shared/credentialVault'
 import { DISPLAY_LOCALE_CHANNEL, isDisplayLocale } from '@shared/displayLocale'
 import { DISPATCH_MCP_CHANNEL, DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL } from '@shared/dispatchMcp'
 import type { GeminiEvent } from '@shared/gemini'
@@ -308,7 +314,7 @@ const bridge: BotHubBridge = {
   },
   workspace: {
     manage: (scope, request) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, request),
-    run: (scope, tool, args, recipient) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, { op: 'run', tool, args, recipient })
+    run: (scope, tool, args, recipient, caller) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, { op: 'run', tool, args, recipient, ...(caller ? { caller } : {}) })
   },
   workspacePortal: {
     manage: (request) => ipcRenderer.invoke(WORKSPACE_PORTAL_CHANNEL, request)
@@ -340,6 +346,19 @@ const bridge: BotHubBridge = {
       const handler = (_event: unknown, payload: PeerInbound) => listener(payload)
       ipcRenderer.on(PEER_SYNC_CHANNELS.inbound, handler)
       return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.inbound, handler)
+    }
+  },
+  credentialVault: {
+    request: (request) => ipcRenderer.invoke(CREDENTIAL_VAULT_CHANNEL, request),
+    onDecisionsChanged: (listener) => {
+      const handler = () => listener()
+      ipcRenderer.on(CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL, handler) }
+    },
+    onOpenWebSession: (listener) => {
+      const handler = (_event: unknown, payload: CredentialOpenWebSessionEvent) => listener(payload)
+      ipcRenderer.on(CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL, handler) }
     }
   },
   mobileSync: {

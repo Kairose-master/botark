@@ -207,7 +207,8 @@ export function BotConnectionsSection({
                       { value: 'gemini', label: `Gemini API Key (${botCounts.get('gemini') ?? 0})` },
                       { value: 'gemini-web', label: `Gemini Web (${botCounts.get('gemini-web') ?? 0})` },
                       { value: 'ds-bot', label: `DS Bot (${botCounts.get('ds-bot') ?? 0})` },
-                      { value: 'orca', label: `Orca (${botCounts.get('orca') ?? 0})` }
+                      { value: 'orca', label: `Orca (${botCounts.get('orca') ?? 0})` },
+                      { value: 'today', label: `${PLATFORM_LABELS.today} (${botCounts.get('today') ?? 0})` }
                     ]}
                   />
                   <Select

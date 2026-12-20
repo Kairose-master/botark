@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parsePairingUri } from '@shared/mobileSync'
+import { writeJsonAtomic } from '../jsonFile'
 import { PeerSyncError } from './errors'
 import { PeerSyncIdentity } from './identity'
 import {
@@ -131,22 +132,47 @@ describe('PeerSync invites', () => {
   it('evicts the oldest consume when the ledger is full', () => {
     const dir = tempDir()
     const keys = keypair()
+    // Seed one short of capacity in a single write instead of 255 sequential
+    // sync atomic writes (which hit Windows Defender / NTFS latency in CI).
+    const nonces = Array.from({ length: INVITE_LEDGER_MAX }, () => Uint8Array.from(randomBytes(32)))
+    const seeded = nonces.slice(0, -1)
+    const ledgerPath = join(dir, INVITE_LEDGER_FILE_NAME)
+    writeJsonAtomic(
+      ledgerPath,
+      {
+        version: 1,
+        consumed: seeded.map((nonce, i) => ({
+          id: inviteIdFromNonce(nonce),
+          expiresAt: T + i + INVITE_TTL_MS,
+          consumedAt: T + i
+        }))
+      },
+      0o600
+    )
     const guard = new InviteReplayGuard({ directory: dir })
-    const nonces: Uint8Array[] = []
-    for (let i = 0; i < INVITE_LEDGER_MAX; i += 1) {
-      const nonce = Uint8Array.from(randomBytes(32))
-      nonces.push(nonce)
-      guard.consume(createInvite({ ...keys, nonce, now: T + i }).token, T + i)
-    }
+    const lastSlot = nonces[INVITE_LEDGER_MAX - 1]!
+    const fillAt = T + INVITE_LEDGER_MAX - 1
+    guard.consume(createInvite({ ...keys, nonce: lastSlot, now: fillAt }).token, fillAt)
+    expect(guard.wasConsumed(nonces[0]!, fillAt)).toBe(true)
+
     const extra = Uint8Array.from(randomBytes(32))
     const at = T + INVITE_LEDGER_MAX
     guard.consume(createInvite({ ...keys, nonce: extra, now: at }).token, at)
     expect(guard.wasConsumed(nonces[0]!, at)).toBe(false)
     expect(guard.wasConsumed(nonces[1]!, at)).toBe(true)
+    expect(guard.wasConsumed(lastSlot, at)).toBe(true)
     expect(guard.wasConsumed(extra, at)).toBe(true)
     expect(() => guard.consume(createInvite({ ...keys, nonce: extra, now: at }).token, at)).toThrow(
       expect.objectContaining({ code: 'invite-replay' })
     )
+
+    const disk = JSON.parse(readFileSync(ledgerPath, 'utf8')) as { consumed: Array<{ id: string }> }
+    expect(disk.consumed).toHaveLength(INVITE_LEDGER_MAX)
+    expect(disk.consumed.some((entry) => entry.id === inviteIdFromNonce(nonces[0]!))).toBe(false)
+    const reloaded = new InviteReplayGuard({ directory: dir })
+    expect(reloaded.wasConsumed(nonces[0]!, at)).toBe(false)
+    expect(reloaded.wasConsumed(nonces[1]!, at)).toBe(true)
+    expect(reloaded.wasConsumed(extra, at)).toBe(true)
   })
 
   it('does not clobber a ledger written by another instance', () => {

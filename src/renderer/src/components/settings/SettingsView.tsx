@@ -1,6 +1,6 @@
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useMemo, useRef, useState } from 'react'
-import { Activity, ArrowLeft, Cable, LayoutDashboard, Server, Settings, Smartphone, Users, type LucideIcon } from 'lucide-react'
+import { Activity, ArrowLeft, Cable, KeyRound, LayoutDashboard, Server, Settings, Smartphone, Users, type LucideIcon } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { MobileSyncSettingsPanel } from '@/components/mobile-sync/MobileSyncSettingsPanel'
@@ -12,6 +12,7 @@ import { useT } from '@/lib/i18n'
 import { platformIcon } from '@/lib/platformIcons'
 import { useBotStore, type BotHubState } from '@/store/botStore'
 import type { BotAccount } from '@/types'
+import { CredentialVaultSettingsPanel } from './CredentialVaultSettingsPanel'
 import { DispatchMcpSettingsPanel } from './DispatchMcpSettingsPanel'
 import { GeneralSettingsSection } from './GeneralSettingsSection'
 import { McpSettingsSection } from './McpSettingsSection'
@@ -97,6 +98,7 @@ export function SettingsView() {
     { id: 'bot-connections', label: tr('Bot Connections'), icon: Users, count: allAccounts.length },
     { id: 'mcp-hub', label: tr('MCP & Workspace'), icon: Server },
     { id: 'dispatch-mcp', label: tr('Dot MCP Connector'), icon: Cable },
+    { id: 'credential-vault', label: tr('Password Vault'), icon: KeyRound },
     { id: 'mobile-sync', label: tr('Mobile Sync'), icon: Smartphone },
     { id: 'peer-sync', label: tr('Peer Sync'), icon: Users },
     { id: 'proxy-pool', label: tr('Proxy pool'), icon: Server, count: proxyPool.pool.length },
@@ -203,6 +205,7 @@ export function SettingsView() {
               onSelectTab={openTab}
             />
             {settingsTab === 'dispatch-mcp' && <DispatchMcpSettingsPanel />}
+            {settingsTab === 'credential-vault' && <CredentialVaultSettingsPanel />}
             {settingsTab === 'mobile-sync' && <MobileSyncSettingsPanel />}
             {settingsTab === 'peer-sync' && <PeerSyncSettingsPanel />}
             <ProxyPoolSection

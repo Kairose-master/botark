@@ -387,8 +387,7 @@ export class PeerStore {
         .map((record) => cloneRecord(record))
         .sort((a, b) => compareText(a.peerId, b.peerId))
     }
-    writeJsonAtomic(this.path, payload, 0o600)
-    this.snapshot = JSON.stringify(payload, null, 2)
+    this.snapshot = writeJsonAtomic(this.path, payload, 0o600)
   }
 
   private load(): void {

@@ -376,8 +376,7 @@ export class InviteReplayGuard {
     }
     const consumed = [...this.entries.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
     const payload = { version: LEDGER_VERSION, consumed }
-    writeJsonAtomic(this.path, payload, 0o600)
-    this.snapshot = JSON.stringify(payload, null, 2)
+    this.snapshot = writeJsonAtomic(this.path, payload, 0o600)
   }
 
   /** Bytes currently on disk, or null when the ledger file is absent. */

@@ -37,6 +37,10 @@ import {
   type DecisionSource,
   type DecisionSourceKind
 } from '@/workspace/decisionsModel'
+import {
+  credentialDecisionSource,
+  credentialDecisionSourceName
+} from '@/workspace/credentialDecisionSource'
 import { dispatchDecisionSource, dispatchDecisionSourceName } from '@/workspace/dispatchDecisionSource'
 
 export interface DecisionInboxProps {
@@ -479,7 +483,7 @@ export interface WorkspaceDecisionInboxProps {
 }
 
 const defaultDecisionTimestampTracker = createDecisionTimestampTracker()
-const DEFAULT_EXTRA_DECISION_SOURCES: readonly DecisionSource[] = [dispatchDecisionSource]
+const DEFAULT_EXTRA_DECISION_SOURCES: readonly DecisionSource[] = [dispatchDecisionSource, credentialDecisionSource]
 
 export function collectWorkspaceDecisionItems(
   approvals: readonly WorkspaceApprovalEntry[],
@@ -579,11 +583,14 @@ export function WorkspaceDecisionInbox({
     }
     pull()
     const timer = setInterval(pull, 5_000)
-    const unsubscribe = getBridge()?.dispatchMcp?.onDecisionsChanged?.(pull)
+    const bridge = getBridge()
+    const unsubscribeDispatch = bridge?.dispatchMcp?.onDecisionsChanged?.(pull)
+    const unsubscribeVault = bridge?.credentialVault?.onDecisionsChanged?.(pull)
     return () => {
       cancelled = true
       clearInterval(timer)
-      unsubscribe?.()
+      unsubscribeDispatch?.()
+      unsubscribeVault?.()
     }
   }, [registry, shouldPullExternal, applyExternalItems])
 
@@ -614,6 +621,8 @@ export function WorkspaceDecisionInbox({
 
   const resolveSourceName = useCallback(
     (item: DecisionItem) => {
+      const credentialLabel = credentialDecisionSourceName(item)
+      if (credentialLabel) return credentialLabel
       const dispatchLabel = dispatchDecisionSourceName(item)
       if (dispatchLabel) return dispatchLabel
       if (item.roomId) return rooms.find((room) => room.id === item.roomId)?.title ?? item.roomId

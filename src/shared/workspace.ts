@@ -110,7 +110,13 @@ export type WorkspaceRequest =
       selectedPaths?: string[]
       bindIfMissing?: boolean
     }
-  | { op: 'run'; tool: string; args: Record<string, unknown>; recipient: string }
+  | {
+      op: 'run'
+      tool: string
+      args: Record<string, unknown>
+      recipient: string
+      caller?: { botId?: string; accountId?: string }
+    }
   | { op: 'hermes'; accountId: string; configPath?: string }
 
 export interface WorkspaceView {
@@ -128,7 +134,13 @@ export interface WorkspaceView {
 
 export interface WorkspaceBridge {
   manage(scope: string, request: Exclude<WorkspaceRequest, { op: 'run' }>): Promise<WorkspaceView>
-  run(scope: string, tool: string, args: Record<string, unknown>, recipient: string): Promise<string>
+  run(
+    scope: string,
+    tool: string,
+    args: Record<string, unknown>,
+    recipient: string,
+    caller?: { botId?: string; accountId?: string }
+  ): Promise<string>
 }
 
 export const WORKSPACE_CHANNEL = 'botark:workspace'

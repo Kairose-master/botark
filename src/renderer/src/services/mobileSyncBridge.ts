@@ -42,12 +42,13 @@ import {
   type DecisionItem,
   type DecisionSource
 } from '@/workspace/decisionsModel'
+import { credentialDecisionSource } from '@/workspace/credentialDecisionSource'
 import { dispatchDecisionSource } from '@/workspace/dispatchDecisionSource'
 
 const SNAPSHOT_DEBOUNCE_MS = 750
 const SNAPSHOT_MAX_WAIT_MS = 3_000
 const MAX_RECENT_ROOM_CREATES = 256
-const DEFAULT_MOBILE_DECISION_SOURCES: readonly DecisionSource[] = [dispatchDecisionSource]
+const DEFAULT_MOBILE_DECISION_SOURCES: readonly DecisionSource[] = [dispatchDecisionSource, credentialDecisionSource]
 
 let latestApprovals: Record<string, MobileSyncedApproval[]> = {}
 let latestExternalDecisions: DecisionItem[] = []
@@ -588,6 +589,11 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
         void refreshExternalDecisions()
       })
     : undefined
+  const unsubCredentialDecisions = externalSources.length > 0
+    ? getBridge()?.credentialVault?.onDecisionsChanged?.(() => {
+        void refreshExternalDecisions()
+      })
+    : undefined
   void mobileSync.getState().then((st) => {
     if (disposed || status) return
     status = st
@@ -610,6 +616,7 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
     unsubCommands()
     unsubState()
     unsubDispatchDecisions?.()
+    unsubCredentialDecisions?.()
     for (const u of adapterUnsubs) u()
   }
 }

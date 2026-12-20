@@ -220,6 +220,16 @@ export default function App() {
     return startMcpAutoStart((scope, request) => workspace.manage(scope, request))
   }, [])
   useEffect(() => window.electron?.onOpenSettings?.(openSettingsFromMenu), [])
+  useEffect(
+    () =>
+      getBridge()?.credentialVault?.onOpenWebSession?.(({ botId, url }) => {
+        const state = useBotStore.getState()
+        if (!state.bots.some((bot) => bot.id === botId)) return
+        state.selectBot(botId)
+        useBotStore.getState().openWebSessionAt(url)
+      }),
+    []
+  )
   useEffect(() => {
     // Only resume an explicitly connected bridge after a renderer reload.
     if (sessionStorage.getItem('botark.slack.connected') !== '1') return

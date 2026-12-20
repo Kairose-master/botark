@@ -154,8 +154,8 @@ describe('direct human DM', () => {
     expect(delivered).toBe(false)
     expect(alice.service.getState().peers).toHaveLength(0)
 
-    const left = await boot('a.local', 46121)
-    const right = await boot('b.local', 46122)
+    const left = await boot('a.local')
+    const right = await boot('b.local')
     await right.service.pair(left.service.rotateInvite().inviteToken!)
     const rightView = left.service.getState().peers[0]!
     const leftView = right.service.getState().peers[0]!
@@ -164,6 +164,8 @@ describe('direct human DM', () => {
     await onceAccepted(right.service, leftView.peerId)
     const sent = left.service.send(rightView.peerId, 'once')
     await waitFor(() => right.service.getState().transcripts[leftView.peerId]?.length === 1)
+    const leftPort = left.service.getState().port!
+    const rightPort = right.service.getState().port!
     await left.service.stop()
     await right.service.stop()
     const replay = {
@@ -177,7 +179,7 @@ describe('direct human DM', () => {
       identity: left.identity,
       bindHosts: ['127.0.0.1'],
       advertiseHosts: ['a.local'],
-      port: 46121,
+      port: leftPort,
       allowLoopback: true,
       resolveHost: async () => ['127.0.0.1']
     })
@@ -186,18 +188,18 @@ describe('direct human DM', () => {
       identity: right.identity,
       bindHosts: ['127.0.0.1'],
       advertiseHosts: ['b.local'],
-      port: 46122,
+      port: rightPort,
       allowLoopback: true,
       resolveHost: async () => ['127.0.0.1']
     })
     running.push(left2, right2)
     const leftDials = left.identity.peerId < right.identity.peerId
     if (leftDials) {
-      await right2.start()
-      await left2.start()
+      await startRetry(right2)
+      await startRetry(left2)
     } else {
-      await left2.start()
-      await right2.start()
+      await startRetry(left2)
+      await startRetry(right2)
     }
     await waitFor(() => left2.getState().peers.some((peer) => peer.connected) || right2.getState().peers.some((peer) => peer.connected))
     left2.flush()
@@ -208,8 +210,8 @@ describe('direct human DM', () => {
   })
 
   it('keeps a revocation tombstone and the local transcript', async () => {
-    const alice = await boot('a.local', 46131)
-    const bob = await boot('b.local', 46132)
+    const alice = await boot('a.local')
+    const bob = await boot('b.local')
     await bob.service.pair(alice.service.rotateInvite().inviteToken!)
     const bobPeer = alice.service.getState().peers[0]!
     const alicePeer = bob.service.getState().peers[0]!
@@ -229,25 +231,26 @@ describe('direct human DM', () => {
         return false
       }
     })
+    const alicePort = alice.service.getState().port!
     await alice.service.stop()
     const alice2 = new PeerSyncService({
       directory: alice.dir,
       identity: alice.identity,
       bindHosts: ['127.0.0.1'],
       advertiseHosts: ['a.local'],
-      port: 46131,
+      port: alicePort,
       allowLoopback: true,
       resolveHost: async () => ['127.0.0.1']
     })
     running.push(alice2)
-    await alice2.start()
+    await startRetry(alice2)
     const built = buildReconnectMsg1({
       identity: bob.identity,
       remoteStatic: alice.identity.publicKey(),
       remotePeerId: alice.identity.peerId,
-      localEndpoints: ['b.local:46132']
+      localEndpoints: ['b.local:9']
     })
-    const ws = await connect(46131)
+    const ws = await connect(alicePort)
     ws.send(Buffer.from(encodeUtf8({ v: 1, type: 'reconnect' })), { binary: true })
     ws.send(Buffer.from(built.message), { binary: true })
     await once(ws, 'close')
@@ -257,8 +260,8 @@ describe('direct human DM', () => {
   })
 
   it('destroys a reconnect whose static key does not match the pin', async () => {
-    const alice = await boot('a.local', 46141)
-    const bob = await boot('b.local', 46142)
+    const alice = await boot('a.local')
+    const bob = await boot('b.local')
     await bob.service.pair(alice.service.rotateInvite().inviteToken!)
     const stranger = PeerSyncIdentity.generate()
     const session = new NoiseIKInitiator({
@@ -273,7 +276,7 @@ describe('direct human DM', () => {
       signature: signHandshakeHash(stranger.signingKeyObject(), hash),
       endpoints: ['b.local:9']
     }))
-    const ws = await connect(46141)
+    const ws = await connect(alice.service.getState().port!)
     ws.send(Buffer.from(encodeUtf8({ v: 1, type: 'reconnect' })), { binary: true })
     ws.send(Buffer.from(message), { binary: true })
     await once(ws, 'close')
@@ -344,6 +347,21 @@ async function waitFor(predicate: () => boolean): Promise<void> {
     if (Date.now() - start > 4000) throw new Error('timed out waiting for peer sync')
     await delay(20)
   }
+}
+
+async function startRetry(service: PeerSyncService): Promise<void> {
+  let last: unknown
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      await service.start()
+      return
+    } catch (error) {
+      last = error
+      if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error
+      await delay(30 * (attempt + 1))
+    }
+  }
+  throw last
 }
 
 function delay(ms: number): Promise<void> {
