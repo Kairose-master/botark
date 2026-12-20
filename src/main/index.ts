@@ -31,6 +31,7 @@ import { registerDsBotIpc } from './dsbot/dsBotIpc'
 import { registerOrcaIpc, cancelAllOrcaRuns } from './orca/orcaIpc'
 import { cancelAllDsBotRuns } from './dsbot/dsBotClient'
 import { autoStartMobileSyncServer, registerMobileSyncIpc, stopMobileSyncServer } from './mobileSync/mobileSyncIpc'
+import { registerPeerSyncIpc, stopPeerSync } from './peersync/ipc'
 import { applyAllStoredProxies } from './muse/accountProxy'
 import { closeAllLocalProxyBridges } from './localProxyBridge'
 import { hardenVaultFilePermissions, registerVaultIpc } from './securityVault'
@@ -283,6 +284,7 @@ app.on('before-quit', (event) => {
     stopWorkspacePortals(),
     stopDispatchConnector({ awaitPending: true }),
     stopMobileSyncServer(),
+    stopPeerSync(),
     closeAllLocalProxyBridges()
   ])
   const deadline = new Promise<void>((resolve) => {
@@ -314,6 +316,7 @@ app.whenReady().then(async () => {
   registerDsBotIpc()
   registerOrcaIpc(() => mainWindow)
   registerMobileSyncIpc()
+  registerPeerSyncIpc()
   void autoStartMobileSyncServer()
   registerVaultIpc()
   registerWorkspaceIpc(() => mainWindow)

@@ -374,6 +374,7 @@ export interface BotHubBridge {
   readonly dsBot?: DsBotBridge
   readonly orca?: OrcaBridge
   readonly mobileSync?: MobileSyncBridge
+  readonly peerSync?: import('./peerSync').PeerSyncBridge
   readonly slack?: SlackBridge
   readonly workspace?: WorkspaceBridge
   readonly workspacePortal?: PortalBridge
