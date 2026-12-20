@@ -1,0 +1,40 @@
+/** Stable failure codes for the PeerSync foundation layer. */
+export type PeerSyncErrorCode =
+  | 'public-key'
+  | 'identity-corrupt'
+  | 'identity-version'
+  | 'identity-mismatch'
+  | 'identity-unavailable'
+  | 'identity-destroyed'
+  | 'invite-malformed'
+  | 'invite-version'
+  | 'invite-expired'
+  | 'invite-oversized'
+  | 'invite-endpoint'
+  | 'invite-replay'
+  | 'invite-ledger-corrupt'
+  | 'invite-ledger-version'
+  | 'invite-ledger-full'
+  | 'peer-not-found'
+  | 'peer-pinned'
+  | 'peer-revoked'
+  | 'peer-exists'
+  | 'peer-invalid'
+  | 'store-version'
+  | 'store-corrupt'
+  | 'store-unreadable'
+  | 'store-full'
+
+export class PeerSyncError extends Error {
+  readonly code: PeerSyncErrorCode
+
+  constructor(code: PeerSyncErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause })
+    this.name = 'PeerSyncError'
+    this.code = code
+  }
+}
+
+export function isPeerSyncError(error: unknown, code?: PeerSyncErrorCode): error is PeerSyncError {
+  return error instanceof PeerSyncError && (code === undefined || error.code === code)
+}
