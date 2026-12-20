@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { adapterRegistry } from '@adapters/registry'
 import { AdapterError, type IncomingMessage, type OutgoingMessage, type PlatformAdapter, type SendReceipt } from '@adapters/types'
-import type { GrokMainEvent } from '@shared/ipc'
+import type { GrokMainEvent, MuseMainEvent } from '@shared/ipc'
 import type { Bot } from '@/types'
 import { buildRoomJson } from '@/lib/conversationExport'
 import { useBotStore } from '@/store/botStore'
@@ -100,6 +100,170 @@ it('shows Grok text and files before a room turn completes and stores one final 
   ])
   expect(buildRoomJson(room)).not.toContain('mediaSource')
 })
+
+it('shows Muse text before the room turn completes', async () => {
+  let emitLive: ((event: MuseMainEvent) => void) | undefined
+  const unsubscribe = vi.fn()
+  vi.stubGlobal('window', { electron: { muse: { onEvent: (listener: typeof emitLive) => {
+    emitLive = listener
+    return unsubscribe
+  } } } })
+  const muse: RoomMember = {
+    ...members[0]!, botId: 'muse', name: 'Muse', platform: 'meta-muse', sessionId: 'muse-session'
+  }
+  const media = [{ kind: 'file' as const, path: 'workspace/report.pdf', name: 'report.pdf' }]
+  let finishResponse!: () => void
+  const response = new Promise<void>((resolve) => { finishResponse = resolve })
+  let request: OutgoingMessage | undefined
+  fixture('manual', async (message) => {
+    request = message
+    await response
+    return { text: '[FINAL]\n请查收报告', media, sessionId: muse.sessionId }
+  }, 8, [muse])
+  const run = submitBrief('room', '@Muse 生成报告')
+  try {
+    await vi.waitFor(() => expect(request).toBeDefined())
+    const send = request!
+    const event = {
+      type: 'stream' as const, accountId: send.accountId, messageId: 'muse-live',
+      text: '我来整理资料', done: false
+    }
+    emitLive?.({ ...event, conversationId: 'another-turn' })
+    expect(useRooms.getState().liveReplies?.room).toBeUndefined()
+    emitLive?.({ ...event, conversationId: send.conversationId })
+    expect(useRooms.getState().liveReplies?.room).toMatchObject({ text: event.text, author: 'Muse' })
+    emitLive?.({ ...event, conversationId: send.conversationId, text: '[FINAL]\n请查收报告', media, done: true })
+    expect(useRooms.getState().liveReplies?.room).toMatchObject({ text: '请查收报告', media })
+    expect(useRooms.getState().rooms[0]?.messages.filter((message) => message.authorBotId)).toEqual([])
+  } finally {
+    finishResponse()
+    await run
+  }
+  expect(unsubscribe).toHaveBeenCalledOnce()
+  expect(useRooms.getState().liveReplies?.room).toBeUndefined()
+  expect(useRooms.getState().rooms[0]?.messages.filter((message) => message.authorBotId)).toEqual([
+    expect.objectContaining({ text: '[FINAL]\n请查收报告', media, final: true })
+  ])
+})
+
+it.each(['timeout', 'error'] as const)('publishes a completed Muse reply when sendMessage %s after the bubble', async (failure) => {
+  const cancelChat = vi.fn()
+  vi.stubGlobal('window', { electron: { muse: { cancelChat } } })
+  const muse: RoomMember = {
+    ...members[0]!, botId: 'muse', name: 'Muse', platform: 'meta-muse', sessionId: 'muse-session'
+  }
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const listeners = new Set<(message: IncomingMessage) => void>()
+  fixture('manual', async () => 'unused', 8, [muse])
+  vi.spyOn(adapterRegistry, 'get').mockReturnValue({
+    getStatus: () => 'online',
+    onMessage: (listener: (message: IncomingMessage) => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    sendMessage: async (message: OutgoingMessage): Promise<SendReceipt> => {
+      for (const listener of listeners) {
+        listener({
+          id: 'muse-done',
+          conversationId: message.conversationId,
+          accountId: message.accountId,
+          sessionId: muse.sessionId,
+          text: 'Room reply done.',
+          createdAt: 1
+        })
+      }
+      if (failure === 'error') throw new Error('transport dropped')
+      await gate
+      return { messageId: 'receipt', acceptedAt: 1, sessionId: muse.sessionId }
+    }
+  } as unknown as PlatformAdapter)
+  try {
+    await submitBrief('room', '@Muse hello', failure === 'timeout' ? { timeouts: { turnMs: 40 } } : {})
+  } finally {
+    release()
+  }
+  const room = useRooms.getState().rooms[0]!
+  expect(room.messages.filter((message) => message.authorBotId)).toEqual([
+    expect.objectContaining({ author: 'Muse', text: 'Room reply done.' })
+  ])
+  expect(room.messages.some((message) => message.notice)).toBe(false)
+  expect(useRooms.getState().errors.room).toBeUndefined()
+  expect(useRooms.getState().speakers.room).toBeUndefined()
+  expect(useRooms.getState().liveReplies?.room).toBeUndefined()
+  if (failure === 'timeout') expect(cancelChat).toHaveBeenCalledOnce()
+  else expect(cancelChat).not.toHaveBeenCalled()
+})
+
+it('drops a buffered Muse reply when the turn is stopped', async () => {
+  const muse: RoomMember = {
+    ...members[0]!, botId: 'muse', name: 'Muse', platform: 'meta-muse', sessionId: 'muse-session'
+  }
+  const listeners = new Set<(message: IncomingMessage) => void>()
+  let started!: () => void
+  const startedPromise = new Promise<void>((resolve) => { started = resolve })
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  fixture('manual', async () => 'unused', 8, [muse])
+  vi.spyOn(adapterRegistry, 'get').mockReturnValue({
+    getStatus: () => 'online',
+    onMessage: (listener: (message: IncomingMessage) => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    sendMessage: async (message: OutgoingMessage): Promise<SendReceipt> => {
+      for (const listener of listeners) {
+        listener({
+          id: 'muse-done', conversationId: message.conversationId, accountId: message.accountId,
+          text: 'Should stay out of the transcript', createdAt: 1
+        })
+      }
+      started()
+      await gate
+      return { messageId: 'receipt', acceptedAt: 1 }
+    }
+  } as unknown as PlatformAdapter)
+  const run = submitBrief('room', '@Muse hello', { timeouts: { turnMs: 5_000 } })
+  try {
+    await startedPromise
+    stopRoom('room')
+    await run
+  } finally {
+    release()
+  }
+  expect(useRooms.getState().rooms[0]?.messages.filter((message) => message.authorBotId)).toEqual([])
+  expect(useRooms.getState().rooms[0]?.messages.some((message) => message.notice)).toBe(false)
+  expect(useRooms.getState().errors.room).toBeUndefined()
+})
+
+it('does not publish a buffered reply when the Muse turn is superseded', async () => {
+  const muse: RoomMember = {
+    ...members[0]!, botId: 'muse', name: 'Muse', platform: 'meta-muse', sessionId: 'muse-session'
+  }
+  const listeners = new Set<(message: IncomingMessage) => void>()
+  fixture('manual', async () => 'unused', 8, [muse])
+  vi.spyOn(adapterRegistry, 'get').mockReturnValue({
+    getStatus: () => 'online',
+    onMessage: (listener: (message: IncomingMessage) => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    sendMessage: async (message: OutgoingMessage): Promise<SendReceipt> => {
+      for (const listener of listeners) {
+        listener({
+          id: 'muse-done', conversationId: message.conversationId, accountId: message.accountId,
+          text: 'Should stay out of the transcript', createdAt: 1
+        })
+      }
+      throw new Error('Muse turn superseded')
+    }
+  } as unknown as PlatformAdapter)
+  await submitBrief('room', '@Muse hello')
+  expect(useRooms.getState().rooms[0]?.messages.filter((message) => message.authorBotId)).toEqual([])
+  expect(useRooms.getState().rooms[0]?.messages.some((message) => message.notice)).toBe(false)
+  expect(useRooms.getState().errors.room).toBeUndefined()
+})
+
 it('routes complete names once and ignores email addresses', () => {
   expect(mentions('x@Muse.io @MuseExtra @Dot @Muse @Dot', members).map((m) => m.name)).toEqual(['Dot', 'Muse'])
 })

@@ -8,8 +8,10 @@
  * - `delta.message_start` → `delta.text_append` (payload.text) → `delta.message_done`
  *   (payload.status="completed", payload.transcript.messages[].content[].text).
  * - Text deltas are only sent when the client advertises `delta_stream`.
- * - Long turns emit multiple assistant message_ids; settle only when agent
- *   activity leaves the busy set (or hard timeout), never 4s after first done.
+ * - Long turns emit multiple assistant message_ids. Settle when activity leaves
+ *   the busy set. If every reply bubble is already done and activity stays busy
+ *   with no new bubble or tool delta, settle after a longer grace instead of
+ *   the hard timeout. `needs_approval` and `guided_onboarding` still hold the turn.
  */
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
@@ -113,6 +115,19 @@ export const MUSE_CHAT_CAPABILITIES = [
 ]
 
 const REMOTE_EVENT = /^(?:delta\.)?(?:browser|computer|ui_widget)(?:[.:_]|$)/i
+
+/**
+ * Silence after every reply bubble is done while `activity_code` stays busy.
+ * Long enough for a follow-up bubble or tool delta to arrive, short enough
+ * that a gateway which never leaves `responding` / `working` cannot pin a
+ * collaboration room on "Thinking…" until the hard timeout.
+ */
+export const MUSE_POST_REPLY_BUSY_SETTLE_MS = 25_000
+
+/** User-wait states. A completed bubble must not force the turn closed. */
+function museActivityHoldsTurn(code: string): boolean {
+  return code === 'needs_approval' || code === 'guided_onboarding'
+}
 
 /**
  * One `chat.subscribe` per connection; re-subscribes after every reconnect.
@@ -267,17 +282,27 @@ export function buildChatStreamItems(text: string, extra?: MuseChatItem[]): Muse
 
 /**
  * Send one user turn and stream the assistant reply(ies) until the agent leaves
- * the busy activity set (debounced) or the hard timeout fires.
+ * the busy activity set (debounced), every completed bubble stays quiet for
+ * {@link MUSE_POST_REPLY_BUSY_SETTLE_MS}, or the hard timeout fires.
  *
  * Does **not** end ~4s after the first `message_done` — long jobs emit a second
- * (or Nth) bubble with a new `message_id` after tools finish.
+ * (or Nth) bubble with a new `message_id` after tools finish. A repeated busy
+ * `agent.status` does not refresh that post-reply grace; a new bubble or tool
+ * delta does.
  */
 export async function streamChat(
   gw: MuseNativeGateway,
   channel: MuseChatChannel,
   input: StreamChatInput,
   onUpdate: (u: ChatStreamUpdate) => void,
-  opts: { timeoutMs?: number; settleMs?: number; recoverMs?: number; signal?: AbortSignal; deadline?: AbortSignal } = {}
+  opts: {
+    timeoutMs?: number
+    settleMs?: number
+    busySettleMs?: number
+    recoverMs?: number
+    signal?: AbortSignal
+    deadline?: AbortSignal
+  } = {}
 ): Promise<ChatStreamResult> {
   const ownDeadline = opts.deadline ? undefined : createMuseTurnDeadline(opts)
   const signal = opts.deadline ?? ownDeadline!.signal
@@ -285,6 +310,7 @@ export async function streamChat(
   const working = AbortSignal.any([signal, cleanup.signal])
 
   const settleMs = opts.settleMs ?? 1500
+  const busySettleMs = opts.busySettleMs ?? MUSE_POST_REPLY_BUSY_SETTLE_MS
   const counts: Record<string, number> = {}
   const texts = new Map<string, string>()
   const liveTexts = new Map<string, { text: string; deltas: Array<{ seq: number; text: string }> }>()
@@ -320,20 +346,40 @@ export async function streamChat(
   })
   void finished.catch(() => undefined)
   let settleTimer: ReturnType<typeof setTimeout> | null = null
+  /** True while the post-reply busy grace is running. Repeated busy statuses must not restart it. */
+  let busyGraceArmed = false
+
+  const bubblesOpen = (): boolean => order.length === 0 || order.some((id) => !doneIds.has(id))
 
   const clearSettle = (): void => {
+    busyGraceArmed = false
     if (settleTimer) {
       clearTimeout(settleTimer)
       settleTimer = null
     }
   }
 
-  /** Arm settle only when activity is non-busy and we have at least one bubble. */
+  /**
+   * Arm the short settle when activity is idle, or the longer post-reply grace
+   * when every bubble is already done but activity is still busy.
+   * Calling this restarts the timer (a new bubble or tool delta).
+   */
   const armSettleIfIdle = (): void => {
     clearSettle()
     if (!started) return
-    if (lastActivity && !isMuseIdleActivity(lastActivity)) return
     if (order.length === 0 && doneIds.size === 0) return
+    const busy = Boolean(lastActivity) && !isMuseIdleActivity(lastActivity)
+    if (busy) {
+      if (museActivityHoldsTurn(lastActivity) || bubblesOpen()) return
+      busyGraceArmed = true
+      settleTimer = setTimeout(() => {
+        settleTimer = null
+        busyGraceArmed = false
+        if (!started || bubblesOpen()) return
+        settle()
+      }, busySettleMs)
+      return
+    }
     settleTimer = setTimeout(() => {
       settleTimer = null
       settle()
@@ -597,6 +643,7 @@ export async function streamChat(
       case 'delta.text_append': {
         if (!id || doneIds.has(id)) break
         ensureBubble(id)
+        if (busyGraceArmed) clearSettle()
         const chunk = p['text']
         appendLiveText(id, typeof chunk === 'string' ? chunk : '', e.seq)
         pushUpdate(id, false)
@@ -642,7 +689,10 @@ export async function streamChat(
         const act = parseAgentStatus(p)
         lastActivity = act.code
         if (act.busy) {
-          clearSettle()
+          // A stuck `responding` / `working` heartbeat must not cancel the
+          // post-reply grace. A new bubble, a tool delta, or a hold state does.
+          if (!started || museActivityHoldsTurn(act.code) || bubblesOpen()) clearSettle()
+          else if (!busyGraceArmed) armSettleIfIdle()
         } else if (started && (doneIds.size > 0 || order.length > 0)) {
           armSettleIfIdle()
         }
@@ -715,6 +765,7 @@ export async function streamChat(
       if (row.completed && !doneIds.has(row.id)) {
         doneIds.add(row.id)
         pushUpdate(row.id, true)
+        if (order.every((id) => doneIds.has(id))) armSettleIfIdle()
       } else if (changed) {
         pushUpdate(row.id, doneIds.has(row.id))
       }
@@ -827,7 +878,10 @@ export async function streamChat(
     sharedTurnMatches = !earlyEvents.some(({ event, scoped }) => !scoped && event.name === 'message.user' && mine(event.payload))
     for (const { event, scoped } of earlyEvents) onEvent(event, scoped)
     earlyEvents.length = 0
-    await abortable(signal, () => Promise.all([h.done.catch(() => undefined), finished]))
+    // `chat.stream` often stays open after its ack. The turn is done when
+    // `finished` settles; waiting on `h.done` too pins the room until timeout.
+    void h.done.catch(() => undefined)
+    await abortable(signal, () => finished)
     await abortable(signal, recoverHistory).catch(() => signal.throwIfAborted())
     for (const id of order) if (!doneIds.has(id)) pushUpdate(id, true)
   } catch (error) {

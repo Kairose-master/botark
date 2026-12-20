@@ -122,6 +122,119 @@ it('waits for a delayed group file link after a Grok progress reply', async () =
   }
 })
 
+it('settles a finished room reply while Grok keeps reporting isRunning (#237)', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  let push: ((frame: Record<string, unknown>) => void) | undefined
+  const watchTranscripts = vi.fn(async function* (_params: unknown, signal: AbortSignal) {
+    const queue: Record<string, unknown>[] = []
+    let wake: (() => void) | undefined
+    push = (frame) => { queue.push(frame); wake?.() }
+    while (!signal.aborted) {
+      while (queue.length) yield queue.shift()!
+      await new Promise<void>((resolve) => {
+        wake = resolve
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+    }
+  })
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'room-turn-stuck', afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
+  }).then(delivered, () => undefined)
+  try {
+    await vi.waitFor(() => expect(push).toBeTypeOf('function'))
+    push!(rows([user, reply('answer', '9', { content: 'The report is ready.' })]))
+    await vi.advanceTimersByTimeAsync(0)
+    for (let i = 0; i < 6; i++) {
+      push!({ agent_state: { ...wireScope, is_running: true } })
+      await vi.advanceTimersByTimeAsync(1_000)
+    }
+    expect(delivered).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(7_000)
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      text: 'The report is ready.',
+      messages: [expect.objectContaining({ messageId: 'grok_answer', text: 'The report is ready.' })]
+    }))
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})
+
+it('does not settle a streaming room reply just because Grok stays running', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  let push: ((frame: Record<string, unknown>) => void) | undefined
+  const watchTranscripts = vi.fn(async function* (_params: unknown, signal: AbortSignal) {
+    const queue: Record<string, unknown>[] = []
+    let wake: (() => void) | undefined
+    push = (frame) => { queue.push(frame); wake?.() }
+    while (!signal.aborted) {
+      while (queue.length) yield queue.shift()!
+      await new Promise<void>((resolve) => {
+        wake = resolve
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+    }
+  })
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'room-turn-open', afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
+  }).then(delivered, () => undefined)
+  try {
+    await vi.waitFor(() => expect(push).toBeTypeOf('function'))
+    push!(rows([user, reply('draft', '9', { content: 'Still writing the report', is_streaming: true })]))
+    await vi.advanceTimersByTimeAsync(0)
+    for (let i = 0; i < 15; i++) {
+      push!({ agent_state: { ...wireScope, is_running: true } })
+      await vi.advanceTimersByTimeAsync(1_000)
+    }
+    expect(delivered).not.toHaveBeenCalled()
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})
+
+it('keeps the room progress grace when Grok is still running after a progress reply', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  let push: ((frame: Record<string, unknown>) => void) | undefined
+  const watchTranscripts = vi.fn(async function* (_params: unknown, signal: AbortSignal) {
+    const queue: Record<string, unknown>[] = []
+    let wake: (() => void) | undefined
+    push = (frame) => { queue.push(frame); wake?.() }
+    while (!signal.aborted) {
+      while (queue.length) yield queue.shift()!
+      await new Promise<void>((resolve) => {
+        wake = resolve
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+    }
+  })
+  const delivered = vi.fn()
+  const pending = watchUntilReply({ watchTranscripts } as unknown as GrokConnectClient, {
+    ...scope, conversationId: 'room-turn-progress', afterMessageId: 'nonce', timeoutMs: 90_000, signal: controller.signal
+  }).then(delivered, () => undefined)
+  try {
+    await vi.waitFor(() => expect(push).toBeTypeOf('function'))
+    push!(rows([user, reply('progress', '9', { content: '好的，我来查阅资料，整理后发给大家。' })]))
+    await vi.advanceTimersByTimeAsync(0)
+    for (let i = 0; i < 15; i++) {
+      push!({ agent_state: { ...wireScope, is_running: true } })
+      await vi.advanceTimersByTimeAsync(1_000)
+    }
+    expect(delivered).not.toHaveBeenCalled()
+  } finally {
+    controller.abort()
+    await pending
+    vi.useRealTimers()
+  }
+})
+
 it('recovers a completed zero-cursor reply when the replay omits its user anchor', async () => {
   const listTranscriptEntries = vi.fn(async () => ({ entries: [user] }))
   const getSendStatus = vi.fn(async () => ({ echo_entry_id: 'echo' }))

@@ -799,22 +799,58 @@ async function memberReply(
   })
   let sessionId = member.sessionId
   const live = new Map<string, RoomIncomingReply>()
-  const unsubscribeLive = member.platform === 'grok' ? getBridge()?.grok?.onEvent?.((event) => {
-    if (signal.aborted || event.type !== 'stream' || event.conversationId !== conversationId ||
-        event.accountId !== member.accountId || (member.agentId && event.agentId !== member.agentId)) return
-    const text = stripFinalPrefix(event.text)
-    if (text.trim() || event.media?.length) {
-      live.set(event.messageId, { text, media: event.media, agentId: event.agentId, sessionId: event.sessionId })
-    } else if (!live.delete(event.messageId)) {
-      return
-    }
+  const publishLive = (messageId: string, reply: RoomIncomingReply | undefined): void => {
+    if (reply) live.set(messageId, reply)
+    else if (!live.delete(messageId)) return
     const draft = collectRoomReply(live.values(), member, sessionId)
-    useRooms.setState((s) => ({ liveReplies: { ...s.liveReplies, [room.id]: live.size
-      ? { id: postId, author: member.name, authorBotId: member.botId, ...draft }
-      : undefined } }))
-  }) : undefined
+    useRooms.setState((s) => ({
+      liveReplies: {
+        ...s.liveReplies,
+        [room.id]: live.size
+          ? { id: postId, author: member.name, authorBotId: member.botId, ...draft }
+          : undefined
+      }
+    }))
+  }
+  const onLiveStream = (event: {
+    conversationId?: string
+    accountId: string
+    messageId: string
+    text: string
+    media?: RoomIncomingReply['media']
+    agentId?: string
+    sessionId?: string
+  }): void => {
+    if (signal.aborted || event.conversationId !== conversationId || event.accountId !== member.accountId) return
+    if (member.platform === 'grok' && member.agentId && event.agentId !== member.agentId) return
+    const text = stripFinalPrefix(event.text)
+    publishLive(
+      event.messageId,
+      text.trim() || event.media?.length
+        ? { text, media: event.media, agentId: event.agentId, sessionId: event.sessionId ?? sessionId }
+        : undefined
+    )
+  }
+  const unsubscribeLive = member.platform === 'grok'
+    ? getBridge()?.grok?.onEvent?.((event) => {
+        if (event.type === 'stream') onLiveStream(event)
+      })
+    : member.platform === 'meta-muse'
+      ? getBridge()?.muse?.onEvent?.((event) => {
+          if (event.type === 'stream') onLiveStream(event)
+        })
+      : undefined
   const hermesSessionKey = member.platform === 'hermes'
     ? member.hermesSessionKey || `${room.id}-${member.botId}` : undefined
+  const assembleReply = (resolvedSessionId: string | undefined) => {
+    const incoming = [...replies.values()]
+    const reply = collectRoomReply(incoming, member, resolvedSessionId)
+    if (!reply.text && !reply.media.length) return undefined
+    // Interpret a final marker from its own bubble while retaining earlier replies.
+    const tail = incoming.findLast((message) => message.text.trim())?.text
+    const finalBubble = member.platform === 'grok' && tail && isFinal(tail) && !isFinal(reply.text) ? tail : undefined
+    return { ...reply, finalBubble, sessionId: resolvedSessionId, hermesSessionKey }
+  }
   const cancel = () => {
     // Gemini's adapter aborts this exact room request via the supplied signal.
     if (member.platform === 'gemini') return
@@ -932,20 +968,22 @@ async function memberReply(
         )
     }), timeouts.turnMs)
     signal.throwIfAborted()
-    const resolvedSessionId = receipt.sessionId || sessionId
-    const incoming = [...replies.values()]
-    const reply = collectRoomReply(incoming, member, resolvedSessionId)
-    if (!reply.text && !reply.media.length) throw new RoomTurnError(NO_REPLY_ERROR, true)
-    // Interpret a final marker from its own bubble while retaining earlier replies.
-    const tail = incoming.findLast((message) => message.text.trim())?.text
-    const finalBubble = member.platform === 'grok' && tail && isFinal(tail) && !isFinal(reply.text) ? tail : undefined
-    return { ...reply, finalBubble, sessionId: resolvedSessionId, hermesSessionKey }
+    const reply = assembleReply(receipt.sessionId || sessionId)
+    if (!reply) throw new RoomTurnError(NO_REPLY_ERROR, true)
+    return reply
   } catch (error) {
-    if (signal.aborted || error instanceof RoomTurnError) throw error
+    if (signal.aborted || isSupersededTurnError(error)) throw error
+    // The bubble can finish (`done: true` → onMessage) while sendMessage is still
+    // stuck on a busy activity code. Publish that reply instead of dropping it.
+    const recoveredSessionId = [...replies.values()].findLast((message) => message.sessionId)?.sessionId || sessionId
+    const recovered = assembleReply(recoveredSessionId)
     if (error instanceof SendTimeoutError) {
       if (dispatched) cancel()
+      if (recovered) return recovered
       throw new RoomTurnError(SEND_TIMEOUT_TEXT, accepted || dispatched)
     }
+    if (recovered) return recovered
+    if (error instanceof RoomTurnError) throw error
     // An adapter's 'no-reply' means the platform took the message even when onAccepted never fired.
     const delivered = accepted || (error instanceof AdapterError && error.code === 'no-reply')
     throw new RoomTurnError(error instanceof Error ? error.message : String(error), delivered)
