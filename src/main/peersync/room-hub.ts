@@ -44,8 +44,13 @@ export interface RoomIo {
   supportsRooms: (peerId: string) => boolean
   label: (peerId: string) => string | null
   enqueue: (peerId: string, frame: PeerFrame) => void
-  /** Drop unacked roster frames for one room so a resync can send them in order. */
-  dropRosterFrames?: (peerId: string, roomId: string) => void
+  /** Roster epochs for one room that are still queued for a peer. */
+  queuedRosterEpochs?: (peerId: string, roomId: string) => ReadonlySet<number>
+  /**
+   * Queue a roster frame ahead of any queued frame for the same room at a
+   * later epoch, so a resync never lands behind a message that needs it.
+   */
+  enqueueRosterInOrder?: (peerId: string, frame: PeerFrame) => void
 }
 
 export interface RoomIngest {
@@ -198,7 +203,12 @@ export class RoomHub {
 
   leave(roomId: string): void {
     const room = this.requireRoom(roomId)
-    this.requireMutable(room)
+    if (room.conflict) {
+      // A quarantined room cannot publish a roster, but the local user can still walk away.
+      room.left = true
+      this.store.save(room)
+      return
+    }
     const current = currentEpoch(room).roster
     const self = current.members.find((member) => member.peerId === this.io.selfId)
     if (!self || room.left) {
@@ -224,8 +234,8 @@ export class RoomHub {
       return
     }
     const remaining = current.members.filter((member) => member.peerId !== this.io.selfId)
-    room.left = true
     if (remaining.length === 0) {
+      room.left = true
       this.store.save(room)
       return
     }
@@ -236,12 +246,10 @@ export class RoomHub {
       ...current,
       members: remaining.map((member) => member.peerId === successor.peerId ? { ...member, role: 'admin' } : member)
     })
+    // Set only after the handoff roster is sealed, so a failed succession leaves the room as it was.
+    room.left = true
+    this.store.save(room)
     this.fanoutRoster(next)
-    const left = this.store.get(roomId)
-    if (left) {
-      left.left = true
-      this.store.save(left)
-    }
   }
 
   setMuted(roomId: string, muted: boolean): void {
@@ -486,7 +494,7 @@ export class RoomHub {
     if (!author) return PERMANENT
     const cutoff = Math.max(room.joinedEpoch, room.anchorEpoch, author.joinedEpoch)
     if (frame.epoch < cutoff || frame.epoch > latest.epoch) return PERMANENT
-    if (!lamportAllowed(room.lamport, frame.lamport)) return PERMANENT
+    if (!this.lamportOk(room, linkPeerId, admin.peerId, frame.lamport)) return PERMANENT
     const pinned = this.io.pinnedSignPub(frame.from)
     if (pinned && pinned !== author.signPub) return PERMANENT
     const key = pinned ?? author.signPub
@@ -594,11 +602,14 @@ export class RoomHub {
   }
 
   /**
-   * After a peer reconnects, drop any unacked roster frames and send the
-   * suffix they have not ACKed, starting at their joinedEpoch.
+   * Queue every roster epoch a member has neither ACKed nor still has queued,
+   * starting at their joinedEpoch. Frames already queued keep their place, and
+   * a missing epoch is slotted ahead of later frames for the same room, so a
+   * message never overtakes the roster that admits its epoch.
    */
   resync(peerId: string): void {
     if (!this.canDeliver(peerId)) return
+    let failed = false
     for (const room of this.store.list()) {
       if (room.conflict) continue
       const current = currentEpoch(room)
@@ -608,13 +619,42 @@ export class RoomHub {
       if (!member) continue
       const acked = room.rosterAck[peerId] ?? member.joinedEpoch - 1
       const start = Math.max(acked + 1, member.joinedEpoch)
-      this.io.dropRosterFrames?.(peerId, room.roomId)
+      const queued = this.io.queuedRosterEpochs?.(peerId, room.roomId) ?? new Set<number>()
       for (const epoch of room.epochs) {
-        if (epoch.epoch < start || epoch.epoch > current.epoch) continue
-        this.tryEnqueue(peerId, rosterWire(epoch), true)
+        if (epoch.epoch < start || epoch.epoch > current.epoch || queued.has(epoch.epoch)) continue
+        if (!this.enqueueRosterInOrder(peerId, rosterWire(epoch))) failed = true
       }
-      this.needsResync.delete(peerId)
     }
+    if (failed) this.needsResync.add(peerId)
+    else this.needsResync.delete(peerId)
+  }
+
+  /** Retry a resync that could not queue every epoch, once outbox space frees up. */
+  retryResync(peerId: string): void {
+    if (this.needsResync.has(peerId)) this.resync(peerId)
+  }
+
+  private enqueueRosterInOrder(peerId: string, frame: PeerFrame): boolean {
+    try {
+      if (this.io.enqueueRosterInOrder) this.io.enqueueRosterInOrder(peerId, frame)
+      else this.io.enqueue(peerId, frame)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * A member who has received nothing since its trust checkpoint has no clock
+   * to measure skew against, so it adopts the admin's relayed clock, which the
+   * admin already bounded. Everyone else is held to `LAMPORT_SKEW`.
+   */
+  private lamportOk(room: StoredRoom, linkPeerId: string, adminPeerId: string, lamport: number): boolean {
+    const since = Math.max(room.anchorEpoch, room.joinedEpoch)
+    const unanchored = adminPeerId !== this.io.selfId
+      && linkPeerId === adminPeerId
+      && !room.messages.some((message) => message.direction === 'in' && message.epoch >= since)
+    return unanchored ? lamportAllowed(Math.max(room.lamport, lamport), lamport) : lamportAllowed(room.lamport, lamport)
   }
 
   private fanoutAuthored(frame: Extract<PeerFrame, { type: 'room.msg' }>): void {

@@ -173,7 +173,13 @@ export class PeerSyncService {
         }, roster ? ROSTER_OUTBOX_PER_PEER : OUTBOX_PER_PEER)
         this.flush(peerId)
       },
-      dropRosterFrames: (peerId, roomId) => this.files.dropRosterFrames(peerId, roomId)
+      queuedRosterEpochs: (peerId, roomId) => this.files.queuedRosterEpochs(peerId, roomId),
+      enqueueRosterInOrder: (peerId, frame) => {
+        if (frame.type !== 'room.roster') throw new PeerSyncError('room-invalid', 'Only roster frames can be slotted')
+        const body = Buffer.from(encodeFrame(frame)).toString('utf8')
+        this.files.enqueueRosterInOrder({ id: frame.id, peerId, body, createdAt: this.now(), channel: 'room-roster' })
+        this.flush(peerId)
+      }
     }, {
       flushDelayMs: options.flushDelayMs ?? 50,
       onDurable: () => this.deliverPendingRoomAcks()
@@ -830,6 +836,8 @@ export class PeerSyncService {
         } catch {
           /* A bad outbox row is already gone. */
         }
+        // A roster slot just freed up, so a resync that hit the cap can finish now.
+        this.rooms.retryResync(link.peerId)
       }
       this.maybeRehandshake(link)
       this.pump(link.peerId)

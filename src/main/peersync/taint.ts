@@ -8,8 +8,11 @@ declare const peerSyncTaint: unique symbol
 
 export type TaintedPeerText = string & { readonly [peerSyncTaint]: 'peer-sync-room' }
 
-/** Format and bidi characters that can hide a marker from a human reader. */
-const INVISIBLE = /[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]/g
+/**
+ * Format and bidi characters that can hide a marker from a human reader.
+ * ZWNJ and ZWJ (U+200C, U+200D) stay: emoji sequences and Indic or Persian text need them.
+ */
+const INVISIBLE = /[\u00ad\u034f\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]/g
 const LINE_MARKER = /^\[(tool|handoff|final)\]/i
 
 export function stripInvisible(text: string): string {
