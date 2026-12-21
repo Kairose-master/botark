@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { KeyObject } from 'node:crypto'
 import type { PeerFrame } from './envelope'
 import { decodeFrame } from './envelope'
+import { PeerFiles } from './files'
 import { PeerSyncIdentity } from './identity'
 import { bytesToBase64Url } from './keys'
 import { RoomHub, type RoomIo } from './room-hub'
@@ -427,6 +428,71 @@ describe('PR 3a room gates', () => {
     const forged: RoomRoster = { ...current, epoch: 4, prevHash: ZERO_PREV_HASH, title: 'Zero' }
     expect(net.hub('bob').ingest(net.id('alice'), rosterFrame(net, 'alice', forged, 'zerohash1')).disposition).toBe('permanent')
     expect(net.hub('bob').snapshot().rooms[0]?.epoch).toBe(current.epoch)
+  })
+  it('lets a member leave a quarantined room locally', () => {
+    const net = network(['alice', 'bob'])
+    net.link('alice', 'bob')
+    const roomId = net.hub('alice').create('Kept')
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.pump()
+    const kept = loadEpochs(net.dir('bob'), roomId)[0]!
+    const rival: RoomRoster = { ...kept.roster, title: 'Other' }
+    net.hub('bob').ingest(net.id('alice'), rosterFrame(net, 'alice', rival, 'conflict02'))
+    expect(net.hub('bob').snapshot().rooms[0]?.conflict?.epoch).toBe(kept.epoch)
+    net.hub('bob').leave(roomId)
+    expect(net.hub('bob').snapshot().rooms[0]?.left).toBe(true)
+  })
+
+  it('adopts the admin clock on a fresh join after a large lamport jump', () => {
+    const net = network(['alice', 'bob', 'carol'])
+    net.link('alice', 'bob')
+    net.link('alice', 'carol')
+    const roomId = net.hub('alice').create('Ops')
+    net.hub('alice').addMember(roomId, net.id('carol'))
+    net.pump()
+    const epoch = net.hub('alice').snapshot().rooms[0]!.epoch
+    for (const [id, lamport] of [['jumpmsg01', 900_000], ['jumpmsg02', 1_800_000]] as const) {
+      const frame = messageFrame(net, 'carol', { roomId, epoch, lamport, from: net.id('carol'), id, body: id })
+      expect(net.hub('alice').ingest(net.id('carol'), frame).disposition).toBe('applied')
+    }
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.pump()
+    net.hub('alice').send(roomId, 'welcome')
+    net.pump()
+    const bob = net.hub('bob').snapshot()
+    expect(bob.transcripts[roomId]?.map((row) => row.body).includes('welcome')).toBe(true)
+  })
+
+  it('keeps zero-width joiners in displayed text', () => {
+    expect(displayRemoteRoomText('\u{1F469}\u200d\u{1F4BB} \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645')).toBe('\u{1F469}\u200d\u{1F4BB} \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645')
+    expect(displayRemoteRoomText('a\u202eb')).toBe('ab')
+  })
+})
+
+describe('PR 3a roster resync ordering', () => {
+  it('slots a missing roster ahead of a queued message that needs it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'peersync-files-'))
+    scratch.push(() => rmSync(dir, { recursive: true, force: true }))
+    const files = new PeerFiles(dir)
+    const peer = 'p'.repeat(43)
+    const roomId = 'roomroom01'
+    const row = (id: string, channel: 'room' | 'room-roster', type: string, epoch: number) => ({
+      id,
+      peerId: peer,
+      body: JSON.stringify({ v: 1, type, id, roomId, epoch }),
+      createdAt: 1,
+      channel
+    })
+    files.enqueue(row('roster03', 'room-roster', 'room.roster', 3))
+    files.enqueue(row('message3', 'room', 'room.msg', 3))
+    files.enqueue({ id: 'dmrow0001', peerId: peer, body: 'hi', createdAt: 1 })
+    expect([...files.queuedRosterEpochs(peer, roomId)]).toEqual([3])
+    files.enqueueRosterInOrder(row('roster02', 'room-roster', 'room.roster', 2))
+    files.enqueueRosterInOrder(row('roster04', 'room-roster', 'room.roster', 4))
+    expect(files.listOutbox().map((item) => item.id)).toEqual(['roster02', 'roster03', 'message3', 'dmrow0001', 'roster04'])
+    files.enqueue(row('message5', 'room', 'room.msg', 5))
+    files.enqueueRosterInOrder(row('roster05', 'room-roster', 'room.roster', 5))
+    expect(files.listOutbox().map((item) => item.id).slice(-2)).toEqual(['roster05', 'message5'])
   })
 })
 

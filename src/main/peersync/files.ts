@@ -192,20 +192,37 @@ export class PeerFiles {
     return found
   }
 
-  /** Forget unacked roster frames so a resync can send the missing suffix in order. */
-  dropRosterFrames(peerId: string, roomId: string): void {
-    const next = this.outbox.filter((item) => {
-      if (item.peerId !== peerId || item.channel !== 'room-roster') return true
-      try {
-        const parsed = JSON.parse(item.body) as { roomId?: string }
-        return parsed.roomId !== roomId
-      } catch {
-        return true
-      }
+  /** Roster epochs for one room still queued for a peer. */
+  queuedRosterEpochs(peerId: string, roomId: string): Set<number> {
+    const epochs = new Set<number>()
+    for (const item of this.outbox) {
+      if (item.peerId !== peerId || item.channel !== 'room-roster') continue
+      const ref = roomRef(item.body)
+      if (ref && ref.roomId === roomId) epochs.add(ref.epoch)
+    }
+    return epochs
+  }
+
+  /**
+   * Queue a roster frame ahead of the first queued frame for the same room
+   * that needs it: a roster at a later epoch, or a room message at this epoch
+   * or later. Everything else keeps its place.
+   */
+  enqueueRosterInOrder(item: OutboxItem): void {
+    if (item.channel !== 'room-roster') throw new PeerSyncError('store-corrupt', 'Only roster frames can be slotted')
+    const ref = roomRef(item.body)
+    if (!ref) throw new PeerSyncError('store-corrupt', 'Roster frame has no room reference')
+    if (this.outbox.some((entry) => entry.peerId === item.peerId && entry.id === item.id)) return
+    const count = this.outbox.filter((entry) => entry.peerId === item.peerId && entry.channel === 'room-roster').length
+    if (count >= ROSTER_OUTBOX_PER_PEER) throw new PeerSyncError('outbox-full', 'PeerSync outbox is full')
+    const index = this.outbox.findIndex((entry) => {
+      if (entry.peerId !== item.peerId || (entry.channel !== 'room' && entry.channel !== 'room-roster')) return false
+      const other = roomRef(entry.body)
+      if (!other || other.roomId !== ref.roomId) return false
+      return entry.channel === 'room-roster' ? other.epoch > ref.epoch : other.epoch >= ref.epoch
     })
-    if (next.length === this.outbox.length) return
-    this.clearInflight(peerId)
-    this.outbox = next
+    if (index < 0) this.outbox.push(item)
+    else this.outbox.splice(index, 0, item)
     this.persistOutbox()
   }
 
@@ -445,4 +462,15 @@ function readTranscript(path: string, peerId: string): PeerTranscriptEntry[] {
 
 function isRecord(raw: unknown): raw is Record<string, unknown> {
   return Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw)
+}
+
+/** Room id and epoch of a queued room frame, or null for anything else. */
+function roomRef(body: string): { roomId: string; epoch: number } | null {
+  try {
+    const parsed = JSON.parse(body) as { roomId?: unknown; epoch?: unknown }
+    if (typeof parsed.roomId !== 'string' || typeof parsed.epoch !== 'number') return null
+    return { roomId: parsed.roomId, epoch: parsed.epoch }
+  } catch {
+    return null
+  }
 }
