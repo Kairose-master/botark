@@ -13,7 +13,7 @@ export type TaintedPeerText = string & { readonly [peerSyncTaint]: 'peer-sync-ro
  * ZWNJ and ZWJ (U+200C, U+200D) stay: emoji sequences and Indic or Persian text need them.
  */
 const INVISIBLE = /[\u00ad\u034f\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]/g
-const LINE_MARKER = /^\[(tool|handoff|final)\]/i
+const LINE_MARKER = /^\[(tool|handoff|final|decision|constraint)\]/i
 
 export function stripInvisible(text: string): string {
   return text.replace(INVISIBLE, '')

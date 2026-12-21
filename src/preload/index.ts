@@ -352,6 +352,13 @@ const bridge: BotHubBridge = {
     sendRoom: (roomId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.sendRoom, roomId, body),
     setRoomMuted: (roomId, muted) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRoomMuted, roomId, muted),
     setRoomArchived: (roomId, archived) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRoomArchived, roomId, archived),
+    attachBot: (roomId, displayName, accountId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.attachBot, roomId, displayName, accountId),
+    admitBot: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.admitBot, roomId, certId),
+    dispatchBot: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.dispatchBot, roomId, certId),
+    approveBot: (approvalId, nonce, roomId, rosterEpoch, certId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.approveBot, approvalId, nonce, roomId, rosterEpoch, certId, body),
+    denyBot: (approvalId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.denyBot, approvalId),
+    recallBot: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.recallBot, roomId, certId),
+    revokeBotCert: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revokeBotCert, roomId, certId),
     onStateChanged: (listener) => {
       const handler = (_event: unknown, payload: PeerSyncStateView) => listener(payload)
       ipcRenderer.on(PEER_SYNC_CHANNELS.stateChanged, handler)

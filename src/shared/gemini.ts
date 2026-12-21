@@ -60,6 +60,11 @@ export interface GeminiChatRequest {
   sessionId?: string
   text: string
   attachments?: GeminiAttachment[]
+  /**
+   * One stateless call. No session reuse, no history write, no account
+   * system instruction, and no search grounding or local tools.
+   */
+  isolatedRun?: boolean
 }
 export interface GeminiChatResult {
   sessionId: string

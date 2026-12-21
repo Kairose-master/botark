@@ -176,6 +176,16 @@ export function clearNotificationBadge(): void {
   }
 }
 
+/** Local approval toast. No-ops until notification IPC is registered. */
+export function tryNotify(payload: DesktopNotificationPayload): void {
+  if (!registered) return
+  try {
+    getCenter().request({ op: 'send', payload })
+  } catch {
+    /* A toast must not block the Decision Inbox. */
+  }
+}
+
 /** Drop the cached controller/preferences so tests can start from a fresh userData dir. */
 export function resetNotificationsForTests(): void {
   center = null
