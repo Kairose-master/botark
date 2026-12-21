@@ -213,8 +213,10 @@ function baseView(overrides: Partial<CredentialVaultStateView> = {}): Credential
     localConfigured: false,
     localEntryCount: 0,
     bitwarden: { configured: false, serverUrl: 'https://vault.bitwarden.com', email: '' },
+    kdbx: { configured: false, hasKeyFile: false },
     entries: [],
     bitwardenEntryCount: 0,
+    kdbxEntryCount: 0,
     auditLog: [],
     ...overrides
   }
@@ -435,6 +437,93 @@ describe('CredentialVaultSettingsPanel', () => {
     await click(findButton(container, 'Save entry')!)
     const upsert = requests.find((r): r is Extract<CredentialVaultRequest, { op: 'upsertLocalEntry' }> => r.op === 'upsertLocalEntry')
     expect(upsert?.entry.scope).toEqual({ botIds: ['bot_1'], accountIds: ['acc_1'], roomIds: [] })
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('selects and unlocks a KeePass .kdbx database read-only, edits scopes, and never renders Phase 1 limitations or plaintext', async () => {
+    const requests: CredentialVaultRequest[] = []
+    let kdbx: CredentialVaultStateView['kdbx'] = { configured: false, hasKeyFile: false }
+    let lockState: CredentialVaultStateView['lockState'] = 'unconfigured'
+    let entries: CredentialEntryView[] = []
+
+    const request = vi.fn<CredentialVaultBridge['request']>(async (req) => {
+      requests.push(req)
+      if (req.op === 'selectKdbxFile') {
+        kdbx = { configured: true, fileName: 'Team.kdbx', hasKeyFile: false }
+        lockState = 'locked'
+      } else if (req.op === 'selectKdbxKeyFile') {
+        kdbx = { ...kdbx, configured: true, hasKeyFile: true, keyFileName: 'Team.keyx' }
+      } else if (req.op === 'unlockKdbx') {
+        lockState = 'unlocked'
+        entries = [
+          {
+            id: 'kdbx:1111',
+            provider: 'kdbx',
+            name: 'KeePass SSO',
+            username: 'sso@example.com',
+            domains: ['sso.example.com'],
+            matchMode: 'exact',
+            hasPassword: true,
+            hasTotp: true,
+            scope: { botIds: ['bot_1'], accountIds: [], roomIds: [] },
+            readOnly: true,
+            updatedAtMs: 1
+          }
+        ]
+      } else if (req.op === 'clearKdbx' || req.op === 'lock') {
+        lockState = req.op === 'clearKdbx' ? 'unconfigured' : 'locked'
+        if (req.op === 'clearKdbx') kdbx = { configured: false, hasKeyFile: false }
+        entries = []
+      }
+      return baseView({
+        lockState,
+        ...(lockState === 'unlocked' ? { activeProvider: 'kdbx' as const } : {}),
+        kdbx,
+        entries,
+        kdbxEntryCount: entries.length,
+        operationResult: { ok: true }
+      })
+    })
+    await mount(request)
+
+    expect(container.textContent).not.toContain('Phase 1')
+    expect(container.textContent).not.toContain('Phase 2')
+    expect(container.textContent).toContain('Supports PBKDF2-SHA256 and Argon2id KDF accounts.')
+
+    await click(findButton(container, 'Choose .kdbx file…')!)
+    expect(requests).toContainEqual({ op: 'selectKdbxFile' })
+    await click(findButton(container, 'Key file…')!)
+    expect(requests).toContainEqual({ op: 'selectKdbxKeyFile' })
+    expect(container.textContent).toContain('Team.kdbx')
+    expect(container.textContent).toContain('Team.keyx')
+
+    await typeInto(findInput(container, 'data-kdbx-master-input')!, 'KdbxUiMaster!456')
+    await click(findButton(container, 'Unlock KeePass')!)
+    expect(requests).toContainEqual({ op: 'unlockKdbx', masterPassword: 'KdbxUiMaster!456' })
+    expect(container.textContent).toContain('KeePass SSO')
+    expect(container.textContent).not.toContain('KdbxUiMaster!456')
+
+    await click(findButton(container, 'Edit scopes')!)
+    await click(findButton(container, 'Save entry')!)
+    const scopeUpdate = requests.find(
+      (r): r is Extract<CredentialVaultRequest, { op: 'updateEntryScope' }> => r.op === 'updateEntryScope'
+    )
+    expect(scopeUpdate?.update).toMatchObject({ entryId: 'kdbx:1111', provider: 'kdbx' })
+
+    for (const locale of ['zh', 'en', 'ja', 'es', 'ko', 'ca'] as Locale[]) {
+      await act(async () => {
+        usePrefsStore.setState({ locale })
+        await Promise.resolve()
+      })
+      expect(container.textContent).toContain('KeePass SSO')
+    }
+    await act(async () => {
+      usePrefsStore.setState({ locale: 'en' })
+      await Promise.resolve()
+    })
+
+    await click(findButton(container, 'Disconnect')!)
+    expect(requests).toContainEqual({ op: 'clearKdbx' })
     expect(consoleError).not.toHaveBeenCalled()
   })
 })

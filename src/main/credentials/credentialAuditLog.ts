@@ -34,7 +34,7 @@ const VALID_DECISIONS = new Set<CredentialAuditDecision>([
   'domain_mismatch',
   'failed'
 ])
-const VALID_PROVIDERS = new Set<CredentialProviderKind>(['local', 'bitwarden'])
+const VALID_PROVIDERS = new Set<CredentialProviderKind>(['local', 'bitwarden', 'kdbx'])
 
 function isRecord(raw: unknown): raw is Record<string, unknown> {
   return Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw)

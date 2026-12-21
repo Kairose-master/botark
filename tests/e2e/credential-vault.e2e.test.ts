@@ -1,5 +1,5 @@
-import { createCipheriv, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
-import { readFile, stat } from 'node:fs/promises'
+import { argon2Sync, createCipheriv, createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
+import { readFile, stat, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -48,6 +48,7 @@ import {
   stopDispatchConnector
 } from '@main/mcp/dispatchIpc'
 import { registerWorkspaceIpc, stopWorkspaces } from '@main/mcp/hub'
+import { buildKdbx4Fixture } from '@main/credentials/kdbxTestFixture'
 import { registerVaultIpc } from '@main/securityVault'
 import { attachWebViewManager, registerWebViewIpc } from '@main/webViewIpc'
 import { webViewId } from '@main/webContentsViewManager'
@@ -79,8 +80,18 @@ function specStretchBlock(prk: Buffer, info: string): Buffer {
   return createHmac('sha256', prk).update(Buffer.from(info, 'utf8')).update(Buffer.from([0x01])).digest()
 }
 
-function buildBitwardenSyncFixture(email: string, masterPassword: string) {
-  const masterKey = pbkdf2Sync(masterPassword, email.toLowerCase(), 5_000, 32, 'sha256')
+function buildBitwardenSyncFixture(email: string, masterPassword: string, kdfType: 0 | 1 = 0) {
+  const masterKey =
+    kdfType === 1
+      ? argon2Sync('argon2id', {
+          message: Buffer.from(masterPassword, 'utf8'),
+          nonce: createHash('sha256').update(email.trim().toLowerCase(), 'utf8').digest(),
+          parallelism: 2,
+          tagLength: 32,
+          memory: 16 * 1024,
+          passes: 3
+        })
+      : pbkdf2Sync(masterPassword, email.toLowerCase(), 5_000, 32, 'sha256')
   const stretchedEnc = specStretchBlock(masterKey, 'enc')
   const stretchedMac = specStretchBlock(masterKey, 'mac')
   const userKey = randomBytes(64)
@@ -90,8 +101,9 @@ function buildBitwardenSyncFixture(email: string, masterPassword: string) {
   return {
     profile: {
       email,
-      kdfType: 0,
-      kdfIterations: 5_000,
+      kdfType,
+      kdfIterations: kdfType === 1 ? 3 : 5_000,
+      ...(kdfType === 1 ? { kdfMemory: 16, kdfParallelism: 2 } : {}),
       key: encryptCipherString(userKey, stretchedEnc, stretchedMac)
     },
     ciphers: [
@@ -113,6 +125,7 @@ describe('E2E: Unified Credential Vault broker, Decision Inbox approval & non-pl
   let win: ReturnType<typeof electronHarness.ensurePrimaryWindow>
   let bwServer: Server | undefined
   let bwServerUrl = ''
+  let syncPayload: ReturnType<typeof buildBitwardenSyncFixture>
 
   beforeEach(async () => {
     electronHarness.reset({ preserveIpcHandlers: true })
@@ -128,7 +141,7 @@ describe('E2E: Unified Credential Vault broker, Decision Inbox approval & non-pl
     registerWorkspaceIpc(() => win as unknown as Electron.BrowserWindow)
     registerDispatchMcpIpc(() => win as unknown as Electron.BrowserWindow)
 
-    const syncPayload = buildBitwardenSyncFixture('alice@example.com', 'bw-master-passphrase')
+    syncPayload = buildBitwardenSyncFixture('alice@example.com', 'bw-master-passphrase')
     bwServer = createServer((req, res) => {
       if (req.url === '/identity/connect/token' && req.method === 'POST') {
         let body = ''
@@ -443,6 +456,164 @@ describe('E2E: Unified Credential Vault broker, Decision Inbox approval & non-pl
     expect(bwConfigRaw).not.toContain(E2E_BW_SECRET)
   })
 
+  it('unlocks Bitwarden Argon2id (kdf=1) accounts over IPC and rejects wrong passwords fail-closed', async () => {
+    syncPayload = buildBitwardenSyncFixture('Alice@Example.com', 'bw-argon2-master', 1)
+    await vaultIpc({
+      op: 'configureBitwarden',
+      serverUrl: bwServerUrl,
+      email: 'alice@example.com',
+      clientId: 'user.e2e-argon2',
+      clientSecret: 'bw-argon2-client-secret'
+    })
+
+    const wrong = await vaultIpc({ op: 'unlockBitwarden', masterPassword: 'wrong-master' })
+    expect(wrong.operationResult).toMatchObject({ ok: false, code: 'invalid_master_password' })
+
+    const unlocked = await vaultIpc({ op: 'unlockBitwarden', masterPassword: 'bw-argon2-master' })
+    expect(unlocked.operationResult).toEqual({ ok: true })
+    expect(unlocked.activeProvider).toBe('bitwarden')
+    expect(unlocked.entries).toHaveLength(1)
+    expect(unlocked.entries[0]).toMatchObject({ name: 'Vendor SSO', domains: ['sso.vendor.example'], readOnly: true })
+    expect(JSON.stringify(unlocked)).not.toContain(E2E_BW_SECRET)
+  })
+
+  it('opens KeePass KDBX4 via native file picker, enforces room/domain scope, and fills via Decision Inbox without leaking plaintext', async () => {
+    const kdbxMaster = 'E2E-KeePass-Master!42'
+    const kdbxSecret = 'E2E-KeePass-Secret!654'
+    const keySecret = Buffer.from('aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899', 'hex')
+    const { bytes, keyFileBytes } = buildKdbx4Fixture({
+      kdf: 'argon2id',
+      cipher: 'chacha20',
+      innerStream: 'chacha20',
+      password: kdbxMaster,
+      keyFileSecret: keySecret,
+      keyFileFormat: 'xml2',
+      entries: [
+        {
+          uuid: '33333333-4444-4555-8666-777777777777',
+          title: 'KeePass Portal',
+          username: 'keepass.user@example.com',
+          password: kdbxSecret,
+          url: 'https://login.example.com/signin'
+        }
+      ]
+    })
+    const userData = electronHarness.ensureUserDataDir()
+    const dbPath = join(userData, 'E2E-Team.kdbx')
+    const keyPath = join(userData, 'E2E-Team.keyx')
+    await writeFile(dbPath, bytes)
+    await writeFile(keyPath, keyFileBytes!)
+
+    // Canceling the native picker leaves vault unconfigured.
+    electronHarness.showOpenDialogMock.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    const canceled = await vaultIpc({ op: 'selectKdbxFile' })
+    expect(canceled.kdbx.configured).toBe(false)
+
+    electronHarness.showOpenDialogMock.mockResolvedValueOnce({ canceled: false, filePaths: [dbPath] })
+    const picked = await vaultIpc({ op: 'selectKdbxFile' })
+    expect(picked.operationResult).toEqual({ ok: true })
+    expect(picked.kdbx).toEqual({ configured: true, fileName: 'E2E-Team.kdbx', hasKeyFile: false })
+
+    electronHarness.showOpenDialogMock.mockResolvedValueOnce({ canceled: false, filePaths: [keyPath] })
+    const keyed = await vaultIpc({ op: 'selectKdbxKeyFile' })
+    expect(keyed.operationResult).toEqual({ ok: true })
+    expect(keyed.kdbx).toMatchObject({ configured: true, hasKeyFile: true, keyFileName: 'E2E-Team.keyx' })
+    // Renderer never receives full local paths or file contents.
+    expect(JSON.stringify(keyed)).not.toContain(userData)
+
+    const wrong = await vaultIpc({ op: 'unlockKdbx', masterPassword: 'wrong-kdbx-pass' })
+    expect(wrong.operationResult).toMatchObject({ ok: false, code: 'invalid_master_password' })
+
+    const unlocked = await vaultIpc({ op: 'unlockKdbx', masterPassword: kdbxMaster })
+    expect(unlocked.operationResult).toEqual({ ok: true })
+    expect(unlocked.activeProvider).toBe('kdbx')
+    const entryId = 'kdbx:33333333-4444-4555-8666-777777777777'
+    expect(unlocked.entries).toHaveLength(1)
+    expect(unlocked.entries[0]).toMatchObject({
+      id: entryId,
+      provider: 'kdbx',
+      name: 'KeePass Portal',
+      username: 'keepass.user@example.com',
+      domains: ['login.example.com'],
+      readOnly: true
+    })
+    expect(JSON.stringify(unlocked)).not.toContain(kdbxSecret)
+
+    await vaultIpc({
+      op: 'updateEntryScope',
+      update: {
+        entryId,
+        provider: 'kdbx',
+        scope: { botIds: ['bot-1'], accountIds: ['acc-1'], roomIds: ['room-1'] },
+        domains: ['login.example.com'],
+        matchMode: 'exact'
+      }
+    })
+
+    const status = (await workspaceIpc('room-1', { op: 'status' })) as WorkspaceView
+    expect(status.tools.map((t) => t.name)).toEqual(expect.arrayContaining(['vault_list_entries', 'vault_autofill']))
+
+    const wrongRoom = JSON.parse((await workspaceIpc('room-2', {
+      op: 'run',
+      tool: 'vault_autofill',
+      args: { entry_id: entryId, url: 'https://login.example.com/signin' },
+      recipient: 'Room 2',
+      caller: { botId: 'bot-1', accountId: 'acc-1' }
+    })) as string)
+    expect(wrongRoom).toMatchObject({ ok: false, code: 'scope_denied' })
+
+    const spoofed = JSON.parse((await workspaceIpc('room-1', {
+      op: 'run',
+      tool: 'vault_autofill',
+      args: { entry_id: entryId, url: 'https://login.example.com.evil.test/signin' },
+      recipient: 'Room 1',
+      caller: { botId: 'bot-1', accountId: 'acc-1' }
+    })) as string)
+    expect(spoofed).toMatchObject({ ok: false, code: 'domain_not_allowed' })
+
+    await electronHarness.invokeIpc<{ viewId: string }>(WEB_VIEW_CHANNELS.create, {
+      botId: 'bot-1',
+      accountId: 'acc-1',
+      url: 'https://login.example.com/signin',
+      label: 'KeePass Portal'
+    })
+    let filledDom: { username: string; password: string } | undefined
+    const { MockBrowserWindow } = await import('./harness/electronMock')
+    const viewWc = MockBrowserWindow.allWindows
+      .map((w) => w.webContents)
+      .find((wc) => wc.getURL() === 'https://login.example.com/signin')!
+    viewWc.jsResponder = (script: string) => {
+      const cfg = JSON.parse(/const CFG = (\{.*\});/.exec(script)![1]!)
+      filledDom = { username: cfg.username, password: cfg.password }
+      return { ok: true, filled: ['username', 'password'], submitted: false }
+    }
+
+    const pendingRun = workspaceIpc('room-1', {
+      op: 'run',
+      tool: 'vault_autofill',
+      args: { entry_id: entryId, url: 'https://login.example.com/signin' },
+      recipient: 'Room 1',
+      caller: { botId: 'bot-1', accountId: 'acc-1' }
+    })
+    let pendingCards: CredentialVaultStateView['decisions'] = []
+    await vi.waitFor(async () => {
+      pendingCards = (await vaultIpc({ op: 'listPendingDecisions' })).decisions
+      expect(pendingCards).toHaveLength(1)
+    })
+    expect(JSON.stringify(pendingCards)).not.toContain(kdbxSecret)
+    await vaultIpc({ op: 'decideApproval', decisionId: pendingCards![0]!.id, optionId: 'allow_once' })
+    const toolOutput = (await pendingRun) as string
+    expect(JSON.parse(toolOutput)).toMatchObject({ ok: true, filled: ['username', 'password'] })
+    expect(toolOutput).not.toContain(kdbxSecret)
+    expect(filledDom).toEqual({ username: 'keepass.user@example.com', password: kdbxSecret })
+
+    const audit = (await vaultIpc({ op: 'listAuditLog' })).auditLog ?? []
+    expect(audit.some((e) => e.provider === 'kdbx' && e.decision === 'approved')).toBe(true)
+    expect(JSON.stringify(audit)).not.toContain(kdbxSecret)
+    expect(await readFile(join(userData, 'botark-credential-kdbx.json'), 'utf8')).not.toContain(kdbxSecret)
+    expect(await readFile(dbPath)).toEqual(bytes)
+  })
+
   it('purges all vault data, policies, audit logs, and OS keychain secrets via IPC', async () => {
     await vaultIpc({ op: 'setupLocal', masterPassword: 'e2e-master-passphrase', enableKeychainUnlock: true })
     await vaultIpc({
@@ -464,6 +635,10 @@ describe('E2E: Unified Credential Vault broker, Decision Inbox approval & non-pl
       clientSecret: 'bw-purge-secret'
     })
     const userData = electronHarness.ensureUserDataDir()
+    const purgeKdbxPath = join(userData, 'PurgeMe.kdbx')
+    await writeFile(purgeKdbxPath, buildKdbx4Fixture().bytes)
+    electronHarness.showOpenDialogMock.mockResolvedValueOnce({ canceled: false, filePaths: [purgeKdbxPath] })
+    expect((await vaultIpc({ op: 'selectKdbxFile' })).kdbx.configured).toBe(true)
     expect(await readFile(join(userData, 'bothub-vault.json'), 'utf8')).toContain('internal.credentials.local-dek')
     expect(await readFile(join(userData, 'bothub-vault.json'), 'utf8')).toContain('internal.credentials.bitwarden.client-secret')
 
@@ -472,7 +647,10 @@ describe('E2E: Unified Credential Vault broker, Decision Inbox approval & non-pl
     expect(purged.lockState).toBe('unconfigured')
     expect(purged.localConfigured).toBe(false)
     expect(purged.bitwarden.configured).toBe(false)
+    expect(purged.kdbx.configured).toBe(false)
     expect(purged.entries).toEqual([])
+    await expect(stat(join(userData, 'botark-credential-kdbx.json'))).rejects.toThrow()
+    expect((await stat(purgeKdbxPath)).isFile()).toBe(true)
     expect((await vaultIpc({ op: 'listAuditLog' })).auditLog).toEqual([])
     expect((await vaultIpc({ op: 'listPendingDecisions' })).decisions).toEqual([])
 

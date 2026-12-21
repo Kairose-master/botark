@@ -1,16 +1,19 @@
-import { createCipheriv, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
+import { argon2Sync, createCipheriv, createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ReadableStream } from 'node:stream/web'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BitwardenVaultProvider, decryptBitwardenLoginCipher } from './bitwardenProvider'
+import { BitwardenVaultProvider, decryptBitwardenLoginCipher, deriveBitwardenMasterKeyWithKdf } from './bitwardenProvider'
 import type { KeychainSecretAdapter } from './localVaultProvider'
 
 const EMAIL = 'Alice@Example.com'
 const MASTER_PASSWORD = 'bitwarden-master-passphrase'
 const ITERATIONS = 5_000
+const ARGON2_ITERATIONS = 3
+const ARGON2_MEMORY_MIB = 16
+const ARGON2_PARALLELISM = 2
 
 function encryptCipherString(plaintext: Buffer, encKey: Buffer, macKey: Buffer): string {
   const iv = randomBytes(16)
@@ -28,11 +31,22 @@ function specStretchBlock(prk: Buffer, info: string): Buffer {
   return createHmac('sha256', prk).update(Buffer.from(info, 'utf8')).update(Buffer.from([0x01])).digest()
 }
 
-function buildFixture(opts: { kdfType?: number; tamperCipherMac?: boolean } = {}) {
-  const masterKey = pbkdf2Sync(MASTER_PASSWORD, EMAIL.toLowerCase(), ITERATIONS, 32, 'sha256')
+function buildFixture(opts: { kdfType?: number; tamperCipherMac?: boolean; userKeyBytes?: number } = {}) {
+  const kdfType = opts.kdfType ?? 0
+  const masterKey =
+    kdfType === 1
+      ? argon2Sync('argon2id', {
+          message: Buffer.from(MASTER_PASSWORD, 'utf8'),
+          nonce: createHash('sha256').update(EMAIL.toLowerCase(), 'utf8').digest(),
+          parallelism: ARGON2_PARALLELISM,
+          tagLength: 32,
+          memory: ARGON2_MEMORY_MIB * 1024,
+          passes: ARGON2_ITERATIONS
+        })
+      : pbkdf2Sync(MASTER_PASSWORD, EMAIL.toLowerCase(), ITERATIONS, 32, 'sha256')
   const stretchedEnc = specStretchBlock(masterKey, 'enc')
   const stretchedMac = specStretchBlock(masterKey, 'mac')
-  const userKey = randomBytes(64)
+  const userKey = randomBytes(opts.userKeyBytes ?? 64)
   const userEnc = userKey.subarray(0, 32)
   const userMac = userKey.subarray(32, 64)
   const encStr = (value: string) => encryptCipherString(Buffer.from(value, 'utf8'), userEnc, userMac)
@@ -45,8 +59,9 @@ function buildFixture(opts: { kdfType?: number; tamperCipherMac?: boolean } = {}
   return {
     profile: {
       email: EMAIL.toLowerCase(),
-      kdfType: opts.kdfType ?? 0,
-      kdfIterations: ITERATIONS,
+      kdfType,
+      kdfIterations: kdfType === 1 ? ARGON2_ITERATIONS : ITERATIONS,
+      ...(kdfType === 1 ? { kdfMemory: ARGON2_MEMORY_MIB, kdfParallelism: ARGON2_PARALLELISM } : {}),
       key: encryptCipherString(userKey, stretchedEnc, stretchedMac)
     },
     ciphers: [
@@ -180,13 +195,137 @@ describe('BitwardenVaultProvider', () => {
     })
   })
 
-  it('fails closed with argon2id_unsupported for Argon2id accounts in Phase 1', async () => {
+  it('unlocks Argon2id (kdf=1) accounts via HKDF-Expand and AES-CBC-HMAC without storing plaintext on disk', async () => {
     syncResponse = buildFixture({ kdfType: 1 })
     const provider = makeProvider()
     await provider.configure({ serverUrl, email: EMAIL, clientId: 'user.1234', clientSecret: 'secret' })
-    await expect(provider.unlockAndSync(MASTER_PASSWORD)).rejects.toMatchObject({
-      code: 'argon2id_unsupported'
+    const { entries, skippedCount } = await provider.unlockAndSync(MASTER_PASSWORD)
+    expect(skippedCount).toBe(0)
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({
+      id: 'bitwarden:11111111-1111-4111-8111-111111111111',
+      name: 'Acme Login',
+      username: 'alice@example.com',
+      domains: ['login.example.com'],
+      readOnly: true
     })
+    expect(entries[0]!.password.toString('utf8')).toBe('BW-Secret-Pass!234')
+    const diskRaw = readFileSync(join(dir, 'botark-credential-bitwarden.json'), 'utf8')
+    expect(diskRaw).not.toContain('BW-Secret-Pass!234')
+    expect(diskRaw).not.toContain(MASTER_PASSWORD)
+  })
+
+  it('rejects a wrong master password for Argon2id accounts via HMAC verification', async () => {
+    syncResponse = buildFixture({ kdfType: 1 })
+    const provider = makeProvider()
+    await provider.configure({ serverUrl, email: EMAIL, clientId: 'user.1234', clientSecret: 'secret' })
+    await expect(provider.unlockAndSync('wrong-argon2-password')).rejects.toMatchObject({
+      code: 'invalid_master_password'
+    })
+  })
+
+  it('rejects absurd Argon2id KDF parameters before running Argon2 (DoS guard)', async () => {
+    const badParams: Array<Record<string, unknown>> = [
+      { kdfIterations: 3, kdfMemory: 65_536, kdfParallelism: 2 },
+      { kdfIterations: 100_000, kdfMemory: 32, kdfParallelism: 2 },
+      { kdfIterations: 3, kdfMemory: 32, kdfParallelism: 4_096 },
+      { kdfIterations: 0, kdfMemory: 32, kdfParallelism: 2 },
+      { kdfIterations: 3, kdfMemory: 0, kdfParallelism: 2 },
+      { kdfIterations: 3, kdfMemory: 32, kdfParallelism: 0 },
+      { kdfIterations: 2.5, kdfMemory: 32, kdfParallelism: 2 }
+    ]
+    const provider = makeProvider()
+    await provider.configure({ serverUrl, email: EMAIL, clientId: 'user.1234', clientSecret: 'secret' })
+    for (const override of badParams) {
+      const base = buildFixture({ kdfType: 1 })
+      syncResponse = { ...base, profile: { ...base.profile, ...override } }
+      await expect(provider.unlockAndSync(MASTER_PASSWORD), JSON.stringify(override)).rejects.toMatchObject({
+        code: 'kdf_out_of_range'
+      })
+    }
+  })
+
+  it('rejects unknown KDF types fail-closed', async () => {
+    syncResponse = buildFixture({ kdfType: 99 })
+    const provider = makeProvider()
+    await provider.configure({ serverUrl, email: EMAIL, clientId: 'user.1234', clientSecret: 'secret' })
+    await expect(provider.unlockAndSync(MASTER_PASSWORD)).rejects.toMatchObject({
+      code: 'bitwarden_sync_failed'
+    })
+  })
+
+  it('zeroizes Argon2id master key and stretched key buffers on both success and failure paths', async () => {
+    const seen32ByteZeroizations: Buffer[] = []
+    const originalFill = Buffer.prototype.fill
+    const fillSpy = vi.spyOn(Buffer.prototype, 'fill').mockImplementation(function (
+      this: Buffer,
+      ...args: unknown[]
+    ) {
+      if (args[0] === 0 && this.length === 32 && !this.every((b) => b === 0)) {
+        seen32ByteZeroizations.push(Buffer.from(this))
+      }
+      return (originalFill as (...rest: unknown[]) => Buffer).apply(this, args)
+    })
+
+    try {
+      const mk = await deriveBitwardenMasterKeyWithKdf(
+        MASTER_PASSWORD,
+        EMAIL,
+        { kdfType: 1, iterations: ARGON2_ITERATIONS, memoryMiB: ARGON2_MEMORY_MIB, parallelism: ARGON2_PARALLELISM },
+        { backend: 'wasm' }
+      )
+      mk.fill(0)
+      expect(seen32ByteZeroizations.some((b) => !b.every((x) => x === 0))).toBe(true)
+
+      seen32ByteZeroizations.length = 0
+      syncResponse = buildFixture({ kdfType: 1 })
+      const provider = makeProvider()
+      await provider.configure({ serverUrl, email: EMAIL, clientId: 'user.1234', clientSecret: 'secret' })
+      await expect(provider.unlockAndSync('wrong-password')).rejects.toMatchObject({
+        code: 'invalid_master_password'
+      })
+      // Master key + stretched enc + stretched mac must all be wiped even when unwrapping fails.
+      expect(seen32ByteZeroizations.length).toBeGreaterThanOrEqual(3)
+    } finally {
+      fillSpy.mockRestore()
+    }
+  })
+
+  it('zeroizes the decrypted userKey when a validly-MACed wrapped key has a non-64-byte length', async () => {
+    syncResponse = buildFixture({ userKeyBytes: 32 })
+    const provider = makeProvider()
+    await provider.configure({ serverUrl, email: EMAIL, clientId: 'user.1234', clientSecret: 'secret' })
+
+    let decryptedUserKey: Buffer | undefined
+    const originalConcat = Buffer.concat
+    const concatSpy = vi.spyOn(Buffer, 'concat').mockImplementation((list, totalLength) => {
+      const out = originalConcat(list, totalLength)
+      if (out.length === 32) decryptedUserKey = out
+      return out
+    })
+    let fillCalled = false
+    const originalFill = Buffer.prototype.fill
+    const fillSpy = vi.spyOn(Buffer.prototype, 'fill').mockImplementation(function (
+      this: Buffer,
+      ...args: unknown[]
+    ) {
+      if (decryptedUserKey && this === decryptedUserKey && args[0] === 0) {
+        fillCalled = true
+      }
+      return (originalFill as (...rest: unknown[]) => Buffer).apply(this, args)
+    })
+
+    try {
+      await expect(provider.unlockAndSync(MASTER_PASSWORD)).rejects.toMatchObject({
+        code: 'bitwarden_sync_failed'
+      })
+      expect(decryptedUserKey).toBeDefined()
+      expect(fillCalled).toBe(true)
+      expect(decryptedUserKey!.every((b) => b === 0)).toBe(true)
+    } finally {
+      fillSpy.mockRestore()
+      concatSpy.mockRestore()
+    }
   })
 
   it('skips ciphers with invalid MACs instead of returning tampered plaintext', async () => {

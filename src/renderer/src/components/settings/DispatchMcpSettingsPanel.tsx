@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Check, Copy, Eye, KeyRound, Lock, Plus, Power, RefreshCw, RotateCw, ScrollText, ShieldCheck, X } from 'lucide-react'
+import { Check, Copy, Eye, Globe, KeyRound, Lock, Plus, Power, RefreshCw, RotateCw, ScrollText, ShieldCheck, X } from 'lucide-react'
 import {
   DEFAULT_DISPATCH_CATEGORY_POLICIES,
   DISPATCH_DOT_INSTRUCTION,
@@ -12,7 +12,8 @@ import {
   type DispatchMcpStateView,
   type DispatchOperationCategory,
   type DispatchPolicyMode,
-  type DispatchTokenView
+  type DispatchTokenView,
+  type DispatchTunnelMode
 } from '@shared/dispatchMcp'
 import { Button } from '@/components/ui/Button'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/SegmentedControl'
@@ -102,7 +103,13 @@ export function DispatchMcpSettingsPanel() {
   const [showToken, setShowToken] = useState(false)
   const [copied, setCopied] = useState<CopyTarget | null>(null)
   const [error, setError] = useState<string>()
+  const [publicUrlDraft, setPublicUrlDraft] = useState('')
+  const [tunnelTokenDraft, setTunnelTokenDraft] = useState('')
+  const [teamDomainDraft, setTeamDomainDraft] = useState('')
+  const [audienceDraft, setAudienceDraft] = useState('')
+  const [accessDraftOpen, setAccessDraftOpen] = useState(false)
   const mounted = useRef(false)
+  const tunnelConfigHydrated = useRef(false)
 
   useLayoutEffect(() => {
     mounted.current = true
@@ -171,6 +178,14 @@ export function DispatchMcpSettingsPanel() {
     void loadState()
     void refreshAgents()
   }, [loadState, refreshAgents])
+
+  useEffect(() => {
+    if (!state || tunnelConfigHydrated.current) return
+    tunnelConfigHydrated.current = true
+    setPublicUrlDraft(state.config.namedTunnel?.publicUrl ?? '')
+    setTeamDomainDraft(state.config.cloudflareAccess?.teamDomain ?? '')
+    setAudienceDraft(state.config.cloudflareAccess?.audience ?? '')
+  }, [state])
 
   const options = useMemo(() => {
     const byId = new Map<string, DispatchGrokAgentOption>()
@@ -248,6 +263,88 @@ export function DispatchMcpSettingsPanel() {
     void runOp({ op: 'issueToken', label, targets })
   }
 
+  const saveNamedTunnel = async (overrides: { clearToken?: boolean; persistent?: boolean } = {}) => {
+    const bridge = getBridge()?.dispatchMcp
+    if (!bridge || busy) return
+    const publicUrl = (overrides.clearToken ? (state?.config.namedTunnel?.publicUrl || publicUrlDraft) : publicUrlDraft).trim()
+    if (!publicUrl) {
+      setError(tr('Enter your public tunnel hostname (e.g. https://mcp.example.com).'))
+      return
+    }
+    const draftToken = tunnelTokenDraft.trim()
+    setBusy(true)
+    setError(undefined)
+    try {
+      const next = await bridge.request({
+        op: 'setNamedTunnelConfig',
+        publicUrl,
+        ...(draftToken && !overrides.clearToken ? { tunnelToken: draftToken } : {}),
+        ...(overrides.clearToken ? { clearToken: true } : {}),
+        ...(overrides.persistent !== undefined ? { persistent: overrides.persistent } : {})
+      })
+      if (!mounted.current) return
+      applyState(next)
+      if (next.runtime.error) {
+        setError(next.runtime.error)
+      } else {
+        setPublicUrlDraft(next.config.namedTunnel?.publicUrl ?? publicUrl)
+        if (draftToken || overrides.clearToken) setTunnelTokenDraft('')
+      }
+    } catch (err) {
+      if (mounted.current) setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
+  }
+
+  const saveAccessSettings = async (enabled: boolean) => {
+    const bridge = getBridge()?.dispatchMcp
+    if (!bridge || busy) return
+    setBusy(true)
+    setError(undefined)
+    try {
+      const next = await bridge.request({
+        op: 'setCloudflareAccess',
+        enabled,
+        teamDomain: teamDomainDraft.trim(),
+        audience: audienceDraft.trim()
+      })
+      if (!mounted.current) return
+      applyState(next)
+      if (next.runtime.error) {
+        setError(next.runtime.error)
+        if (enabled) setAccessDraftOpen(true)
+      } else if (next.config.cloudflareAccess) {
+        setTeamDomainDraft(next.config.cloudflareAccess.teamDomain)
+        setAudienceDraft(next.config.cloudflareAccess.audience)
+        if (!enabled) setAccessDraftOpen(false)
+      }
+    } catch (err) {
+      if (mounted.current) {
+        setError(err instanceof Error ? err.message : String(err))
+        if (enabled) setAccessDraftOpen(true)
+      }
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
+  }
+
+  const accessEnabled = Boolean(state?.config.cloudflareAccess?.enabled)
+  const accessFormOpen = accessEnabled || accessDraftOpen
+
+  const handleAccessModeChange = (next: 'off' | 'on') => {
+    if (busy) return
+    if (next === 'off') {
+      setAccessDraftOpen(false)
+      if (accessEnabled) void saveAccessSettings(false)
+      return
+    }
+    setAccessDraftOpen(true)
+    if (!accessEnabled && teamDomainDraft.trim() && audienceDraft.trim()) {
+      void saveAccessSettings(true)
+    }
+  }
+
   const copyText = (text: string, kind: CopyTarget) => {
     void navigator.clipboard.writeText(text).then(() => {
       if (!mounted.current) return
@@ -269,8 +366,20 @@ export function DispatchMcpSettingsPanel() {
     [tr]
   )
 
+  const tunnelModeOptions = useMemo<ReadonlyArray<SegmentedOption<DispatchTunnelMode>>>(
+    () => [
+      { value: 'off', label: tr('Off') },
+      { value: 'quick', label: tr('Quick tunnel') },
+      { value: 'named', label: tr('Named domain') }
+    ],
+    [tr]
+  )
+
   const running = Boolean(state?.runtime.running)
+  const tunnelMode = state?.config.tunnelMode ?? 'quick'
+  const namedTunnel = state?.config.namedTunnel
   const mcpUrl = state?.runtime.mcpUrl
+  const displayMcpUrl = mcpUrl ?? (tunnelMode === 'named' ? state?.runtime.configuredMcpUrl : undefined)
   const token = state?.token
   const expiryText = state?.runtime.expiresAt
     ? new Date(state.runtime.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -406,6 +515,184 @@ export function DispatchMcpSettingsPanel() {
         </ul>
       </section>
 
+      {/* Public tunnel & optional Cloudflare Access (#245) */}
+      <section className="rounded-2xl border border-line/70 bg-surface p-5 shadow-soft">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Globe className="mt-0.5 size-4 shrink-0 text-accent-600" />
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">{tr('Public tunnel & Cloudflare Access')}</h3>
+              <p className="mt-0.5 max-w-[540px] text-[12.5px] text-ink-secondary">
+                {tr('Choose how external AI apps reach BotArk: local-only, a temporary trycloudflare.com URL, or your own domain via a named Cloudflare Tunnel.')}
+              </p>
+            </div>
+          </div>
+          <SegmentedControl<DispatchTunnelMode>
+            size="xs"
+            aria-label={tr('Tunnel mode')}
+            value={tunnelMode}
+            options={tunnelModeOptions}
+            onValueChange={(mode) => {
+              if (!busy) void runOp({ op: 'setTunnelMode', mode })
+            }}
+          />
+        </div>
+
+        {tunnelMode === 'off' && (
+          <p className="mt-3 rounded-xl bg-main px-3.5 py-2.5 text-[12px] text-ink-muted ring-1 ring-line/60">
+            {tr('Tunnel is off. Enabling the connector listens on 127.0.0.1 only; switching to Off immediately stops any running tunnel.')}
+          </p>
+        )}
+
+        {tunnelMode === 'quick' && (
+          <p className="mt-3 rounded-xl bg-main px-3.5 py-2.5 text-[12px] text-ink-muted ring-1 ring-line/60">
+            {tr('Generates a new temporary https://….trycloudflare.com URL each time you enable the connector and auto-closes after 15 minutes of inactivity.')}
+          </p>
+        )}
+
+        {tunnelMode === 'named' && (
+          <div className="mt-4 flex flex-col gap-3 rounded-xl bg-main p-3.5 ring-1 ring-line/60">
+            <div>
+              <label className="mb-1 block text-[12px] font-medium text-ink-secondary">{tr('Public hostname (your domain)')}</label>
+              <input
+                type="text"
+                data-named-url-input="true"
+                value={publicUrlDraft}
+                disabled={busy}
+                onChange={(event) => setPublicUrlDraft(event.target.value)}
+                placeholder="https://mcp.example.com"
+                aria-label={tr('Public hostname (your domain)')}
+                className="h-9 w-full rounded-lg border border-line bg-surface px-3 font-mono text-[12px] text-ink"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[12px] font-medium text-ink-secondary">{tr('Cloudflare Tunnel token')}</label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  data-named-token-input="true"
+                  value={tunnelTokenDraft}
+                  disabled={busy}
+                  onChange={(event) => setTunnelTokenDraft(event.target.value)}
+                  placeholder={
+                    namedTunnel?.hasToken
+                      ? tr('Saved in OS keychain — paste a new token to replace it')
+                      : tr('Paste tunnel token from Zero Trust → Networks → Tunnels')
+                  }
+                  aria-label={tr('Cloudflare Tunnel token')}
+                  className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-surface px-3 font-mono text-[12px] text-ink"
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busy || !publicUrlDraft.trim() || (!tunnelTokenDraft.trim() && !namedTunnel?.hasToken)}
+                  onClick={() => void saveNamedTunnel()}
+                >
+                  {tr('Save tunnel settings')}
+                </Button>
+                {namedTunnel?.hasToken && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() => void saveNamedTunnel({ clearToken: true })}
+                    className="text-status-error hover:bg-status-error/8"
+                  >
+                    {tr('Clear token')}
+                  </Button>
+                )}
+              </div>
+              <p className="mt-1.5 text-[11.5px] text-ink-muted">
+                {tr('Encrypted in your OS keychain and passed to cloudflared tunnel run via environment variable (never command-line arguments or logs). Point your tunnel public hostname to any local HTTP port; BotArk forwards it automatically.')}
+              </p>
+            </div>
+            <label className="flex cursor-pointer items-center gap-2.5 text-[12.5px] text-ink-secondary">
+              <input
+                type="checkbox"
+                data-named-persistent-input="true"
+                checked={namedTunnel?.persistent ?? true}
+                disabled={busy}
+                onChange={(event) => void saveNamedTunnel({ persistent: event.target.checked })}
+                className="size-4 shrink-0 accent-accent-600"
+              />
+              {tr('Keep running without idle auto-shutdown (persistent mode)')}
+            </label>
+          </div>
+        )}
+
+        {tunnelMode !== 'off' && (
+          <div className="mt-4 border-t border-line/60 pt-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="mt-0.5 size-4 shrink-0 text-ink-muted" />
+                <div>
+                  <h4 className="text-[13px] font-semibold text-ink">{tr('Cloudflare Access (Zero Trust) verification')}</h4>
+                  <p className="mt-0.5 text-[12px] text-ink-secondary">
+                    {tr('Optional additive layer: BotArk verifies the Cf-Access-Jwt-Assertion RS256 signature, issuer, AUD tag, and expiry at the origin, so direct requests bypassing Cloudflare Access are rejected with HTTP 403. BotArk Bearer auth, scopes, and approvals still apply.')}
+                  </p>
+                </div>
+              </div>
+              <SegmentedControl<'off' | 'on'>
+                size="xs"
+                aria-label={tr('Cloudflare Access verification')}
+                value={accessFormOpen ? 'on' : 'off'}
+                options={[
+                  { value: 'off', label: tr('Off') },
+                  { value: 'on', label: tr('On') }
+                ]}
+                onValueChange={handleAccessModeChange}
+              />
+            </div>
+
+            {accessFormOpen && (
+              <div className="mt-3 flex flex-col gap-2.5 rounded-xl bg-main p-3.5 ring-1 ring-line/60">
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[12px] font-medium text-ink-secondary">{tr('Access team domain')}</label>
+                    <input
+                      type="text"
+                      data-access-team-input="true"
+                      value={teamDomainDraft}
+                      disabled={busy}
+                      onChange={(event) => setTeamDomainDraft(event.target.value)}
+                      placeholder="myteam.cloudflareaccess.com"
+                      aria-label={tr('Access team domain')}
+                      className="h-9 w-full rounded-lg border border-line bg-surface px-3 font-mono text-[12px] text-ink"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[12px] font-medium text-ink-secondary">{tr('Application AUD tag')}</label>
+                    <input
+                      type="text"
+                      data-access-aud-input="true"
+                      value={audienceDraft}
+                      disabled={busy}
+                      onChange={(event) => setAudienceDraft(event.target.value)}
+                      placeholder="4714c1358e65fe4b…"
+                      aria-label={tr('Application AUD tag')}
+                      className="h-9 w-full rounded-lg border border-line bg-surface px-3 font-mono text-[12px] text-ink"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11.5px] text-ink-muted">
+                    {tr('HTTPS only (*.cloudflareaccess.com). Verified identity (email/sub) is recorded in the audit log; raw JWTs are never stored.')}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={busy || !teamDomainDraft.trim() || !audienceDraft.trim()}
+                    onClick={() => void saveAccessSettings(true)}
+                  >
+                    {tr('Save Access settings')}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* Credentials & connection */}
       <section className="rounded-2xl border border-line/70 bg-surface p-5 shadow-soft">
         <div className="flex items-center justify-between gap-3">
@@ -414,9 +701,15 @@ export function DispatchMcpSettingsPanel() {
             <p className="mt-0.5 text-[12.5px] text-ink-secondary">
               {running
                 ? expiryText
-                  ? tr('Temporary HTTPS tunnel via cloudflared. Auto-closes around {time} when idle.', { time: expiryText })
+                  ? tunnelMode === 'named'
+                    ? tr('Named Cloudflare Tunnel is running. Auto-closes around {time} when idle.', { time: expiryText })
+                    : tr('Temporary HTTPS tunnel via cloudflared. Auto-closes around {time} when idle.', { time: expiryText })
                   : tr('Connector is running in persistent mode (no idle auto-shutdown). Only a SHA-256 hash of the token is stored on disk.')
-                : tr('Enable the connector to publish a temporary HTTPS MCP endpoint via cloudflared. Only a SHA-256 hash of the token is stored on disk.')}
+                : tunnelMode === 'named'
+                  ? tr('Enable the connector to publish your named Cloudflare Tunnel endpoint. Only a SHA-256 hash of the token is stored on disk.')
+                  : tunnelMode === 'off'
+                    ? tr('Enable the connector to listen on loopback (127.0.0.1) without a public tunnel. Only a SHA-256 hash of the token is stored on disk.')
+                    : tr('Enable the connector to publish a temporary HTTPS MCP endpoint via cloudflared. Only a SHA-256 hash of the token is stored on disk.')}
             </p>
           </div>
           <Button size="sm" variant="secondary" disabled={busy} onClick={() => void runOp({ op: 'rotateToken' })}>
@@ -427,20 +720,30 @@ export function DispatchMcpSettingsPanel() {
         <div className="mt-4 flex flex-col gap-3">
           <div>
             <label className="mb-1 block text-[12px] font-medium text-ink-secondary">
-              {mcpUrl && !mcpUrl.startsWith('https://') ? tr('MCP URL') : tr('HTTPS MCP URL')}
+              {displayMcpUrl && !displayMcpUrl.startsWith('https://') ? tr('MCP URL') : tr('HTTPS MCP URL')}
             </label>
             <div className="flex items-center gap-2">
               <input
                 type="text"
                 readOnly
-                value={mcpUrl ?? ''}
+                value={displayMcpUrl ?? ''}
                 placeholder={tr('Enable the connector to generate a URL')}
                 className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-main px-3 font-mono text-[12px] text-ink"
               />
-              <Button size="sm" variant="secondary" disabled={!mcpUrl} onClick={() => mcpUrl && copyText(mcpUrl, 'url')}>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!displayMcpUrl}
+                onClick={() => displayMcpUrl && copyText(displayMcpUrl, 'url')}
+              >
                 {copied === 'url' ? <Check /> : <Copy />}{copied === 'url' ? tr('Copied') : tr('Copy')}
               </Button>
             </div>
+            {!running && displayMcpUrl && (
+              <p className="mt-1 text-[11.5px] text-ink-muted">
+                {tr('Configured named tunnel URL — click Enable connector to start serving traffic.')}
+              </p>
+            )}
           </div>
 
           <div>
@@ -638,6 +941,11 @@ export function DispatchMcpSettingsPanel() {
                     {new Date(entry.timestampMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                   </span>
                   <span className="font-medium text-ink">{entry.tokenLabel}</span>
+                  {entry.accessIdentity && (
+                    <span className="rounded-full bg-accent-600/10 px-2 py-0.5 text-[10.5px] font-medium text-accent-700">
+                      {entry.accessIdentity}
+                    </span>
+                  )}
                   <code className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">{entry.tool}</code>
                   <span className="text-ink-muted">{categoryLabel(entry.category, tr)}</span>
                   <span className={cn('ml-auto rounded-full px-2 py-0.5 text-[10.5px] font-medium', decisionBadgeClass(entry.decision))}>

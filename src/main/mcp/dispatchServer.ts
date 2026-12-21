@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { createServer, type Server as HttpServer } from 'node:http'
+import { createServer, type IncomingHttpHeaders, type Server as HttpServer } from 'node:http'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js'
@@ -92,6 +92,8 @@ export interface DispatchServerDeps {
   getTokenHash?: () => string | undefined
   /** Multi-token authenticator with revocation state (#219). */
   authenticate?: (header: string | string[] | undefined, clientAddress: string) => DispatchAuthResult
+  /** Optional additive Cloudflare Access JWT gate (#245); fails closed with 403 before MCP dispatch. */
+  verifyAccess?: (headers: IncomingHttpHeaders) => Promise<{ ok: true; identity?: string } | { ok: false; reason: string }>
   /** Live check used after an async approval resolves so mid-approval revocation takes effect immediately. */
   isCallerActive?: (tokenId: string, credentialId?: string) => boolean
   /** Re-resolves the caller's live effective scope (global allowlist ∩ token scope) at execution time. */
@@ -288,7 +290,8 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     clientAddress: string,
     name: string,
     args: Record<string, unknown>,
-    onRevokedMidFlight: () => void
+    onRevokedMidFlight: () => void,
+    accessIdentity?: string
   ): Promise<CallToolResult> => {
     const category = classifyDispatchToolCategory(name)
     const initialScope = liveScopeFor(caller)
@@ -297,6 +300,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     const auditBase = {
       tokenId: caller.tokenId,
       tokenLabel: caller.tokenLabel,
+      ...(accessIdentity ? { accessIdentity } : {}),
       clientAddress,
       tool: name,
       category,
@@ -762,10 +766,31 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         return
       }
       const auth = resolveAuth(req.headers.authorization, clientAddress)
+      let accessIdentity: string | undefined
+      if (deps.verifyAccess) {
+        const access = await deps.verifyAccess(req.headers)
+        if (!access.ok) {
+          emitAudit({
+            tokenId: auth.status === 'ok' ? auth.caller.tokenId : auth.status === 'revoked' ? auth.tokenId : 'unknown',
+            tokenLabel:
+              auth.status === 'ok' ? auth.caller.tokenLabel : auth.status === 'revoked' ? auth.tokenLabel : 'Unknown token',
+            clientAddress,
+            tool: 'http_request',
+            category: 'read',
+            decision: 'denied',
+            outcome: 'error',
+            errorCategory: access.reason
+          })
+          writeJson(res, 403, { error: 'access_forbidden' })
+          return
+        }
+        accessIdentity = access.identity
+      }
       if (auth.status !== 'ok') {
         emitAudit({
           tokenId: auth.status === 'revoked' ? auth.tokenId : 'unknown',
           tokenLabel: auth.status === 'revoked' ? auth.tokenLabel : 'Unknown token',
+          ...(accessIdentity ? { accessIdentity } : {}),
           clientAddress,
           tool: 'http_request',
           category: 'read',
@@ -837,14 +862,22 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: DISPATCH_TOOLS }))
       server.setRequestHandler(CallToolRequestSchema, async (call) => {
         try {
-          return await handleToolCall(caller, clientAddress, call.params.name, call.params.arguments ?? {}, () => {
-            revokedMidFlight = true
-          })
+          return await handleToolCall(
+            caller,
+            clientAddress,
+            call.params.name,
+            call.params.arguments ?? {},
+            () => {
+              revokedMidFlight = true
+            },
+            accessIdentity
+          )
         } catch (error) {
           if (isCallerRevoked(caller)) revokedMidFlight = true
           emitAudit({
             tokenId: caller.tokenId,
             tokenLabel: caller.tokenLabel,
+            ...(accessIdentity ? { accessIdentity } : {}),
             clientAddress,
             tool: call.params.name,
             category: classifyDispatchToolCategory(call.params.name),

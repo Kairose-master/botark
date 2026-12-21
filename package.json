@@ -61,6 +61,7 @@
     "@slack/web-api": "^8.8.0",
     "@types/ws": "^8.18.2",
     "electron-updater": "^6.8.11",
+    "hash-wasm": "^4.13.0",
     "https-proxy-agent": "^9.1.0",
     "katex": "^0.19.1",
     "qrcode": "^1.5.4",

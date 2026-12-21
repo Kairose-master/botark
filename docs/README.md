@@ -10,6 +10,10 @@ Welcome to the **BotArk** documentation directory.
 - [Español](./readme/README_es.md) · [Français](./readme/README_fr.md) · [Deutsch](./readme/README_de.md) · [Português (Brasil)](./readme/README_pt-BR.md) · [Italiano](./readme/README_it.md) · [Русский](./readme/README_ru.md)
 - [Tiếng Việt](./readme/README_vi.md) · [Türkçe](./readme/README_tr.md) · [Bahasa Indonesia](./readme/README_id.md) · [العربية](./readme/README_ar.md) · [हिन्दी](./readme/README_hi.md)
 
+## Feature Guides
+
+- [Dispatch MCP Connector](./dispatch-mcp/README.md) — ChatGPT / Dot task delegation over Quick or Named Cloudflare Tunnels, with optional origin-verified Cloudflare Access JWT defense-in-depth.
+
 ## Design drafts
 
 - [PeerSync](./peer-sync/README.md) — BotArk-to-BotArk pairing, human DMs, and later cross-instance rooms. Design only.

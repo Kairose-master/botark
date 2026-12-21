@@ -9,7 +9,7 @@ export const CREDENTIAL_VAULT_MIN_IDLE_TIMEOUT_MINUTES = 1
 export const CREDENTIAL_VAULT_MAX_IDLE_TIMEOUT_MINUTES = 120
 export const CREDENTIAL_APPROVAL_DEFAULT_TIMEOUT_MS = 60_000
 
-export type CredentialProviderKind = 'local' | 'bitwarden'
+export type CredentialProviderKind = 'local' | 'bitwarden' | 'kdbx'
 export type CredentialVaultLockState = 'unconfigured' | 'locked' | 'unlocked'
 export type CredentialDomainMatchMode = 'exact' | 'etld1'
 
@@ -120,7 +120,11 @@ export type CredentialVaultErrorCode =
   | 'bitwarden_not_configured'
   | 'bitwarden_auth_failed'
   | 'bitwarden_sync_failed'
-  | 'argon2id_unsupported'
+  | 'kdf_out_of_range'
+  | 'kdbx_not_configured'
+  | 'kdbx_unsupported'
+  | 'kdbx_corrupt'
+  | 'operation_superseded'
 
 export interface CredentialOperationResult {
   ok: boolean
@@ -156,6 +160,14 @@ export interface BitwardenConnectionView {
   lastSyncedAtMs?: number
 }
 
+export interface KdbxConnectionView {
+  configured: boolean
+  fileName?: string
+  hasKeyFile: boolean
+  keyFileName?: string
+  lastUnlockedAtMs?: number
+}
+
 export interface CredentialVaultStateView {
   lockState: CredentialVaultLockState
   activeProvider?: CredentialProviderKind
@@ -167,10 +179,12 @@ export interface CredentialVaultStateView {
   localConfigured: boolean
   localEntryCount: number
   bitwarden: BitwardenConnectionView
+  kdbx: KdbxConnectionView
   /** Unlocked provider entry metadata only; empty while locked. */
   entries: CredentialEntryView[]
   /** Persisted local policy overlays for synced providers (safe metadata). */
   bitwardenEntryCount: number
+  kdbxEntryCount: number
   operationResult?: CredentialOperationResult
   autofillResult?: CredentialAutofillResult
   decisionResult?: CredentialDecideResult
@@ -216,6 +230,11 @@ export type CredentialVaultRequest =
     }
   | { op: 'clearBitwarden' }
   | { op: 'unlockBitwarden'; masterPassword: string }
+  | { op: 'selectKdbxFile' }
+  | { op: 'selectKdbxKeyFile' }
+  | { op: 'configureKdbx'; databasePath: string; keyFilePath?: string }
+  | { op: 'clearKdbx' }
+  | { op: 'unlockKdbx'; masterPassword?: string }
   | { op: 'lock' }
   | { op: 'purge' }
   | { op: 'setIdleTimeout'; idleTimeoutMinutes: number }

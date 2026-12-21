@@ -1,10 +1,11 @@
-import { createDecipheriv, createHmac, pbkdf2, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createDecipheriv, createHash, createHmac, pbkdf2, pbkdf2Sync, randomUUID, timingSafeEqual } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { app } from 'electron'
 import type { BitwardenConnectionView } from '@shared/credentialVault'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
+import { deriveArgon2Key, type Argon2Backend } from './argon2Kdf'
 import { domainFromLoginUrl } from './domainPolicy'
 import { CredentialVaultError } from './errors'
 import {
@@ -103,6 +104,69 @@ export async function deriveBitwardenMasterKey(
   } finally {
     passwordBuf.fill(0)
     saltBuf.fill(0)
+  }
+}
+
+export interface BitwardenKdfConfig {
+  /** 0 = PBKDF2-SHA256, 1 = Argon2id v1.3. */
+  kdfType: number
+  iterations: number
+  /** Argon2id memory cost in MiB (`kdfMemory` in `/api/sync`). */
+  memoryMiB?: number
+  parallelism?: number
+}
+
+/**
+ * Derives Bitwarden's 32-byte master key for both PBKDF2 (`kdf=0`) and Argon2id (`kdf=1`).
+ * Matches `bitwarden/sdk-internal` `KdfDerivedKeyMaterial::derive_kdf_key`: for Argon2id,
+ * the salt is `SHA-256(lowercase(trim(email)))` and memory is converted from MiB to KiB.
+ */
+export async function deriveBitwardenMasterKeyWithKdf(
+  masterPassword: string,
+  email: string,
+  kdf: BitwardenKdfConfig,
+  opts: { backend?: Argon2Backend } = {}
+): Promise<Buffer> {
+  if (kdf.kdfType === 0) {
+    if (!Number.isInteger(kdf.iterations) || kdf.iterations < 5_000 || kdf.iterations > 10_000_000) {
+      throw new CredentialVaultError('kdf_out_of_range', 'Bitwarden KDF iteration count is out of range.')
+    }
+    return deriveBitwardenMasterKey(masterPassword, email, kdf.iterations)
+  }
+  if (kdf.kdfType !== 1) {
+    throw new CredentialVaultError('bitwarden_sync_failed', `Unsupported Bitwarden KDF type (${String(kdf.kdfType)}).`)
+  }
+  const passwordBuf = Buffer.from(masterPassword, 'utf8')
+  const emailBuf = Buffer.from(email.trim().toLowerCase(), 'utf8')
+  const saltSha = createHash('sha256').update(emailBuf).digest()
+  try {
+    return await deriveArgon2Key({
+      variant: 'argon2id',
+      password: passwordBuf,
+      salt: saltSha,
+      iterations: kdf.iterations,
+      memoryKiB: typeof kdf.memoryMiB === 'number' && Number.isInteger(kdf.memoryMiB) ? kdf.memoryMiB * 1024 : NaN,
+      parallelism: kdf.parallelism ?? NaN,
+      tagLength: 32,
+      ...(opts.backend ? { backend: opts.backend } : {})
+    })
+  } finally {
+    passwordBuf.fill(0)
+    emailBuf.fill(0)
+    saltSha.fill(0)
+  }
+}
+
+/** Bitwarden `MasterKey::derive_master_key_hash(ServerAuthorization)`: base64(PBKDF2-SHA256(masterKey, password, 1, 32)). */
+export function deriveBitwardenMasterPasswordHash(masterKey: Buffer, masterPassword: string): string {
+  const passwordBuf = Buffer.from(masterPassword, 'utf8')
+  let hash: Buffer | undefined
+  try {
+    hash = pbkdf2Sync(masterKey, passwordBuf, 1, 32, 'sha256')
+    return hash.toString('base64')
+  } finally {
+    passwordBuf.fill(0)
+    hash?.fill(0)
   }
 }
 
@@ -356,12 +420,15 @@ export class BitwardenVaultProvider {
     }
   }
 
-  async configure(input: {
-    serverUrl: string
-    email: string
-    clientId: string
-    clientSecret: string
-  }): Promise<void> {
+  async configure(
+    input: {
+      serverUrl: string
+      email: string
+      clientId: string
+      clientSecret: string
+    },
+    guard?: () => void
+  ): Promise<void> {
     const serverUrl = normalizeBitwardenServerUrl(input.serverUrl)
     const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : ''
     const clientId = typeof input.clientId === 'string' ? input.clientId.trim() : ''
@@ -377,6 +444,7 @@ export class BitwardenVaultProvider {
     const deviceIdentifier =
       previous?.deviceIdentifier && UUID_RE.test(previous.deviceIdentifier) ? previous.deviceIdentifier : randomUUID()
     await this.keychain.set(BITWARDEN_CLIENT_SECRET_KEY, clientSecret)
+    guard?.()
     this.writeConfig({
       version: 1,
       serverUrl,
@@ -424,7 +492,7 @@ export class BitwardenVaultProvider {
     }
   }
 
-  async unlockAndSync(masterPassword: string): Promise<BitwardenUnlockResult> {
+  async unlockAndSync(masterPassword: string, guard?: () => void): Promise<BitwardenUnlockResult> {
     const loaded = this.readConfig()
     if (!loaded?.clientId || !loaded.email) {
       throw new CredentialVaultError('bitwarden_not_configured', 'Connect a Bitwarden or Vaultwarden account first.')
@@ -440,6 +508,7 @@ export class BitwardenVaultProvider {
       throw new CredentialVaultError('invalid_master_password', 'Bitwarden master password is required.')
     }
     const clientSecret = await this.keychain.get(BITWARDEN_CLIENT_SECRET_KEY)
+    guard?.()
     if (!clientSecret) {
       throw new CredentialVaultError('bitwarden_not_configured', 'Saved Bitwarden API secret is unavailable.')
     }
@@ -453,25 +522,27 @@ export class BitwardenVaultProvider {
       device_type: process.platform === 'darwin' ? '8' : process.platform === 'win32' ? '7' : '9',
       device_name: 'BotArk'
     })
-    const tokenRaw = await this.requestJson(`${cfg.serverUrl}/identity/connect/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-      body: form.toString()
-    })
-    if (!isRecord(tokenRaw)) {
-      throw new CredentialVaultError('bitwarden_auth_failed', 'Unexpected Bitwarden token response.')
-    }
-    const accessToken = pickString(tokenRaw, 'access_token', 'accessToken')
-    if (!accessToken) {
-      throw new CredentialVaultError('bitwarden_auth_failed', 'Bitwarden did not return an access token.')
-    }
-
     let syncRaw: unknown
     try {
+      const tokenRaw = await this.requestJson(`${cfg.serverUrl}/identity/connect/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: form.toString()
+      })
+      guard?.()
+      if (!isRecord(tokenRaw)) {
+        throw new CredentialVaultError('bitwarden_auth_failed', 'Unexpected Bitwarden token response.')
+      }
+      const accessToken = pickString(tokenRaw, 'access_token', 'accessToken')
+      if (!accessToken) {
+        throw new CredentialVaultError('bitwarden_auth_failed', 'Bitwarden did not return an access token.')
+      }
+
       syncRaw = await this.requestJson(`${cfg.serverUrl}/api/sync`, {
         method: 'GET',
         headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' }
       })
+      guard?.()
     } finally {
       form.set('client_secret', '0')
     }
@@ -482,17 +553,15 @@ export class BitwardenVaultProvider {
     if (!isRecord(profileRaw)) {
       throw new CredentialVaultError('bitwarden_sync_failed', 'Bitwarden profile is missing from sync response.')
     }
-    const kdfType = pickNumber(profileRaw, 'kdfType', 'kdf', 'Kdf', 'KdfType') ?? 0
-    if (kdfType !== 0) {
-      throw new CredentialVaultError(
-        'argon2id_unsupported',
-        'Phase 1 supports Bitwarden accounts using PBKDF2-SHA256. Argon2id KDF accounts will be supported in Phase 2.'
-      )
-    }
-    const iterations = Math.floor(pickNumber(profileRaw, 'kdfIterations', 'KdfIterations') ?? 600_000)
-    if (iterations < 5_000 || iterations > 10_000_000) {
+    const rawKdfType = pickNumber(profileRaw, 'kdfType', 'kdf', 'Kdf', 'KdfType') ?? 0
+    const kdfType = Number.isInteger(rawKdfType) ? rawKdfType : -1
+    const rawIterations = pickNumber(profileRaw, 'kdfIterations', 'KdfIterations') ?? (kdfType === 1 ? NaN : 600_000)
+    const iterations = Number.isInteger(rawIterations) ? rawIterations : NaN
+    if (kdfType === 0 && (iterations < 5_000 || iterations > 10_000_000)) {
       throw new CredentialVaultError('bitwarden_sync_failed', 'Bitwarden KDF iteration count is out of range.')
     }
+    const memoryMiB = pickNumber(profileRaw, 'kdfMemory', 'KdfMemory')
+    const parallelism = pickNumber(profileRaw, 'kdfParallelism', 'KdfParallelism')
     const encryptedUserKey = pickString(profileRaw, 'key', 'Key')
     const profileEmail = (pickString(profileRaw, 'email', 'Email') ?? cfg.email).trim().toLowerCase()
     if (!encryptedUserKey) {
@@ -503,8 +572,16 @@ export class BitwardenVaultProvider {
     let stretchedEnc: Buffer | undefined
     let stretchedMac: Buffer | undefined
     let userKey: Buffer | undefined
+    const entries: DecryptedCredentialEntry[] = []
+    let skippedCount = 0
     try {
-      masterKey = await deriveBitwardenMasterKey(masterPassword, profileEmail, iterations)
+      masterKey = await deriveBitwardenMasterKeyWithKdf(masterPassword, profileEmail, {
+        kdfType,
+        iterations,
+        ...(memoryMiB !== undefined ? { memoryMiB } : {}),
+        ...(parallelism !== undefined ? { parallelism } : {})
+      })
+      guard?.()
       const stretched = stretchBitwardenMasterKey(masterKey)
       stretchedEnc = stretched.encKey
       stretchedMac = stretched.macKey
@@ -519,15 +596,7 @@ export class BitwardenVaultProvider {
       if (userKey.length !== 64) {
         throw new CredentialVaultError('bitwarden_sync_failed', 'Unsupported Bitwarden symmetric key length.')
       }
-    } finally {
-      masterKey?.fill(0)
-      stretchedEnc?.fill(0)
-      stretchedMac?.fill(0)
-    }
 
-    const entries: DecryptedCredentialEntry[] = []
-    let skippedCount = 0
-    try {
       const userEnc = userKey.subarray(0, 32)
       const userMac = userKey.subarray(32, 64)
       const ciphersRaw = syncRaw['ciphers'] ?? syncRaw['Ciphers']
@@ -545,13 +614,17 @@ export class BitwardenVaultProvider {
           skippedCount += 1
         }
       }
+      guard?.()
       this.writeConfig({ ...cfg, lastSyncedAtMs: Date.now() })
       return { entries, skippedCount }
     } catch (error) {
       zeroizeEntries(entries)
       throw error
     } finally {
-      userKey.fill(0)
+      masterKey?.fill(0)
+      stretchedEnc?.fill(0)
+      stretchedMac?.fill(0)
+      userKey?.fill(0)
     }
   }
 }

@@ -67,8 +67,10 @@ function baseState(decisions: CredentialApprovalDecisionView[] = []): Credential
     localConfigured: true,
     localEntryCount: 1,
     bitwarden: { configured: false, serverUrl: 'https://vault.bitwarden.com', email: '' },
+    kdbx: { configured: false, hasKeyFile: false },
     entries: [],
     bitwardenEntryCount: 0,
+    kdbxEntryCount: 0,
     decisions
   }
 }

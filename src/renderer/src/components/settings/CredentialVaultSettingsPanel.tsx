@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { CloudDownload, Eye, Globe, KeyRound, Lock, Pencil, Plus, RefreshCw, ScrollText, ShieldCheck, Trash2, Unlock } from 'lucide-react'
+import { CloudDownload, Eye, FileKey, FolderOpen, Globe, KeyRound, Lock, Pencil, Plus, RefreshCw, ScrollText, ShieldCheck, Trash2, Unlock } from 'lucide-react'
 import {
   CREDENTIAL_PASSWORD_MASK,
   CREDENTIAL_VAULT_MAX_IDLE_TIMEOUT_MINUTES,
@@ -101,6 +101,7 @@ export function CredentialVaultSettingsPanel() {
   const [bwClientId, setBwClientId] = useState('')
   const [bwClientSecret, setBwClientSecret] = useState('')
   const [bwMasterPassword, setBwMasterPassword] = useState('')
+  const [kdbxMasterPassword, setKdbxMasterPassword] = useState('')
 
   const [showEntryForm, setShowEntryForm] = useState(false)
   const [editingEntry, setEditingEntry] = useState<CredentialEntryView | null>(null)
@@ -296,6 +297,13 @@ export function CredentialVaultSettingsPanel() {
     })
   }
 
+  const handleUnlockKdbx = async () => {
+    const pwd = kdbxMasterPassword
+    await runAction({ op: 'unlockKdbx', ...(pwd ? { masterPassword: pwd } : {}) }).finally(() => {
+      setKdbxMasterPassword('')
+    })
+  }
+
   const handleSaveEntry = async () => {
     if (entryBotIds.length === 0) {
       setError(tr('Select at least one allowed bot.'))
@@ -308,13 +316,13 @@ export function CredentialVaultSettingsPanel() {
       roomIds: entryRoomId.trim() ? [entryRoomId.trim()] : []
     }
     const pwd = entryPassword
-    if (editingEntry?.provider === 'bitwarden') {
+    if (editingEntry && editingEntry.provider !== 'local') {
       await runAction(
         {
           op: 'updateEntryScope',
           update: {
             entryId: editingEntry.id,
-            provider: 'bitwarden',
+            provider: editingEntry.provider,
             scope,
             domains,
             matchMode: entryMatchMode
@@ -396,7 +404,7 @@ export function CredentialVaultSettingsPanel() {
       <div>
         <h2 className="text-[17px] font-semibold tracking-tight text-ink">{tr('Password Vault')}</h2>
         <p className="mt-1 text-[13px] text-ink-secondary">
-          {tr('Manage website logins in an encrypted local vault or sync Bitwarden / Vaultwarden read-only. Agents request autofill by entry and domain; you approve each fill in Decision Inbox, and passwords never enter chats, prompts, or logs.')}
+          {tr('Manage website logins in an encrypted local vault, sync Bitwarden / Vaultwarden, or unlock a KeePass .kdbx file read-only. Agents request autofill by entry and domain; you approve each fill in Decision Inbox, and passwords never enter chats, prompts, or logs.')}
         </p>
       </div>
 
@@ -420,7 +428,11 @@ export function CredentialVaultSettingsPanel() {
             </span>
             <div>
               <p className="text-[14px] font-semibold text-ink">
-                {state?.activeProvider === 'bitwarden' ? 'Bitwarden / Vaultwarden' : tr('Built-in encrypted vault')}
+                {state?.activeProvider === 'bitwarden'
+                  ? 'Bitwarden / Vaultwarden'
+                  : state?.activeProvider === 'kdbx'
+                    ? tr('KeePass (.kdbx)')
+                    : tr('Built-in encrypted vault')}
               </p>
               <p className="text-[12px] text-ink-muted">
                 {unlocked
@@ -459,7 +471,7 @@ export function CredentialVaultSettingsPanel() {
         </div>
 
         {/* Built-in local vault setup / unlock / keychain toggle */}
-        {state?.activeProvider !== 'bitwarden' && (
+        {state?.activeProvider !== 'bitwarden' && state?.activeProvider !== 'kdbx' && (
           <div className="border-b border-line px-4 py-3.5">
             <p className="text-[13.5px] font-medium text-ink">{tr('Built-in encrypted vault')}</p>
             <p className="mt-0.5 text-[12px] text-ink-muted">
@@ -547,13 +559,13 @@ export function CredentialVaultSettingsPanel() {
         )}
 
         {/* Bitwarden / Vaultwarden read-only provider */}
-        {state?.activeProvider !== 'local' && (
-          <div className="px-4 py-3.5">
+        {state?.activeProvider !== 'local' && state?.activeProvider !== 'kdbx' && (
+          <div className="border-b border-line px-4 py-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <p className="text-[13.5px] font-medium text-ink">{tr('Bitwarden / Vaultwarden (read-only)')}</p>
                 <p className="mt-0.5 text-[12px] text-ink-muted">
-                  {tr('Sync personal login items over HTTPS using a personal API key. Phase 1 supports PBKDF2-SHA256 accounts; Argon2id and KeePass .kdbx are planned for Phase 2.')}
+                  {tr('Sync personal login items over HTTPS using a personal API key. Supports PBKDF2-SHA256 and Argon2id KDF accounts.')}
                 </p>
               </div>
               {!state?.bitwarden.configured && !showBwForm && (
@@ -662,6 +674,73 @@ export function CredentialVaultSettingsPanel() {
             )}
           </div>
         )}
+
+        {/* KeePass .kdbx (KDBX4) read-only provider */}
+        {state?.activeProvider !== 'local' && state?.activeProvider !== 'bitwarden' && (
+          <div className="px-4 py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-[13.5px] font-medium text-ink">{tr('KeePass .kdbx (read-only)')}</p>
+                <p className="mt-0.5 text-[12px] text-ink-muted">
+                  {tr('Open a local KDBX4 database (AES-KDF or Argon2d/Argon2id; AES-256 or ChaCha20). Unlocked in memory only; your .kdbx file is never modified.')}
+                </p>
+              </div>
+              {!state?.kdbx.configured && (
+                <Button size="sm" variant="secondary" disabled={busy} onClick={() => void runAction({ op: 'selectKdbxFile' })}>
+                  <FolderOpen className="size-3.5" /> {tr('Choose .kdbx file…')}
+                </Button>
+              )}
+            </div>
+
+            {state?.kdbx.configured && !unlocked && (
+              <div className="mt-3 flex flex-col gap-2.5">
+                <p className="text-[12px] text-ink-secondary">
+                  {state.kdbx.fileName} · {state.kdbx.hasKeyFile ? `${tr('Key file')}: ${state.kdbx.keyFileName}` : tr('No key file')}
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    data-kdbx-master-input="true"
+                    value={kdbxMasterPassword}
+                    onChange={(e) => setKdbxMasterPassword(e.target.value)}
+                    placeholder={state.kdbx.hasKeyFile ? tr('Master password (optional with key file)') : tr('Master password')}
+                    disabled={busy}
+                    className={cn(inputClass, 'max-w-xs flex-1')}
+                  />
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={busy || (!kdbxMasterPassword && !state.kdbx.hasKeyFile)}
+                    onClick={() => void handleUnlockKdbx()}
+                  >
+                    <Unlock className="size-3.5" /> {tr('Unlock KeePass')}
+                  </Button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button size="sm" variant="secondary" disabled={busy} onClick={() => void runAction({ op: 'selectKdbxKeyFile' })}>
+                    <FileKey className="size-3.5" /> {tr('Key file…')}
+                  </Button>
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runAction({ op: 'selectKdbxFile' })}>
+                    {tr('Change file…')}
+                  </Button>
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runAction({ op: 'clearKdbx' })}>
+                    {tr('Disconnect')}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {unlocked && state?.activeProvider === 'kdbx' && (
+              <div className="mt-2 flex items-center justify-between gap-2 text-[12px] text-ink-secondary">
+                <span>{state.kdbx.fileName}</span>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runAction({ op: 'clearKdbx' })}>
+                  {tr('Disconnect')}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Entries & scope management */}
@@ -693,7 +772,7 @@ export function CredentialVaultSettingsPanel() {
                     onChange={(e) => setEntryName(e.target.value)}
                     placeholder={tr('Entry name')}
                     aria-label={tr('Entry name')}
-                    disabled={busy || editingEntry?.provider === 'bitwarden'}
+                    disabled={busy || Boolean(editingEntry && editingEntry.provider !== 'local')}
                     className={inputClass}
                   />
                   <input
@@ -702,11 +781,11 @@ export function CredentialVaultSettingsPanel() {
                     onChange={(e) => setEntryUsername(e.target.value)}
                     placeholder={tr('Username or email')}
                     aria-label={tr('Username or email')}
-                    disabled={busy || editingEntry?.provider === 'bitwarden'}
+                    disabled={busy || Boolean(editingEntry && editingEntry.provider !== 'local')}
                     className={inputClass}
                   />
                 </div>
-                {editingEntry?.provider !== 'bitwarden' && (
+                {(!editingEntry || editingEntry.provider === 'local') && (
                   <input
                     type="password"
                     autoComplete="new-password"
@@ -746,7 +825,7 @@ export function CredentialVaultSettingsPanel() {
                     onChange={(e) => setEntryLoginUrl(e.target.value)}
                     placeholder={tr('Login URL (optional)')}
                     aria-label={tr('Login URL (optional)')}
-                    disabled={busy || editingEntry?.provider === 'bitwarden'}
+                    disabled={busy || Boolean(editingEntry && editingEntry.provider !== 'local')}
                     className={inputClass}
                   />
                 </div>
@@ -807,7 +886,7 @@ export function CredentialVaultSettingsPanel() {
 
             {state?.entries.length === 0 && !showEntryForm ? (
               <p className="px-4 py-6 text-center text-[13px] text-ink-muted">
-                {tr('No entries yet. Add a login below or sync from Bitwarden.')}
+                {tr('No entries yet. Add a login, sync from Bitwarden, or unlock a KeePass .kdbx file.')}
               </p>
             ) : (
               <ul className="divide-y divide-line">

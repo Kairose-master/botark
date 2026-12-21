@@ -7,6 +7,7 @@ import {
   type GrokOpenLoginRequest,
   type GrokSetAccessTokenRequest
 } from '@shared/ipc'
+import { handleDispatchAccountPurged } from '../mcp/dispatchIpc'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
 import { cancelAllGrokLogins, cancelGrokLogin, onGrokAuthCaptured, openGrokLoginWindow } from './grokLogin'
 import { getOrCreateGrokMachineId } from './grokMachineId'
@@ -161,6 +162,7 @@ export function registerGrokIpc(): void {
       cancelLogins()
       if (accountId !== '*') broadcastAuthEvent({ accountId, signedIn: false })
     })
+    await handleDispatchAccountPurged(accountId)
     return { accountId, signedIn: false }
   })
 

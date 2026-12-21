@@ -141,7 +141,10 @@ describe('dispatchStore', () => {
         file: 'deny',
         credentials: 'deny',
         payment: 'deny'
-      }
+      },
+      tunnelMode: 'quick',
+      namedTunnel: { publicUrl: '', persistent: true },
+      cloudflareAccess: { enabled: false, teamDomain: '', audience: '' }
     })
     expect(loadDispatchMcpConfig()).toEqual(parsed)
   })

@@ -5,6 +5,7 @@ import {
   type OpenInPartitionRequest,
   type WebViewBounds
 } from '@shared/ipc'
+import { handleDispatchAccountPurged } from './mcp/dispatchIpc'
 import { isHttpUrl, WebContentsViewManager, webViewId } from './webContentsViewManager'
 
 /** One manager per window, keyed by the window's own webContents id. */
@@ -161,7 +162,9 @@ export function registerWebViewIpc(): void {
   })
 
   ipcMain.handle(WEB_VIEW_CHANNELS.clearPartition, async (event, accountId: unknown) => {
-    await managerFor(event).clearPartition(parseString(accountId, 'accountId'))
+    const id = parseString(accountId, 'accountId')
+    await managerFor(event).clearPartition(id)
+    await handleDispatchAccountPurged(id)
   })
 
   ipcMain.handle(WEB_VIEW_CHANNELS.navigate, (event, viewId: unknown, url: unknown) =>

@@ -53,6 +53,21 @@ export const DEFAULT_DISPATCH_CATEGORY_POLICIES: DispatchCategoryPolicies = {
 
 export type DispatchTokenKind = 'default' | 'named' | 'env'
 
+export type DispatchTunnelMode = 'off' | 'quick' | 'named'
+
+export interface DispatchNamedTunnelConfigView {
+  /** Configured HTTPS origin (e.g. `https://mcp.example.com`); never contains credentials. */
+  publicUrl: string
+  hasToken: boolean
+  persistent: boolean
+}
+
+export interface DispatchCloudflareAccessView {
+  enabled: boolean
+  teamDomain: string
+  audience: string
+}
+
 export interface DispatchTokenView {
   id: string
   label: string
@@ -73,6 +88,8 @@ export interface DispatchAuditEntry {
   timestampMs: number
   tokenId: string
   tokenLabel: string
+  /** Verified Cloudflare Access email/sub when Access is enabled; raw JWTs are never stored. */
+  accessIdentity?: string
   clientAddress: string
   tool: string
   category: DispatchOperationCategory
@@ -116,12 +133,18 @@ export interface DispatchMcpConfigView {
   hasToken: boolean
   tokenCreatedAtMs?: number
   tokens: DispatchTokenView[]
+  tunnelMode?: DispatchTunnelMode
+  namedTunnel?: DispatchNamedTunnelConfigView
+  cloudflareAccess?: DispatchCloudflareAccessView
 }
 
 export interface DispatchMcpRuntimeView {
   running: boolean
-  /** Public HTTPS MCP endpoint (https://….trycloudflare.com/mcp) when published. */
+  /** Public HTTPS MCP endpoint (https://….trycloudflare.com/mcp or https://mcp.example.com/mcp) when published. */
   mcpUrl?: string
+  /** Configured named-tunnel MCP URL shown for copying before the connector is started. */
+  configuredMcpUrl?: string
+  tunnelMode?: DispatchTunnelMode
   /** Loopback URL, kept in main-process diagnostics only when needed. */
   expiresAt?: number
   error?: string
@@ -157,6 +180,9 @@ export type DispatchMcpRequest =
   | { op: 'clearAuditLog' }
   | { op: 'listPendingDecisions' }
   | { op: 'decideApproval'; decisionId: string; optionId: string }
+  | { op: 'setTunnelMode'; mode: DispatchTunnelMode }
+  | { op: 'setNamedTunnelConfig'; publicUrl: string; tunnelToken?: string; clearToken?: boolean; persistent?: boolean }
+  | { op: 'setCloudflareAccess'; enabled: boolean; teamDomain: string; audience: string }
   | { op: 'start' }
   | { op: 'stop' }
 

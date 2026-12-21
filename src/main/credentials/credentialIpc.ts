@@ -1,4 +1,4 @@
-import { BrowserWindow, ipcMain } from 'electron'
+import { BrowserWindow, dialog, ipcMain } from 'electron'
 import {
   CREDENTIAL_VAULT_CHANNEL,
   CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL,
@@ -170,7 +170,7 @@ function collectSecretsFromRequest(request: CredentialVaultRequest): string[] {
   const secrets: string[] = []
   if (request.op === 'setupLocal' || request.op === 'unlockBitwarden') {
     if (request.masterPassword) secrets.push(request.masterPassword)
-  } else if (request.op === 'unlockLocal' && request.masterPassword) {
+  } else if ((request.op === 'unlockLocal' || request.op === 'unlockKdbx') && request.masterPassword) {
     secrets.push(request.masterPassword)
   } else if (request.op === 'configureBitwarden' && request.clientSecret) {
     secrets.push(request.clientSecret)
@@ -188,7 +188,23 @@ function scrubSecrets(message: string, secrets: readonly string[]): string {
   return out.slice(0, 300)
 }
 
-async function dispatchRequest(request: CredentialVaultRequest): Promise<CredentialVaultStateView> {
+async function pickLocalFileInMain(win: BrowserWindow, kind: 'database' | 'keyFile'): Promise<string | undefined> {
+  const result = await dialog.showOpenDialog(win, {
+    title: kind === 'database' ? 'Choose KeePass .kdbx database' : 'Choose KeePass key file',
+    properties: ['openFile'],
+    filters:
+      kind === 'database'
+        ? [{ name: 'KeePass Database', extensions: ['kdbx'] }]
+        : [
+            { name: 'KeePass Key File', extensions: ['key', 'keyx', 'xml'] },
+            { name: 'All Files', extensions: ['*'] }
+          ]
+  })
+  if (result.canceled || !result.filePaths[0]) return undefined
+  return result.filePaths[0]
+}
+
+async function dispatchRequest(request: CredentialVaultRequest, win: BrowserWindow): Promise<CredentialVaultStateView> {
   if (!request || typeof request !== 'object' || typeof request.op !== 'string') {
     throw new Error('Invalid credential vault request')
   }
@@ -226,6 +242,35 @@ async function dispatchRequest(request: CredentialVaultRequest): Promise<Credent
     }
     case 'unlockBitwarden': {
       const operationResult = await active.unlockBitwarden(request.masterPassword)
+      return { ...(await state()), operationResult }
+    }
+    case 'selectKdbxFile': {
+      const picked = await pickLocalFileInMain(win, 'database')
+      if (!picked) return state()
+      const operationResult = await active.selectKdbxDatabase(picked)
+      return { ...(await state()), operationResult }
+    }
+    case 'selectKdbxKeyFile': {
+      const picked = await pickLocalFileInMain(win, 'keyFile')
+      if (!picked) return state()
+      const operationResult = await active.attachKdbxKeyFile(picked)
+      return { ...(await state()), operationResult }
+    }
+    case 'configureKdbx': {
+      const operationResult = await active.configureKdbx({
+        databasePath: request.databasePath,
+        ...(request.keyFilePath !== undefined ? { keyFilePath: request.keyFilePath } : {})
+      })
+      return { ...(await state()), operationResult }
+    }
+    case 'clearKdbx': {
+      const operationResult = await active.clearKdbx()
+      return { ...(await state()), operationResult }
+    }
+    case 'unlockKdbx': {
+      const operationResult = await active.unlockKdbx({
+        ...(request.masterPassword !== undefined ? { masterPassword: request.masterPassword } : {})
+      })
       return { ...(await state()), operationResult }
     }
     case 'lock':
@@ -288,7 +333,7 @@ export function registerCredentialVaultIpc(owner: () => BrowserWindow | null): v
       }
       const secrets = collectSecretsFromRequest(request)
       try {
-        return await dispatchRequest(request)
+        return await dispatchRequest(request, win)
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Credential vault request failed'
         throw new Error(scrubSecrets(message, secrets))

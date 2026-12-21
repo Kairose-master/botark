@@ -333,7 +333,7 @@ export class LocalVaultProvider {
 
   async setup(
     masterPassword: string,
-    opts: { enableKeychainUnlock?: boolean } = {}
+    opts: { enableKeychainUnlock?: boolean; guard?: () => void } = {}
   ): Promise<UnlockedLocalVault> {
     validateMasterPassword(masterPassword)
     if (this.isConfigured()) {
@@ -346,6 +346,7 @@ export class LocalVaultProvider {
         'OS keychain encryption is unavailable; refusing to enable keychain unlock.'
       )
     }
+    opts.guard?.()
 
     const dek = randomBytes(32)
     const passwordBuf = Buffer.from(masterPassword, 'utf8')
@@ -353,6 +354,7 @@ export class LocalVaultProvider {
     try {
       const salt = randomBytes(16)
       kek = await pbkdf2Async(passwordBuf, salt, this.pbkdf2Iterations)
+      opts.guard?.()
       const wrappedDek = encryptBox(dek, kek, DEK_WRAP_AAD)
       const disk: LocalVaultDiskFormat = {
         version: 1,
@@ -365,6 +367,7 @@ export class LocalVaultProvider {
         await this.keychain.set(LOCAL_DEK_KEYCHAIN_KEY, dek.toString('base64'))
         disk.keychainWrapped = true
       }
+      opts.guard?.()
       this.writeDisk(disk)
       return { dek: Buffer.from(dek), entries: [] }
     } catch (error) {
@@ -542,17 +545,20 @@ export class LocalVaultProvider {
     this.writeDisk({ ...disk, entries: disk.entries.filter((item) => item.id !== entryId) })
   }
 
-  async setKeychainUnlock(enabled: boolean, dek: Buffer): Promise<void> {
+  async setKeychainUnlock(enabled: boolean, dek: Buffer, guard?: () => void): Promise<void> {
     const disk = this.readDisk()
     if (!disk) throw new CredentialVaultError('vault_unconfigured', 'Set up the local vault first.')
     if (enabled) {
       if (!(await this.keychain.isAvailable())) {
         throw new CredentialVaultError('keychain_unavailable', 'OS keychain encryption is unavailable.')
       }
+      guard?.()
       await this.keychain.set(LOCAL_DEK_KEYCHAIN_KEY, dek.toString('base64'))
+      guard?.()
       this.writeDisk({ ...disk, keychainWrapped: true })
     } else {
       await this.keychain.delete(LOCAL_DEK_KEYCHAIN_KEY)
+      guard?.()
       this.writeDisk({ ...disk, keychainWrapped: false })
     }
   }

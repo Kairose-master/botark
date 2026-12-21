@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest'
 import {
   decryptBitwardenCipherString,
   deriveBitwardenMasterKey,
+  deriveBitwardenMasterKeyWithKdf,
+  deriveBitwardenMasterPasswordHash,
   hkdfExpandSha256,
   stretchBitwardenMasterKey
 } from './bitwardenProvider'
@@ -83,5 +85,64 @@ describe('Bitwarden official SDK spec vectors (bitwarden/sdk-internal)', () => {
       const serverHash = pbkdf2Sync(masterKey, Buffer.from('asdfasdf', 'utf8'), 1, 32, 'sha256').toString('base64')
       expect(serverHash).toBe('wmyadRMyBZOH7P/a/ucTCbSghKgdzDpPqUnu/DAVtSw=')
     }
+  })
+
+  it.each(['native', 'wasm'] as const)(
+    'matches keys/kdf.rs::test_master_key_derive_argon2 (%s backend)',
+    async (backend) => {
+      const masterKey = await deriveBitwardenMasterKeyWithKdf(
+        '67t9b5g67$%Dh89n',
+        'test_key',
+        { kdfType: 1, iterations: 4, memoryMiB: 32, parallelism: 2 },
+        { backend }
+      )
+      expect(masterKey).toEqual(
+        Buffer.from([
+          207, 240, 225, 177, 162, 19, 163, 76, 98, 106, 179, 175, 224, 9, 17, 240, 20, 147,
+          237, 47, 246, 150, 141, 184, 62, 225, 131, 242, 51, 53, 225, 242
+        ])
+      )
+    }
+  )
+
+  it.each(['native', 'wasm'] as const)(
+    'matches keys/master_key.rs::test_password_hash_argon2id (%s backend)',
+    async (backend) => {
+      const masterKey = await deriveBitwardenMasterKeyWithKdf(
+        'asdfasdf',
+        'test_salt',
+        { kdfType: 1, iterations: 4, memoryMiB: 32, parallelism: 2 },
+        { backend }
+      )
+      try {
+        expect(deriveBitwardenMasterPasswordHash(masterKey, 'asdfasdf')).toBe(
+          'PR6UjYmjmppTYcdyTiNbAhPJuQQOmynKbdEl1oyi/iQ='
+        )
+      } finally {
+        masterKey.fill(0)
+      }
+    }
+  )
+
+  it('stretches an Argon2id master key with HKDF-Expand and unwraps the official 64-byte make_user_key payload', async () => {
+    const masterKey = await deriveBitwardenMasterKeyWithKdf(
+      '67t9b5g67$%Dh89n',
+      ' Test_Key ',
+      { kdfType: 1, iterations: 4, memoryMiB: 32, parallelism: 2 },
+      { backend: 'wasm' }
+    )
+    const stretched = stretchBitwardenMasterKey(masterKey)
+    masterKey.fill(0)
+    const userKey = Buffer.concat([OFFICIAL_USER_KEY_ENC, OFFICIAL_USER_KEY_MAC])
+    const iv = randomBytes(16)
+    const cipher = createCipheriv('aes-256-cbc', stretched.encKey, iv)
+    const ct = Buffer.concat([cipher.update(userKey), cipher.final()])
+    const mac = createHmac('sha256', stretched.macKey).update(Buffer.concat([iv, ct])).digest()
+    const unwrapped = decryptBitwardenCipherString(
+      `2.${iv.toString('base64')}|${ct.toString('base64')}|${mac.toString('base64')}`,
+      stretched.encKey,
+      stretched.macKey
+    )
+    expect(unwrapped).toEqual(userKey)
   })
 })

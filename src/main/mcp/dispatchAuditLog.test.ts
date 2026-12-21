@@ -59,6 +59,40 @@ describe('redactDispatchSummary', () => {
     expect(out.startsWith('Line one Line two')).toBe(true)
     expect(out.endsWith('…')).toBe(true)
   })
+
+  it('redacts Cloudflare Access JWTs and cloudflared tunnel tokens even with short signature segments', () => {
+    const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1In0.ab12'
+    const tunnelToken = Buffer.from(
+      JSON.stringify({ a: 'acc1234567890', t: '11111111-2222-4333-8444-555555555555', s: 'secret-bytes' })
+    ).toString('base64')
+    const out = redactDispatchSummary(`Cf-Access-Jwt-Assertion: ${jwt} cloudflared --token ${tunnelToken}`)
+    expect(out).not.toContain(jwt)
+    expect(out).not.toContain('ab12')
+    expect(out).not.toContain(tunnelToken)
+    expect(out).toContain('[REDACTED]')
+  })
+
+  it('redacts compound Cloudflare keys, non-eyJ JWTs, and whitespace-padded headers while preserving public hostnames', () => {
+    const prettyJwt = 'ewogImEiOiAieCJ9.c2hvcnQ.c2ln'
+    const cases: Array<[string, string[]]> = [
+      ['TUNNEL_TOKEN=abcdefghijklmnopqrstuvwx', ['abcdefghijklmnopqrstuvwx']],
+      ['{"TUNNEL_TOKEN":"abcdefghijklmnop"}', ['abcdefghijklmnop']],
+      [`Cf-Access-Jwt-Assertion:   ${prettyJwt}`, [prettyJwt, 'c2hvcnQ', 'c2ln']],
+      [`cf-access-jwt-assertion = ${prettyJwt}`, [prettyJwt, 'c2hvcnQ', 'c2ln']],
+      [`{"cf-access-jwt-assertion":"${prettyJwt}"}`, [prettyJwt, 'c2hvcnQ', 'c2ln']],
+      ['CF-Access-Client-Id: client-123.access CF-Access-Client-Secret=secret-cf-value-99', ['client-123.access', 'secret-cf-value-99']]
+    ]
+    for (const [raw, secrets] of cases) {
+      const out = redactDispatchSummary(raw)
+      for (const secret of secrets) {
+        expect(out, `leaked ${secret} from ${raw}`).not.toContain(secret)
+      }
+      expect(out).toContain('[REDACTED]')
+    }
+    expect(redactDispatchSummary('Visit https://split-chunk-host.trycloudflare.com or mcp.example.com')).toContain(
+      'split-chunk-host.trycloudflare.com'
+    )
+  })
 })
 
 describe('DispatchAuditLog', () => {

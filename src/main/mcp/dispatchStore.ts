@@ -1,11 +1,13 @@
 import { join } from 'node:path'
 import { app } from 'electron'
-import type { DispatchAgentTarget, DispatchCategoryPolicies } from '@shared/dispatchMcp'
+import type { DispatchAgentTarget, DispatchCategoryPolicies, DispatchTunnelMode } from '@shared/dispatchMcp'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
+import { tryNormalizeCloudflareAccessTeamDomain } from './cloudflareAccess'
 import { sanitizeDispatchCategoryPolicies } from './dispatchPolicy'
 
 const STORE_FILE = 'botark-dispatch-mcp.json'
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
+const TEAM_DOMAIN_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com$/i
 export const DISPATCH_MAX_STORED_TOKENS = 50
 
 export interface StoredDispatchToken {
@@ -20,10 +22,24 @@ export interface StoredDispatchToken {
   lastUsedAtMs?: number
 }
 
+export interface StoredDispatchNamedTunnelConfig {
+  publicUrl: string
+  persistent: boolean
+}
+
+export interface StoredDispatchCloudflareAccessConfig {
+  enabled: boolean
+  teamDomain: string
+  audience: string
+}
+
 export interface StoredDispatchMcpConfig {
   allowedTargets: DispatchAgentTarget[]
   categoryPolicies: DispatchCategoryPolicies
   tokens: StoredDispatchToken[]
+  tunnelMode: DispatchTunnelMode
+  namedTunnel: StoredDispatchNamedTunnelConfig
+  cloudflareAccess: StoredDispatchCloudflareAccessConfig
 }
 
 /** Accepted when writing so legacy callers migrate cleanly onto the multi-token schema. */
@@ -111,6 +127,45 @@ function isValidConfig(raw: unknown): boolean {
   return Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw)
 }
 
+function sanitizeTunnelMode(raw: unknown): DispatchTunnelMode {
+  return raw === 'off' || raw === 'named' ? raw : 'quick'
+}
+
+function sanitizeStoredPublicOrigin(raw: unknown): string {
+  if (typeof raw !== 'string' || !raw.startsWith('https://') || raw.length > 300) return ''
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) return ''
+    const path = parsed.pathname.replace(/\/+$/, '')
+    if (path && path !== '/mcp') return ''
+    return parsed.origin
+  } catch {
+    return ''
+  }
+}
+
+function sanitizeNamedTunnelConfig(raw: unknown): StoredDispatchNamedTunnelConfig {
+  const rec = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  return {
+    publicUrl: sanitizeStoredPublicOrigin(rec['publicUrl']),
+    persistent: typeof rec['persistent'] === 'boolean' ? rec['persistent'] : true
+  }
+}
+
+function sanitizeCloudflareAccessConfig(raw: unknown): StoredDispatchCloudflareAccessConfig {
+  const rec = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const issuer = tryNormalizeCloudflareAccessTeamDomain(rec['teamDomain']) ?? ''
+  const teamDomain = issuer.replace(/^https:\/\//, '')
+  const rawAud = typeof rec['audience'] === 'string' ? rec['audience'].trim() : ''
+  const audience = rawAud && rawAud.length <= 256 && !/[\u0000-\u001f\u007f]/.test(rawAud) ? rawAud : ''
+  const valid = TEAM_DOMAIN_HOST_RE.test(teamDomain) && Boolean(audience)
+  return {
+    enabled: rec['enabled'] === true && valid,
+    teamDomain,
+    audience
+  }
+}
+
 function normalizeConfig(raw: Record<string, unknown>): StoredDispatchMcpConfig {
   const allowedTargets = sanitizeDispatchTargets(raw['allowedTargets'])
   const legacyConfirm = typeof raw['confirmEachTask'] === 'boolean' ? raw['confirmEachTask'] : undefined
@@ -133,7 +188,14 @@ function normalizeConfig(raw: Record<string, unknown>): StoredDispatchMcpConfig 
     })
   }
 
-  return { allowedTargets, categoryPolicies, tokens }
+  return {
+    allowedTargets,
+    categoryPolicies,
+    tokens,
+    tunnelMode: sanitizeTunnelMode(raw['tunnelMode']),
+    namedTunnel: sanitizeNamedTunnelConfig(raw['namedTunnel']),
+    cloudflareAccess: sanitizeCloudflareAccessConfig(raw['cloudflareAccess'])
+  }
 }
 
 export function loadDispatchMcpConfig(): StoredDispatchMcpConfig {

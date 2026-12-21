@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { autofillIntoWebContents, buildAutofillScript } from './autofill'
 import { CredentialBroker } from './credentialBroker'
+import { buildKdbx4Fixture } from './kdbxTestFixture'
 import { CREDENTIAL_PASSWORD_MASK } from '@shared/credentialVault'
 import type { KeychainSecretAdapter } from './localVaultProvider'
 
@@ -380,5 +381,204 @@ describe('CredentialBroker', () => {
     expect([...keychain.store.keys()].filter((k) => k.startsWith('internal.credentials.'))).toEqual([])
     expect(readFileSync(join(dir, 'botark-credential-policies.json'), 'utf8')).not.toContain('bot-research')
     expect(readFileSync(join(dir, 'botark-credential-audit.json'), 'utf8')).not.toContain('Acme Portal')
+  })
+})
+
+describe('CredentialBroker with KeePass KDBX4 provider', () => {
+  let dir: string
+  let nowMs: number
+  let broker: CredentialBroker
+  let mockView: ReturnType<typeof createMockWebContents>
+  let dbPath: string
+  const kdbxSecret = 'Kdbx-Broker-Secret!321'
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'botark-broker-kdbx-'))
+    nowMs = 1_700_000_000_000
+    const { bytes } = buildKdbx4Fixture({
+      kdf: 'argon2id',
+      cipher: 'chacha20',
+      password: 'kdbx-master',
+      entries: [
+        {
+          uuid: '22222222-3333-4444-8555-666666666666',
+          title: 'KeePass Vendor',
+          username: 'vendor@example.com',
+          password: kdbxSecret,
+          url: 'https://login.example.com/signin'
+        }
+      ]
+    })
+    dbPath = join(dir, 'Vendor.kdbx')
+    writeFileSync(dbPath, bytes)
+    mockView = createMockWebContents('https://login.example.com/signin')
+    broker = new CredentialBroker({
+      userDataDir: dir,
+      keychain: createMemoryKeychain().adapter,
+      approvalTimeoutMs: 5_000,
+      now: () => nowMs,
+      resolveTarget: async () => mockView.contents
+    })
+  })
+
+  afterEach(() => {
+    broker.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('unlocks KDBX4, persists scope overlays, gates autofill in Decision Inbox, and enforces domain scope', async () => {
+    expect((await broker.selectKdbxDatabase(dbPath)).ok).toBe(true)
+    const unlocked = await broker.unlockKdbx({ masterPassword: 'kdbx-master' })
+    expect(unlocked).toEqual({ ok: true })
+    let view = await broker.getStateView()
+    expect(view.activeProvider).toBe('kdbx')
+    expect(view.entries).toHaveLength(1)
+    const entryId = view.entries[0]!.id
+    expect(entryId).toBe('kdbx:22222222-3333-4444-8555-666666666666')
+    expect(JSON.stringify(view)).not.toContain(kdbxSecret)
+
+    // Fail closed until a bot scope is assigned.
+    const unscoped = await broker.requestAutofill({
+      entryId,
+      url: 'https://login.example.com/signin',
+      botId: 'bot-1',
+      accountId: 'acc-1'
+    })
+    expect(unscoped).toMatchObject({ ok: false, code: 'scope_denied' })
+
+    expect(
+      (
+        await broker.updateEntryScope({
+          entryId,
+          provider: 'kdbx',
+          scope: { botIds: ['bot-1'], accountIds: ['acc-1'], roomIds: [] },
+          domains: ['example.com'],
+          matchMode: 'etld1'
+        })
+      ).ok
+    ).toBe(true)
+
+    // Scope overlay survives lock + unlock.
+    broker.lock('manual')
+    await broker.unlockKdbx({ masterPassword: 'kdbx-master' })
+    view = await broker.getStateView()
+    expect(view.entries[0]!.scope.botIds).toEqual(['bot-1'])
+    expect(view.entries[0]!.domains).toEqual(['example.com'])
+
+    const spoof = await broker.requestAutofill({
+      entryId,
+      url: 'https://example.com.attacker.test/',
+      botId: 'bot-1',
+      accountId: 'acc-1'
+    })
+    expect(spoof).toMatchObject({ ok: false, code: 'domain_not_allowed' })
+    expect(broker.listPendingDecisions()).toHaveLength(0)
+
+    const pending = broker.requestAutofill({
+      entryId,
+      url: 'https://login.example.com/signin',
+      botId: 'bot-1',
+      accountId: 'acc-1'
+    })
+    await vi.waitFor(() => expect(broker.listPendingDecisions()).toHaveLength(1))
+    const card = broker.listPendingDecisions()[0]!
+    expect(card.passwordMasked).toBe(CREDENTIAL_PASSWORD_MASK)
+    await broker.decideApproval(card.id, 'allow_once')
+    const filled = await pending
+    expect(filled).toMatchObject({ ok: true, filled: ['username', 'password'] })
+    expect(mockView.getDomState()?.passwordValue).toBe(kdbxSecret)
+
+    const audit = broker.listAuditLog()
+    expect(audit.some((e) => e.provider === 'kdbx' && e.action === 'autofill' && e.decision === 'approved')).toBe(true)
+    expect(JSON.stringify(audit)).not.toContain(kdbxSecret)
+  })
+
+  it('locks and clears stale KDBX scope overlays when direct configureKdbx switches the database path', async () => {
+    const entryUuid = '22222222-3333-4444-8555-666666666666'
+    const entryId = `kdbx:${entryUuid}`
+    const otherDbPath = join(dir, 'Other.kdbx')
+    const { bytes: otherBytes } = buildKdbx4Fixture({
+      kdf: 'argon2id',
+      cipher: 'chacha20',
+      password: 'kdbx-master',
+      entries: [
+        {
+          uuid: entryUuid,
+          title: 'Other Portal',
+          username: 'other@other.test',
+          password: 'Other-Secret!456',
+          url: 'https://portal.other.test/login'
+        }
+      ]
+    })
+    writeFileSync(otherDbPath, otherBytes)
+
+    expect((await broker.configureKdbx({ databasePath: dbPath })).ok).toBe(true)
+    expect((await broker.unlockKdbx({ masterPassword: 'kdbx-master' })).ok).toBe(true)
+    expect(
+      (
+        await broker.updateEntryScope({
+          entryId,
+          provider: 'kdbx',
+          scope: { botIds: ['bot-1'], accountIds: ['acc-1'], roomIds: [] },
+          domains: ['example.com'],
+          matchMode: 'etld1'
+        })
+      ).ok
+    ).toBe(true)
+
+    const sameDb = await broker.configureKdbx({ databasePath: dbPath })
+    expect(sameDb).toEqual({ ok: true })
+    expect((await broker.getStateView()).lockState).toBe('unlocked')
+
+    const liveBuffer = broker.debugFirstEntryBufferForTest()!
+    expect(liveBuffer.toString('utf8')).toBe(kdbxSecret)
+
+    expect((await broker.configureKdbx({ databasePath: otherDbPath })).ok).toBe(true)
+    expect(liveBuffer.every((b) => b === 0)).toBe(true)
+
+    const switched = await broker.getStateView()
+    expect(switched.lockState).toBe('locked')
+    expect(switched.entries).toEqual([])
+    expect(switched.kdbxEntryCount).toBe(0)
+    expect(switched.kdbx.fileName).toBe('Other.kdbx')
+    expect(readFileSync(join(dir, 'botark-credential-policies.json'), 'utf8')).not.toContain('kdbx:22222222')
+
+    expect((await broker.unlockKdbx({ masterPassword: 'kdbx-master' })).ok).toBe(true)
+    const reloaded = await broker.getStateView()
+    expect(reloaded.entries).toHaveLength(1)
+    expect(reloaded.entries[0]).toMatchObject({
+      id: entryId,
+      domains: ['portal.other.test'],
+      matchMode: 'exact',
+      scope: { botIds: [], accountIds: [], roomIds: [] }
+    })
+  })
+
+  it('zeroizes KeePass plaintext on idle timeout and purge removes config while preserving the .kdbx file', async () => {
+    await broker.selectKdbxDatabase(dbPath)
+    await broker.setIdleTimeout(1)
+    await broker.unlockKdbx({ masterPassword: 'kdbx-master' })
+    const liveBuffer = broker.debugFirstEntryBufferForTest()!
+    expect(liveBuffer.toString('utf8')).toBe(kdbxSecret)
+
+    nowMs += 61_000
+    expect((await broker.getStateView()).lockState).toBe('locked')
+    expect(liveBuffer.every((b) => b === 0)).toBe(true)
+
+    await broker.unlockKdbx({ masterPassword: 'kdbx-master' })
+    const secondBuffer = broker.debugFirstEntryBufferForTest()!
+    expect(existsSync(join(dir, 'botark-credential-kdbx.json'))).toBe(true)
+
+    const purged = await broker.purge()
+    expect(purged).toEqual({ ok: true })
+    expect(secondBuffer.every((b) => b === 0)).toBe(true)
+    expect(existsSync(join(dir, 'botark-credential-kdbx.json'))).toBe(false)
+    expect(existsSync(dbPath)).toBe(true)
+    const state = await broker.getStateView()
+    expect(state.lockState).toBe('unconfigured')
+    expect(state.kdbx).toEqual({ configured: false, hasKeyFile: false })
+    expect(state.kdbxEntryCount).toBe(0)
+    expect(readFileSync(join(dir, 'botark-credential-policies.json'), 'utf8')).not.toContain('kdbx:22222222')
   })
 })

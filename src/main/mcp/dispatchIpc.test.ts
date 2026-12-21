@@ -14,8 +14,11 @@ const mocks = vi.hoisted(() => ({
   startTunnel: vi.fn()
 }))
 
-vi.mock('./cloudflaredTunnel', () => ({
-  startCloudflaredQuickTunnel: mocks.startTunnel
+vi.mock('./cloudflaredTunnel', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./cloudflaredTunnel')>()),
+  startCloudflaredQuickTunnel: mocks.startTunnel,
+  startCloudflaredNamedTunnel: vi.fn(),
+  stopCloudflaredTunnel: vi.fn((proc: { kill?: () => void }) => proc?.kill?.())
 }))
 
 vi.mock('electron', () => ({
