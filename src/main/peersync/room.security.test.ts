@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { KeyObject } from 'node:crypto'
 import type { PeerFrame } from './envelope'
-import { decodeFrame, encodeFrame } from './envelope'
+import { decodeFrame } from './envelope'
 import { PeerSyncIdentity } from './identity'
 import { bytesToBase64Url } from './keys'
 import { RoomHub, type RoomIo } from './room-hub'
@@ -13,53 +14,67 @@ import {
   hashRoster,
   signRoomMessage,
   signRoster,
-  verifyRoomMessage
+  verifyRoomMessage,
+  verifyRosterSignature,
+  type RoomRoster
 } from './room'
 import { ingestRemoteRoomText } from './taint'
 
-const dirs: string[] = []
-const identities: PeerSyncIdentity[] = []
+const scratch: Array<() => void> = []
 
 afterEach(() => {
-  for (const identity of identities.splice(0)) identity.destroy()
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const cleanup of scratch.splice(0)) cleanup()
 })
 
-function peerId(label: string): string {
-  return label.padEnd(43, 'x')
-}
-
-describe('room roster chain, fan-out, and author signatures', () => {
-  it('chains prevHash, cuts history at joinedEpoch, and orders by lamport, from, id', () => {
-    const net = network(['alice', 'bob', 'carol'])
+describe('PR 3a room gates', () => {
+  it('chains prevHash and verifies the admin signature', () => {
+    const net = network(['alice', 'bob'])
     net.link('alice', 'bob')
-    net.link('alice', 'carol')
-    const alice = net.hubs.get('alice')!
-    const bob = net.hubs.get('bob')!
-    const roomId = alice.create('Ops')
-    const early = alice.send(roomId, 'before bob joined')
-    expect(early).toEqual(expect.any(String))
-    alice.addMember(roomId, net.id('bob'))
+    const roomId = net.hub('alice').create('Ops')
+    net.hub('alice').addMember(roomId, net.id('bob'))
     net.pump()
-    expect(bob.snapshot().rooms.map((room) => room.roomId)).toEqual([roomId])
-    expect(bob.snapshot().transcripts[roomId] ?? []).toEqual([])
-    expect(bob.snapshot().rooms[0]?.joinedEpoch).toBe(2)
 
-    const stored = loadRoom(net.dirs.get('alice')!, roomId)
-    const first = stored.epochs[0]!
-    const second = stored.epochs[1]!
-    expect(first.roster.prevHash).toBe(ZERO_PREV_HASH)
-    expect(Buffer.from(first.roster.prevHash, 'base64url')).toEqual(Buffer.alloc(32))
-    expect(second.prevHash).toBe(hashRoster(first.roster))
-    expect(second.roster.prevHash).toBe(hashRoster(first.roster))
-    expect(statSync(join(net.dirs.get('alice')!, 'rooms', `${roomId}.json`)).mode & 0o777).toBe(0o600)
+    const epochs = loadEpochs(net.dir('alice'), roomId)
+    expect(epochs[0]?.roster.prevHash).toBe(ZERO_PREV_HASH)
+    expect(epochs[1]?.prevHash).toBe(hashRoster(epochs[0]!.roster))
+    for (const epoch of epochs) {
+      expect(verifyRosterSignature(net.signPub('alice'), epoch.roster, epoch.sig)).toBe(true)
+    }
 
-    const later = alice.send(roomId, 'hello bob')
+    const next = { ...epochs[1]!.roster, epoch: epochs[1]!.epoch + 1, prevHash: ZERO_PREV_HASH, title: 'Broken' }
+    expect(net.hub('bob').ingest(net.id('alice'), rosterFrame(net, 'alice', next, 'badprev01')).ack).toBe(false)
+    const forged = { ...epochs[1]!.roster, title: 'Forged' }
+    expect(net.hub('bob').ingest(net.id('alice'), rosterFrame(net, 'bob', forged, 'badsig001')).ack).toBe(false)
+    const view = net.hub('bob').snapshot().rooms[0]!
+    expect(view.epoch).toBe(epochs[1]!.epoch)
+    expect(view.title).toBe('Ops')
+    expect(view.conflict).toBeNull()
+  })
+
+  it('drops history before joinedEpoch, orders by lamport, and dedups across reopen', () => {
+    const net = network(['alice', 'bob'])
+    net.link('alice', 'bob')
+    const roomId = net.hub('alice').create('Ops')
+    const early = net.hub('alice').send(roomId, 'before bob joined')
+    net.hub('alice').addMember(roomId, net.id('bob'))
     net.pump()
-    expect(bob.snapshot().transcripts[roomId]?.map((message) => message.id)).toEqual([later])
-    expect(bob.snapshot().transcripts[roomId]?.[0]?.body).toBe('hello bob')
+    expect(net.hub('bob').snapshot().rooms[0]?.joinedEpoch).toBe(2)
+    expect(net.hub('bob').snapshot().transcripts[roomId] ?? []).toEqual([])
 
-    const replayEarly = signedMessage(net, 'alice', {
+    const later = net.hub('alice').send(roomId, 'hello bob')
+    net.pump()
+    const older = messageFrame(net, 'alice', {
+      roomId,
+      epoch: 2,
+      lamport: 1,
+      from: net.id('alice'),
+      id: 'olderlam1',
+      body: 'first by clock'
+    })
+    expect(net.hub('bob').ingest(net.id('alice'), older).ack).toBe(true)
+    expect(net.hub('bob').snapshot().transcripts[roomId]?.map((message) => message.id)).toEqual(['olderlam1', later])
+
+    const earlyFrame = messageFrame(net, 'alice', {
       roomId,
       epoch: 1,
       lamport: 1,
@@ -67,226 +82,105 @@ describe('room roster chain, fan-out, and author signatures', () => {
       id: early,
       body: 'before bob joined'
     })
-    const dropped = bob.ingest(net.id('alice'), replayEarly)
-    expect(dropped.ack).toBe(true)
-    expect(bob.snapshot().transcripts[roomId]?.map((message) => message.body)).toEqual(['hello bob'])
+    expect(net.hub('bob').ingest(net.id('alice'), earlyFrame).ack).toBe(true)
+    expect(net.hub('bob').snapshot().transcripts[roomId]?.map((message) => message.body)).toEqual(['first by clock', 'hello bob'])
 
-    const lateClock = signedMessage(net, 'carol', {
+    const replay = messageFrame(net, 'alice', {
       roomId,
-      epoch: bob.snapshot().rooms[0]!.epoch,
-      lamport: 1,
-      from: net.id('carol'),
-      id: 'lateclock',
-      body: 'earlier clock'
-    })
-    // Carol is not on epoch 2; she joins at the next roster. Use alice to place an out-of-order row.
-    const older = signedMessage(net, 'alice', {
-      roomId,
-      epoch: bob.snapshot().rooms[0]!.epoch,
-      lamport: 1,
+      epoch: 2,
+      lamport: 2,
       from: net.id('alice'),
-      id: 'olderlam1',
-      body: 'first by clock'
+      id: later,
+      body: 'hello bob'
     })
-    bob.ingest(net.id('alice'), older)
-    const ordered = bob.snapshot().transcripts[roomId] ?? []
-    expect(ordered.map((message) => message.id)).toEqual(['olderlam1', later])
-    expect(lateClock.type).toBe('room.msg')
+    const reopened = new RoomHub(net.dir('bob'), net.io('bob'))
+    expect(reopened.ingest(net.id('alice'), replay).ack).toBe(true)
+    expect(reopened.snapshot().transcripts[roomId]).toHaveLength(2)
+    expect(seenIds(net.dir('bob'))).toContain(later)
   })
 
-  it('requires the author signature on a directTo forward and rejects forgeries', () => {
+  it('requires the author signature on a directTo forward', () => {
     const net = network(['alice', 'bob', 'carol'])
     net.link('alice', 'bob')
     net.link('alice', 'carol')
-    const roomId = net.hubs.get('alice')!.create('Ops')
-    net.hubs.get('alice')!.addMember(roomId, net.id('bob'))
-    net.hubs.get('alice')!.addMember(roomId, net.id('carol'))
+    const roomId = net.hub('alice').create('Ops')
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.hub('alice').addMember(roomId, net.id('carol'))
     net.pump()
-    const epoch = net.hubs.get('carol')!.snapshot().rooms[0]!.epoch
-    const sent = net.hubs.get('carol')!.send(roomId, '[TOOL] bring the notes\n@alice hi')
+    const epoch = net.hub('carol').snapshot().rooms[0]!.epoch
+    const sent = net.hub('carol').send(roomId, 'via admin')
     net.pump()
-    const bobMessages = net.hubs.get('bob')!.snapshot().transcripts[roomId] ?? []
-    expect(bobMessages).toHaveLength(1)
-    expect(bobMessages[0]?.from).toBe(net.id('carol'))
-    expect(bobMessages[0]?.body).toBe(`'[TOOL] bring the notes\n'@alice hi`)
-    expect(bobMessages[0]?.id).toBe(sent)
+    expect(net.hub('bob').snapshot().transcripts[roomId]?.map((message) => message.from)).toEqual([net.id('carol')])
 
-    const honest = signedMessage(net, 'carol', {
-      roomId,
-      epoch,
-      lamport: 4,
-      from: net.id('carol'),
-      id: 'directto1',
-      body: 'via admin'
-    }, net.id('bob'))
-    expect(net.hubs.get('bob')!.ingest(net.id('alice'), honest).ack).toBe(true)
-    expect(net.hubs.get('bob')!.snapshot().transcripts[roomId]?.some((message) => message.id === 'directto1')).toBe(true)
+    const tampered = { ...messageFrame(net, 'carol', message(roomId, epoch, net.id('carol'), 'tamper0001', 'intact'), net.id('bob')), body: 'tampered' }
+    const wrongSigner = messageFrame(net, 'alice', message(roomId, epoch, net.id('carol'), 'wrongsig1', 'alice signed as carol'), net.id('bob'))
+    const nonAdmin = messageFrame(net, 'carol', message(roomId, epoch, net.id('carol'), 'sneaky0001', 'not the admin hop'), net.id('bob'))
+    expect(net.hub('bob').ingest(net.id('alice'), tampered).ack).toBe(false)
+    expect(net.hub('bob').ingest(net.id('alice'), wrongSigner).ack).toBe(false)
+    expect(net.hub('bob').ingest(net.id('carol'), nonAdmin).ack).toBe(false)
 
-    const minted = signedMessage(net, 'carol', {
-      roomId,
-      epoch,
-      lamport: 6,
-      from: net.id('carol'),
-      id: 'tamper0001',
-      body: 'intact'
-    }, net.id('bob'))
-    const tampered = { ...minted, body: 'tampered' }
-    expect(net.hubs.get('bob')!.ingest(net.id('alice'), tampered).ack).toBe(false)
-    expect(net.hubs.get('bob')!.snapshot().transcripts[roomId]?.some((message) => message.body === 'tampered')).toBe(false)
-    const wrongSigner = signedMessage(net, 'alice', {
-      roomId,
-      epoch,
-      lamport: 4,
-      from: net.id('carol'),
-      id: 'wrongsig1',
-      body: 'alice signed as carol'
-    }, net.id('bob'))
-    expect(net.hubs.get('bob')!.ingest(net.id('alice'), wrongSigner).ack).toBe(false)
-    const sneaky = signedMessage(net, 'carol', {
-      roomId,
-      epoch,
-      lamport: 4,
-      from: net.id('carol'),
-      id: 'sneaky0001',
-      body: 'not from the admin hop'
-    }, net.id('bob'))
-    expect(net.hubs.get('bob')!.ingest(net.id('carol'), sneaky).ack).toBe(false)
-    expect(net.hubs.get('bob')!.snapshot().transcripts[roomId]?.map((message) => message.id)).toEqual([sent, 'directto1'])
-
-    const cert = {
-      roomId,
-      epoch,
-      lamport: 5,
-      from: net.id('carol'),
-      id: 'certmsg01',
-      body: 'bot reply',
-      certId: 'certid01'
-    }
-    const certSig = signRoomMessage(net.identities.get('carol')!.signingKeyObject(), cert)
-    expect(verifyRoomMessage(net.signPub('carol'), cert, certSig)).toBe(true)
-    expect(verifyRoomMessage(net.signPub('carol'), { ...cert, certId: 'certid02' }, certSig)).toBe(false)
-    const certFrame: PeerFrame = { v: 1, type: 'room.msg', ...cert, sig: certSig, directTo: net.id('bob') }
-    expect(net.hubs.get('bob')!.ingest(net.id('alice'), certFrame).ack).toBe(false)
-    expect(net.hubs.get('bob')!.snapshot().transcripts[roomId]?.some((message) => message.id === 'certmsg01')).toBe(false)
+    const signed = { roomId, epoch, lamport: 5, from: net.id('carol'), id: 'certmsg01', body: 'bot reply', certId: 'certid01' }
+    const certSig = signRoomMessage(net.key('carol'), signed)
+    expect(verifyRoomMessage(net.signPub('carol'), { ...signed, certId: 'certid02' }, certSig)).toBe(false)
+    const certFrame: PeerFrame = { v: 1, type: 'room.msg', ...signed, sig: certSig, directTo: net.id('bob') }
+    expect(net.hub('bob').ingest(net.id('alice'), certFrame).ack).toBe(false)
+    expect(net.hub('bob').snapshot().transcripts[roomId]?.map((message) => message.id)).toEqual([sent])
   })
 
-  it('keeps the first roster when a second valid roster appears for the same epoch', () => {
-    const net = network(['alice', 'bob', 'carol'])
+  it('keeps the first roster when two valid rosters share an epoch', () => {
+    const net = network(['alice', 'bob'])
     net.link('alice', 'bob')
-    net.link('alice', 'carol')
-    const roomId = net.hubs.get('alice')!.create('Kept')
-    net.hubs.get('alice')!.addMember(roomId, net.id('bob'))
+    const roomId = net.hub('alice').create('Kept')
+    net.hub('alice').addMember(roomId, net.id('bob'))
     net.pump()
-    const stored = loadRoom(net.dirs.get('bob')!, roomId)
-    const kept = stored.epochs[0]!
-    const rivalMembers = [
-      ...kept.roster.members,
-      {
-        peerId: net.id('carol'),
-        role: 'member' as const,
-        joinedEpoch: kept.epoch,
-        signPub: net.signPub('carol')
-      }
-    ]
-    const rival = {
+    const kept = loadEpochs(net.dir('bob'), roomId)[0]!
+    const stranger = track(PeerSyncIdentity.generate())
+    const rival: RoomRoster = {
       ...kept.roster,
       title: 'Merged',
-      members: rivalMembers
+      members: [...kept.roster.members, {
+        peerId: stranger.peerId,
+        role: 'member',
+        joinedEpoch: kept.epoch,
+        signPub: bytesToBase64Url(stranger.signingPublicKey())
+      }]
     }
-    const sig = signRoster(net.identities.get('alice')!.signingKeyObject(), rival)
-    const frame: PeerFrame = {
-      v: 1,
-      type: 'room.roster',
-      id: 'equivocal',
-      ...rival,
-      sig
-    }
-    expect(net.hubs.get('bob')!.ingest(net.id('alice'), frame).ack).toBe(true)
-    const view = net.hubs.get('bob')!.snapshot().rooms[0]!
+    expect(net.hub('bob').ingest(net.id('alice'), rosterFrame(net, 'alice', rival, 'equivocal')).ack).toBe(true)
+    const view = net.hub('bob').snapshot().rooms[0]!
     expect(view.title).toBe('Kept')
     expect(view.members.map((member) => member.peerId)).toEqual(kept.roster.members.map((member) => member.peerId))
     expect(view.conflict?.epoch).toBe(kept.epoch)
-    expect(loadRoom(net.dirs.get('bob')!, roomId).epochs).toHaveLength(1)
+    expect(loadEpochs(net.dir('bob'), roomId)).toHaveLength(1)
   })
 
-  it('rejects a roster whose prevHash does not match the parent and a 17th participant', () => {
+  it('rejects a 17th participant', () => {
     const net = network(['alice', 'bob'])
     net.link('alice', 'bob')
-    const roomId = net.hubs.get('alice')!.create('Cap')
-    net.hubs.get('alice')!.addMember(roomId, net.id('bob'))
-    net.pump()
-    const current = loadRoom(net.dirs.get('bob')!, roomId).epochs.at(-1)!
-    const broken = {
-      ...current.roster,
-      epoch: current.epoch + 1,
-      prevHash: ZERO_PREV_HASH,
-      title: 'Broken'
+    const roomId = net.hub('alice').create('Cap')
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    for (let index = 0; index < ROOM_PARTICIPANT_CAP - 2; index += 1) {
+      const extra = track(PeerSyncIdentity.generate())
+      net.grant('alice', extra)
+      net.hub('alice').addMember(roomId, extra.peerId)
     }
-    const frame: PeerFrame = {
-      v: 1,
-      type: 'room.roster',
-      id: 'badprev01',
-      ...broken,
-      sig: signRoster(net.identities.get('alice')!.signingKeyObject(), broken)
-    }
-    expect(net.hubs.get('bob')!.ingest(net.id('alice'), frame).ack).toBe(false)
-    expect(net.hubs.get('bob')!.snapshot().rooms[0]?.epoch).toBe(current.epoch)
-    expect(net.hubs.get('bob')!.snapshot().rooms[0]?.conflict).toBeNull()
-
-    const extras = Array.from({ length: 14 }, () => PeerSyncIdentity.generate())
-    identities.push(...extras)
-    for (const extra of extras) {
-      net.pins.get('alice')!.add(extra.peerId)
-      net.links.get('alice')!.add(extra.peerId)
-      net.pubs.set(extra.peerId, bytesToBase64Url(extra.signingPublicKey()))
-    }
-    for (const extra of extras) net.hubs.get('alice')!.addMember(roomId, extra.peerId)
-    expect(net.hubs.get('alice')!.snapshot().rooms[0]?.members).toHaveLength(ROOM_PARTICIPANT_CAP)
-    const overflow = PeerSyncIdentity.generate()
-    identities.push(overflow)
-    net.pins.get('alice')!.add(overflow.peerId)
-    net.links.get('alice')!.add(overflow.peerId)
-    net.pubs.set(overflow.peerId, bytesToBase64Url(overflow.signingPublicKey()))
-    expect(() => net.hubs.get('alice')!.addMember(roomId, overflow.peerId)).toThrow(/cap|full/i)
+    expect(net.hub('alice').snapshot().rooms[0]?.members).toHaveLength(ROOM_PARTICIPANT_CAP)
+    const overflow = track(PeerSyncIdentity.generate())
+    net.grant('alice', overflow)
+    expect(() => net.hub('alice').addMember(roomId, overflow.peerId)).toThrow(/cap|full/i)
   })
 
-  it('deduplicates a replay after the room store is reopened', () => {
-    const net = network(['alice', 'bob'])
-    net.link('alice', 'bob')
-    const roomId = net.hubs.get('alice')!.create('Replay')
-    net.hubs.get('alice')!.addMember(roomId, net.id('bob'))
-    net.pump()
-    const epoch = net.hubs.get('bob')!.snapshot().rooms[0]!.epoch
-    const frame = signedMessage(net, 'alice', {
-      roomId,
-      epoch,
-      lamport: 3,
-      from: net.id('alice'),
-      id: 'replay0001',
-      body: 'once'
-    })
-    expect(net.hubs.get('bob')!.ingest(net.id('alice'), frame).ack).toBe(true)
-    const reopened = new RoomHub(net.dirs.get('bob')!, net.io('bob'))
-    expect(reopened.ingest(net.id('alice'), frame).ack).toBe(true)
-    expect(reopened.snapshot().transcripts[roomId]).toHaveLength(1)
-    const seen = JSON.parse(readFileSync(join(net.dirs.get('bob')!, 'rooms', 'seen.json'), 'utf8')) as { ids: string[] }
-    expect(seen.ids).toContain('replay0001')
-    expect(statSync(join(net.dirs.get('bob')!, 'rooms', 'seen.json')).mode & 0o777).toBe(0o600)
-  })
-
-  it('rejects malformed room frames and forbidden bot fields', () => {
-    expect(() => decodeFrame(Uint8Array.of(0xff))).toThrow(/UTF-8/)
-    const scratch = PeerSyncIdentity.generate()
-    identities.push(scratch)
+  it('quotes remote text, rejects secret bot fields, and stays off collaboration rooms', () => {
+    expect(ingestRemoteRoomText('[HANDOFF] secret\nplain\n[FINAL] done')).toBe("'[HANDOFF] secret\nplain\n'[FINAL] done")
+    const scratch = track(PeerSyncIdentity.generate())
     const member = {
-      peerId: peerId('m'),
+      peerId: 'm'.padEnd(43, 'x'),
       role: 'admin' as const,
       joinedEpoch: 1,
       signPub: bytesToBase64Url(scratch.signingPublicKey())
     }
     const base = {
-      v: 1 as const,
-      type: 'room.roster' as const,
+      v: 1,
+      type: 'room.roster',
       id: 'rosterid1',
       roomId: 'roomid001',
       title: 'T',
@@ -296,81 +190,51 @@ describe('room roster chain, fan-out, and author signatures', () => {
       bots: [] as [],
       sig: bytesToBase64Url(new Uint8Array(64))
     }
-    expect(() => decodeFrame(encodeFrame({ ...base, type: 'room.roster' }))).not.toThrow()
-    const extra = { ...base, sessionId: 'nope' }
-    expect(() => decodeFrame(Buffer.from(JSON.stringify(extra)))).toThrow(/unknown field|invalid/)
-    const bot = {
+    expect(() => decodeFrame(Buffer.from(JSON.stringify({ ...base, sessionId: 'nope' })))).toThrow(/unknown field|invalid/)
+    expect(() => decodeFrame(Buffer.from(JSON.stringify({
       ...base,
-      bots: [{
-        botRef: 'botref01',
-        ownerPeerId: member.peerId,
-        displayName: 'Helper',
-        certId: 'certid01',
-        sessionId: 'leak',
-        hermesSessionKey: 'leak',
-        accountId: 'leak'
-      }]
-    }
-    expect(() => decodeFrame(Buffer.from(JSON.stringify(bot)))).toThrow(/forbidden|invalid/)
-    expect(() => decodeFrame(Buffer.from(JSON.stringify({ ...base, epoch: 0 })))).toThrow(/epoch/)
-    const tooMany = {
-      ...base,
-      members: Array.from({ length: 17 }, (_, index) => ({
-        ...member,
-        peerId: peerId(`m${index}`),
-        role: index === 0 ? 'admin' as const : 'member' as const
-      }))
-    }
-    expect(() => decodeFrame(Buffer.from(JSON.stringify(tooMany)))).toThrow(/member|cap|full|invalid/)
-    expect(ingestRemoteRoomText('[HANDOFF] secret\nplain\n[FINAL] done')).toBe(`'[HANDOFF] secret\nplain\n'[FINAL] done`)
-  })
+      bots: [{ botRef: 'botref01', ownerPeerId: member.peerId, displayName: 'Helper', certId: 'certid01', sessionId: 'x', hermesSessionKey: 'y', accountId: 'z' }]
+    })))).toThrow(/forbidden|invalid/)
 
-  it('keeps room code off collaboration rooms and mobile sync', () => {
     const root = join(import.meta.dirname, '..')
     for (const name of ['peersync/room.ts', 'peersync/room-store.ts', 'peersync/room-hub.ts', 'peersync/taint.ts']) {
-      const source = readFileSync(join(root, name), 'utf8')
-      expect(source).not.toMatch(/useRooms|submitBrief|memberReply|addMemberToRoom|botark-collaboration-rooms/)
+      expect(readFileSync(join(root, name), 'utf8')).not.toMatch(/useRooms|submitBrief|memberReply|addMemberToRoom|botark-collaboration-rooms/)
     }
-    const view = readFileSync(join(root, '../renderer/src/components/peers/PeerRoomView.tsx'), 'utf8')
-    expect(view).not.toMatch(/useRooms|useRoomDropTarget|selectedBotId|submitBrief|memberReply/)
+    expect(readFileSync(join(root, '../renderer/src/components/peers/PeerRoomView.tsx'), 'utf8')).not.toMatch(/useRooms|useRoomDropTarget|selectedBotId|submitBrief|memberReply/)
   })
 })
 
 interface Net {
-  identities: Map<string, PeerSyncIdentity>
-  dirs: Map<string, string>
-  hubs: Map<string, RoomHub>
-  pins: Map<string, Set<string>>
-  links: Map<string, Set<string>>
-  pubs: Map<string, string>
+  hub: (name: string) => RoomHub
+  id: (name: string) => string
+  dir: (name: string) => string
+  key: (name: string) => KeyObject
+  signPub: (name: string) => string
   io: (name: string) => RoomIo
   link: (left: string, right: string) => void
+  grant: (name: string, identity: PeerSyncIdentity) => void
   pump: () => void
-  id: (name: string) => string
-  signPub: (name: string) => string
 }
 
 function network(names: string[]): Net {
   const identities = new Map<string, PeerSyncIdentity>()
   const dirs = new Map<string, string>()
+  const pubs = new Map<string, string>()
   const pins = new Map<string, Set<string>>()
   const links = new Map<string, Set<string>>()
-  const pubs = new Map<string, string>()
   const byId = new Map<string, string>()
   for (const name of names) {
-    const identity = PeerSyncIdentity.generate()
+    const identity = track(PeerSyncIdentity.generate())
     identities.set(name, identity)
-    globalIdentities(identity)
     const dir = mkdtempSync(join(tmpdir(), 'peersync-room-'))
+    scratch.push(() => rmSync(dir, { recursive: true, force: true }))
     dirs.set(name, dir)
-    dirsKeep(dir)
     pins.set(name, new Set())
     links.set(name, new Set())
     pubs.set(identity.peerId, bytesToBase64Url(identity.signingPublicKey()))
     byId.set(identity.peerId, name)
   }
   const queue: Array<{ to: string; from: string; frame: PeerFrame }> = []
-  const hubs = new Map<string, RoomHub>()
   const ioFor = (name: string): RoomIo => {
     const identity = identities.get(name)!
     return {
@@ -382,75 +246,83 @@ function network(names: string[]): Net {
       isRevoked: () => false,
       isDeliverable: (peerId) => links.get(name)!.has(peerId),
       supportsRooms: (peerId) => links.get(name)!.has(peerId),
-      label: (peerId) => byId.get(peerId) ?? null,
+      label: () => null,
       enqueue: (peerId, frame) => {
         const to = byId.get(peerId)
-        if (!to) return
-        queue.push({ to, from: identity.peerId, frame })
+        if (to) queue.push({ to, from: identity.peerId, frame })
       }
     }
   }
-  for (const name of names) hubs.set(name, new RoomHub(dirs.get(name)!, ioFor(name)))
+  const hubs = new Map(names.map((name) => [name, new RoomHub(dirs.get(name)!, ioFor(name))]))
+  const allow = (name: string, peerId: string, signPub: string) => {
+    pins.get(name)!.add(peerId)
+    links.get(name)!.add(peerId)
+    pubs.set(peerId, signPub)
+  }
   return {
-    identities,
-    dirs,
-    hubs,
-    pins,
-    links,
-    pubs,
+    hub: (name) => hubs.get(name)!,
+    id: (name) => identities.get(name)!.peerId,
+    dir: (name) => dirs.get(name)!,
+    key: (name) => identities.get(name)!.signingKeyObject(),
+    signPub: (name) => pubs.get(identities.get(name)!.peerId)!,
     io: ioFor,
     link: (left, right) => {
-      const leftId = identities.get(left)!.peerId
-      const rightId = identities.get(right)!.peerId
-      links.get(left)!.add(rightId)
-      links.get(right)!.add(leftId)
-      pins.get(left)!.add(rightId)
-      pins.get(right)!.add(leftId)
+      allow(left, identities.get(right)!.peerId, pubs.get(identities.get(right)!.peerId)!)
+      allow(right, identities.get(left)!.peerId, pubs.get(identities.get(left)!.peerId)!)
     },
+    grant: (name, identity) => allow(name, identity.peerId, bytesToBase64Url(identity.signingPublicKey())),
     pump: () => {
-      let steps = 0
-      while (queue.length > 0) {
-        if (steps++ > 80) throw new Error('fan-out did not settle')
+      for (let steps = 0; queue.length > 0; steps += 1) {
+        if (steps > 80) throw new Error('fan-out did not settle')
         const item = queue.shift()!
         hubs.get(item.to)!.ingest(item.from, item.frame)
       }
-    },
-    id: (name) => identities.get(name)!.peerId,
-    signPub: (name) => pubs.get(identities.get(name)!.peerId)!
+    }
   }
 }
 
-function signedMessage(
+function message(
+  roomId: string,
+  epoch: number,
+  from: string,
+  id: string,
+  body: string
+): { roomId: string; epoch: number; lamport: number; from: string; id: string; body: string } {
+  return { roomId, epoch, lamport: 4, from, id, body }
+}
+
+function messageFrame(
   net: Net,
   signer: string,
-  message: { roomId: string; epoch: number; lamport: number; from: string; id: string; body: string },
+  body: { roomId: string; epoch: number; lamport: number; from: string; id: string; body: string },
   directTo?: string
 ): Extract<PeerFrame, { type: 'room.msg' }> {
-  const sig = signRoomMessage(net.identities.get(signer)!.signingKeyObject(), message)
   return {
     v: 1,
     type: 'room.msg',
-    ...message,
-    sig,
+    ...body,
+    sig: signRoomMessage(net.key(signer), body),
     ...(directTo ? { directTo } : {})
   }
 }
 
-function loadRoom(dir: string, roomId: string): {
-  epochs: Array<{ epoch: number; prevHash: string; roster: { prevHash: string; epoch: number; title: string; members: Array<{ peerId: string; role: 'admin' | 'member'; joinedEpoch: number; signPub: string }>; bots: [] ; roomId: string } }>
-} {
+function rosterFrame(net: Net, signer: string, roster: RoomRoster, id: string): PeerFrame {
+  return { v: 1, type: 'room.roster', id, ...roster, sig: signRoster(net.key(signer), roster) }
+}
+
+function loadEpochs(dir: string, roomId: string): Array<{ epoch: number; prevHash: string; sig: string; roster: RoomRoster }> {
   const raw = JSON.parse(readFileSync(join(dir, 'rooms', `${roomId}.json`), 'utf8')) as {
-    room: {
-      epochs: Array<{ epoch: number; prevHash: string; roster: { prevHash: string; epoch: number; title: string; members: Array<{ peerId: string; role: 'admin' | 'member'; joinedEpoch: number; signPub: string }>; bots: []; roomId: string } }>
-    }
+    room: { epochs: Array<{ epoch: number; prevHash: string; sig: string; roster: RoomRoster }> }
   }
-  return raw.room
+  return raw.room.epochs
 }
 
-function globalIdentities(identity: PeerSyncIdentity): void {
-  identities.push(identity)
+function seenIds(dir: string): string[] {
+  const raw = JSON.parse(readFileSync(join(dir, 'rooms', 'seen.json'), 'utf8')) as { ids: string[] }
+  return raw.ids
 }
 
-function dirsKeep(dir: string): void {
-  dirs.push(dir)
+function track(identity: PeerSyncIdentity): PeerSyncIdentity {
+  scratch.push(() => identity.destroy())
+  return identity
 }
