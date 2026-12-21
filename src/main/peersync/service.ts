@@ -405,7 +405,7 @@ export class PeerSyncService {
       sendBinary(ws, built.message)
       const reply = await frames.next(HANDSHAKE_TIMEOUT_MS)
       const open = finishPairingInitiator(built.session, reply, { responderStatic, responderSignPub })
-      frames.close()
+      const trailing = frames.drain()
       if (!this.stillRunning(generation)) {
         open.send.destroy()
         open.recv.destroy()
@@ -418,7 +418,7 @@ export class PeerSyncService {
         if (!isPeerSyncError(error, 'peer-exists')) throw error
       }
       this.remember(open)
-      this.adopt(ws, open, true, generation)
+      this.adopt(ws, open, true, generation, trailing)
     } catch (error) {
       frames.close()
       ws.close()
@@ -472,15 +472,15 @@ export class PeerSyncService {
               remoteSignPub: signPub,
               remotePeerId: peerId
             })
-            this.remember(open)
-            frames.close()
+            const trailing = frames.drain()
             if (!this.stillRunning(generation)) {
               open.send.destroy()
               open.recv.destroy()
               terminateQuietly(ws)
               throw new PeerSyncError('dial', 'Dial aborted')
             }
-            this.adopt(ws, open, true, generation)
+            this.remember(open)
+            this.adopt(ws, open, true, generation, trailing)
             return
           } catch (error) {
             frames.close()
@@ -540,9 +540,8 @@ export class PeerSyncService {
       const headerBytes = await frames.next(HANDSHAKE_TIMEOUT_MS)
       const header = decodeHeader(headerBytes)
       const msg1 = await frames.next(HANDSHAKE_TIMEOUT_MS)
-      if (header === 'pair') await this.acceptPairing(ws, msg1)
-      else await this.acceptReconnect(ws, msg1)
-      frames.close()
+      if (header === 'pair') await this.acceptPairing(ws, msg1, frames)
+      else await this.acceptReconnect(ws, msg1, frames)
     } catch {
       frames.close()
       if (ws.readyState === WebSocket.OPEN) ws.close()
@@ -551,9 +550,10 @@ export class PeerSyncService {
     }
   }
 
-  private async acceptPairing(ws: WebSocket, msg1: Uint8Array): Promise<void> {
+  private async acceptPairing(ws: WebSocket, msg1: Uint8Array, frames: FrameQueue): Promise<void> {
     const invite = this.invite
     if (!invite || invite.expiresAt <= this.now()) {
+      frames.close()
       ws.close()
       return
     }
@@ -607,10 +607,10 @@ export class PeerSyncService {
     this.dropInvite()
     sendBinary(ws, finished.reply)
     this.remember(finished.session)
-    this.adopt(ws, finished.session, false)
+    this.adopt(ws, finished.session, false, this.generation, frames.drain())
   }
 
-  private async acceptReconnect(ws: WebSocket, msg1: Uint8Array): Promise<void> {
+  private async acceptReconnect(ws: WebSocket, msg1: Uint8Array, frames: FrameQueue): Promise<void> {
     const localStatic = this.options.identity.toStaticKey()
     let rejected: unknown
     try {
@@ -640,7 +640,7 @@ export class PeerSyncService {
         })
         sendBinary(ws, finished.reply)
         this.remember(finished.open)
-        this.adopt(ws, finished.open, false)
+        this.adopt(ws, finished.open, false, this.generation, frames.drain())
         return
       } catch (error) {
         rejected = error
@@ -657,8 +657,14 @@ export class PeerSyncService {
     this.files.setSas(open.peerId, open.sas)
   }
 
-  private adopt(ws: WebSocket, open: OpenSession, localInitiated: boolean, generation = this.generation): void {
-    if (!this.running || generation !== this.generation) {
+  private adopt(
+    ws: WebSocket,
+    open: OpenSession,
+    localInitiated: boolean,
+    generation = this.generation,
+    trailingFrames: readonly Uint8Array[] = []
+  ): void {
+    if (!this.running || generation !== this.generation || ws.readyState !== WebSocket.OPEN) {
       open.send.destroy()
       open.recv.destroy()
       terminateQuietly(ws)
@@ -690,11 +696,19 @@ export class PeerSyncService {
       if (this.links.get(open.peerId)?.ws === ws) this.links.delete(open.peerId)
       this.publish()
     })
+    for (const frame of trailingFrames) {
+      if (this.links.get(open.peerId) !== link || ws.readyState !== WebSocket.OPEN) break
+      this.onMessage(link, frame, true)
+    }
+    if (this.links.get(open.peerId) !== link || ws.readyState !== WebSocket.OPEN) {
+      this.publish()
+      return
+    }
     this.flush(open.peerId)
     this.publish()
   }
 
-  private onMessage(link: Link, data: RawData, isBinary: boolean): void {
+  private onMessage(link: Link, data: RawData | Uint8Array, isBinary: boolean): void {
     if (!isBinary) {
       this.dropLink(link.peerId, link.ws)
       return
@@ -953,7 +967,7 @@ function sendBinary(ws: WebSocket, bytes: Uint8Array): void {
 }
 
 /** Buffers frames from the moment it is attached, including ones delivered synchronously. */
-class FrameQueue {
+export class FrameQueue {
   private readonly pending: Uint8Array[] = []
   private readonly waiters: Array<{
     deliver: (bytes: Uint8Array) => void
@@ -1006,6 +1020,19 @@ class FrameQueue {
   }
 
   close(): void {
+    this.detach()
+  }
+
+  /** Detach the socket and return every frame still buffered, oldest first. */
+  drain(): Uint8Array[] {
+    this.detach()
+    const frames = this.pending.splice(0)
+    const ended = new PeerSyncError('handshake', 'Handshake ended')
+    for (const waiter of this.waiters.splice(0)) waiter.reject(ended)
+    return frames
+  }
+
+  private detach(): void {
     this.ws.off('message', this.onMessage)
     this.ws.off('close', this.onClose)
     this.ws.off('error', this.onError)
@@ -1108,9 +1135,10 @@ function remoteAddress(address: string | undefined): string {
   return address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
 }
 
-function toBytes(data: RawData): Uint8Array {
+function toBytes(data: RawData | Uint8Array): Uint8Array {
   if (Buffer.isBuffer(data)) return new Uint8Array(data)
   if (data instanceof ArrayBuffer) return new Uint8Array(data)
+  if (data instanceof Uint8Array) return new Uint8Array(data)
   const chunks = data as Buffer[]
   return new Uint8Array(Buffer.concat(chunks))
 }

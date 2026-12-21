@@ -7,11 +7,19 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { afterEach, describe, expect, it } from 'vitest'
 import { decodeFrame, decodeHeader, encodeFrame } from './envelope'
 import { PeerFiles } from './files'
+import {
+  beginReconnectResponder,
+  buildReconnectMsg1,
+  finishReconnectInitiator,
+  finishReconnectResponder,
+  openFrame,
+  sealFrame
+} from './handshake'
 import { PeerSyncIdentity, type IdentitySecretBox } from './identity'
 import { createInvite } from './invite'
 import { OUTBOX_PER_PEER } from './limits'
 import { HandshakeAdmission } from './strike'
-import { openSocket, PeerSyncService } from './service'
+import { FrameQueue, openSocket, PeerSyncService } from './service'
 
 const dirs: string[] = []
 const running: PeerSyncService[] = []
@@ -480,6 +488,64 @@ describe('round-two review', () => {
     files.discardUnflushed()
   })
 
+  it('delivers the responder outbox DM when msg2 and nonce 0 share one read', async () => {
+    for (let iteration = 0; iteration < 8; iteration += 1) await deliverQueuedReconnect()
+  }, 20_000)
+
+  it('drains a DM coalesced with msg2 and decrypts it at nonce 0', async () => {
+    const initiatorDir = mkdtempSync(join(tmpdir(), 'peersync-init-'))
+    const responderDir = mkdtempSync(join(tmpdir(), 'peersync-resp-'))
+    dirs.push(initiatorDir, responderDir)
+    const initiator = PeerSyncIdentity.open(initiatorDir, box())
+    const responder = PeerSyncIdentity.open(responderDir, box())
+    const built = buildReconnectMsg1({
+      identity: initiator,
+      remoteStatic: responder.publicKey(),
+      remotePeerId: responder.peerId,
+      localEndpoints: ['a.local:1']
+    })
+    const opened = beginReconnectResponder(built.message, {
+      identity: responder,
+      expectedRemoteStatic: initiator.publicKey(),
+      remotePeerId: initiator.peerId
+    })
+    const finished = finishReconnectResponder(opened.session, opened.body, {
+      identity: responder,
+      localEndpoints: ['b.local:1']
+    })
+    const dm = sealFrame(finished.open.send, encodeFrame({
+      v: 1,
+      type: 'dm',
+      id: 'noncezero',
+      from: responder.peerId,
+      body: 'nonce-zero'
+    }))
+    const socket = new FakeSocket()
+    const frames = new FrameQueue(socket as unknown as WebSocket)
+    const waiting = frames.next(1000)
+    socket.emit('message', Buffer.from(finished.reply), true)
+    socket.emit('message', Buffer.from(dm), true)
+    const trailing = frames.drain()
+    socket.emit('message', Buffer.from([9]), true)
+    const reply = await waiting
+    expect(trailing).toHaveLength(1)
+    expect(socket.listenerCount('message')).toBe(0)
+    const open = finishReconnectInitiator(built.session, reply, {
+      remoteStatic: responder.publicKey(),
+      remoteSignPub: responder.signingPublicKey(),
+      remotePeerId: responder.peerId
+    })
+    try {
+      expect(decodeFrame(openFrame(open.recv, trailing[0]!))).toMatchObject({ type: 'dm', body: 'nonce-zero' })
+      expect(open.recv.nonce).toBe(1)
+    } finally {
+      open.send.destroy()
+      open.recv.destroy()
+      finished.open.send.destroy()
+      finished.open.recv.destroy()
+    }
+  })
+
   it('still delivers pair.accept when the transport ceiling is the first frame', async () => {
     const alice = boot('a.local', 0, { transportNonce: { rehandshakeAt: 1 } })
     const bob = boot('b.local', 0, { transportNonce: { rehandshakeAt: 1 } })
@@ -489,6 +555,73 @@ describe('round-two review', () => {
     expect(bob.service.getState().peers.find((peer) => peer.peerId === aliceId)?.remoteAccepted).toBe(true)
   })
 })
+
+class FakeSocket {
+  private readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>()
+
+  on(event: string, listener: (...args: unknown[]) => void): void {
+    const set = this.listeners.get(event) ?? new Set()
+    set.add(listener)
+    this.listeners.set(event, set)
+  }
+
+  off(event: string, listener: (...args: unknown[]) => void): void {
+    this.listeners.get(event)?.delete(listener)
+  }
+
+  emit(event: string, ...args: unknown[]): void {
+    for (const listener of [...(this.listeners.get(event) ?? [])]) listener(...args)
+  }
+
+  listenerCount(event: string): number {
+    return this.listeners.get(event)?.size ?? 0
+  }
+
+  close(): void {}
+}
+
+async function deliverQueuedReconnect(): Promise<void> {
+  let blockLeft = false
+  let blockRight = false
+  const left = boot('a.local', 0, { bufferedAmount: () => (blockLeft ? 999999 : 0) })
+  const right = boot('b.local', 0, { bufferedAmount: () => (blockRight ? 999999 : 0) })
+  await pairAndAccept(left, right)
+  const sender = left.identity.peerId > right.identity.peerId ? left : right
+  const receiver = sender === left ? right : left
+  if (sender === left) blockLeft = true
+  else blockRight = true
+  const sent = sender.service.send(sender.service.getState().peers[0]!.peerId, 'queued across reconnect')
+  expect(receiver.service.getState().transcripts[sender.identity.peerId] ?? []).toEqual([])
+  const senderPort = sender.service.getState().port!
+  const receiverPort = receiver.service.getState().port!
+  const senderName = sender === left ? 'a.local' : 'b.local'
+  const receiverName = sender === left ? 'b.local' : 'a.local'
+  await sender.service.stop()
+  await receiver.service.stop()
+  const restart = (side: typeof sender, name: string, port: number) => new PeerSyncService({
+    directory: side.dir,
+    identity: side.identity,
+    bindHosts: ['127.0.0.1'],
+    advertiseHosts: [name],
+    port,
+    allowLoopback: true,
+    resolveHost: async (host) => (host.endsWith('.local') ? ['127.0.0.1'] : ['8.8.8.8'])
+  })
+  const senderAgain = restart(sender, senderName, senderPort)
+  const receiverAgain = restart(receiver, receiverName, receiverPort)
+  running.push(senderAgain, receiverAgain)
+  await startRetry(senderAgain)
+  await startRetry(receiverAgain)
+  await waitFor(() => (receiverAgain.getState().transcripts[sender.identity.peerId] ?? []).some((message) => message.id === sent.id))
+  await waitFor(() => {
+    const path = join(sender.dir, 'outbox.json')
+    if (!existsSync(path)) return true
+    const items = JSON.parse(readFileSync(path, 'utf8')).items as Array<{ id: string }>
+    return !items.some((item) => item.id === sent.id)
+  })
+  expect(senderAgain.getState().peers.some((peer) => peer.connected)).toBe(true)
+  expect(receiverAgain.getState().peers.some((peer) => peer.connected)).toBe(true)
+}
 
 async function pairAndAccept(
   alice: { service: PeerSyncService },
