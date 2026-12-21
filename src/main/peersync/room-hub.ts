@@ -334,11 +334,18 @@ export class RoomHub {
     const room = this.store.get(roster.roomId)
     if (!room) return this.join(linkPeerId, frame, roster)
     const current = currentEpoch(room)
+    if (room.conflict) {
+      if (roster.epoch === current.epoch && hashRoster(roster) === current.hash) return APPLIED
+      return PERMANENT
+    }
     if (roster.epoch < current.epoch) return PERMANENT
     if (roster.epoch === current.epoch) return this.equivocate(room, linkPeerId, frame, roster, current)
     if (roster.epoch > 1 && roster.prevHash === ZERO_PREV_HASH) return PERMANENT
     if (roster.epoch > current.epoch + 1) {
       if (room.left && this.reanchorOk(linkPeerId, roster, frame.sig)) return this.reanchor(room, frame, roster)
+      const admin = oneAdmin(current.roster)
+      if (!admin || linkPeerId !== admin.peerId) return PERMANENT
+      if (!verifyRosterSignature(admin.signPub, roster, frame.sig)) return PERMANENT
       return RETRY
     }
     return this.acceptNext(room, linkPeerId, frame, roster, current.roster)
@@ -443,6 +450,7 @@ export class RoomHub {
     frame: Extract<PeerFrame, { type: 'room.roster' }>,
     roster: RoomRoster
   ): RoomIngest {
+    if (room.conflict) return PERMANENT
     const admin = oneAdmin(roster)!
     const self = roster.members.find((member) => member.peerId === this.io.selfId)!
     room.epochs.push(sealEpoch(roster, frame.sig, admin.peerId, admin.signPub))
@@ -514,7 +522,7 @@ export class RoomHub {
   private ingestLeave(linkPeerId: string, frame: Extract<PeerFrame, { type: 'room.leave' }>): RoomIngest {
     if (frame.from !== linkPeerId) return PERMANENT
     const room = this.store.get(frame.roomId)
-    if (!room || room.left) return PERMANENT
+    if (!room || room.left || room.conflict) return PERMANENT
     const current = currentEpoch(room)
     if (frame.epoch !== current.epoch) return PERMANENT
     const author = current.roster.members.find((member) => member.peerId === frame.from)

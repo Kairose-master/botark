@@ -12,6 +12,7 @@ import {
   ROOM_PARTICIPANT_CAP,
   ZERO_PREV_HASH,
   hashRoster,
+  signRoomLeave,
   signRoomMessage,
   signRoster,
   verifyRoomMessage,
@@ -428,11 +429,70 @@ describe('PR 3a room gates', () => {
     expect(net.hub('bob').ingest(net.id('alice'), rosterFrame(net, 'alice', forged, 'zerohash1')).disposition).toBe('permanent')
     expect(net.hub('bob').snapshot().rooms[0]?.epoch).toBe(current.epoch)
   })
+
+  it('does not advance a quarantined room when a member leaves', () => {
+    const net = network(['alice', 'bob'])
+    net.link('alice', 'bob')
+    net.grant('alice', net.identity('alice'))
+    const roomId = net.hub('alice').create('Ops')
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.pump()
+    const kept = loadEpochs(net.dir('alice'), roomId).at(-1)!
+    const rival: RoomRoster = { ...kept.roster, title: 'Split' }
+    expect(net.hub('alice').ingest(net.id('alice'), rosterFrame(net, 'alice', rival, 'adminconf')).disposition).toBe('applied')
+    const epoch = net.hub('alice').snapshot().rooms[0]!.epoch
+    const leave = { roomId, epoch, from: net.id('bob'), id: 'leaveconf' }
+    const frame: PeerFrame = { v: 1, type: 'room.leave', ...leave, sig: signRoomLeave(net.key('bob'), leave) }
+    expect(net.hub('alice').ingest(net.id('bob'), frame).disposition).toBe('permanent')
+    expect(net.hub('alice').snapshot().rooms[0]?.epoch).toBe(epoch)
+    expect(net.hub('alice').snapshot().rooms[0]?.members.some((member) => member.peerId === net.id('bob'))).toBe(true)
+  })
+
+  it('does not reanchor a quarantined room that was left', () => {
+    const net = network(['alice', 'bob'])
+    net.link('alice', 'bob')
+    const roomId = net.hub('alice').create('Ops')
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.pump()
+    net.hub('bob').leave(roomId)
+    const kept = loadEpochs(net.dir('bob'), roomId).at(-1)!
+    const rival: RoomRoster = { ...kept.roster, title: 'Split' }
+    expect(net.hub('bob').ingest(net.id('alice'), rosterFrame(net, 'alice', rival, 'leftconf')).disposition).toBe('applied')
+    const invite: RoomRoster = {
+      ...kept.roster,
+      title: 'Back',
+      epoch: kept.epoch + 3,
+      prevHash: hashRoster(kept.roster),
+      members: kept.roster.members.map((member) => member.peerId === net.id('bob')
+        ? { ...member, joinedEpoch: kept.epoch + 3 }
+        : member)
+    }
+    expect(net.hub('bob').ingest(net.id('alice'), rosterFrame(net, 'alice', invite, 'reanchor1')).disposition).toBe('permanent')
+    const bob = net.hub('bob').snapshot().rooms[0]!
+    expect(bob.left).toBe(true)
+    expect(bob.epoch).toBe(kept.epoch)
+    expect(bob.conflict?.epoch).toBe(kept.epoch)
+  })
+
+  it('retries only an admin-signed gap roster', () => {
+    const net = network(['alice', 'bob'])
+    net.link('alice', 'bob')
+    const roomId = net.hub('alice').create('Ops')
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.pump()
+    const kept = loadEpochs(net.dir('bob'), roomId).at(-1)!
+    const gap: RoomRoster = { ...kept.roster, epoch: kept.epoch + 2, prevHash: hashRoster(kept.roster), title: 'Gap' }
+    expect(net.hub('bob').ingest(net.id('alice'), rosterFrame(net, 'alice', gap, 'validgap1')).disposition).toBe('retry')
+    expect(net.hub('bob').ingest(net.id('bob'), rosterFrame(net, 'bob', gap, 'forgedgap')).disposition).toBe('permanent')
+    expect(net.hub('bob').snapshot().rooms[0]?.epoch).toBe(kept.epoch)
+    expect(net.hub('bob').snapshot().rooms[0]?.title).toBe(kept.roster.title)
+  })
 })
 
 interface Net {
   hub: (name: string) => RoomHub
   id: (name: string) => string
+  identity: (name: string) => PeerSyncIdentity
   dir: (name: string) => string
   key: (name: string) => KeyObject
   signPub: (name: string) => string
@@ -500,6 +560,7 @@ function network(names: string[]): Net {
   return {
     hub: (name) => hubs.get(name)!,
     id: (name) => identities.get(name)!.peerId,
+    identity: (name) => identities.get(name)!,
     dir: (name) => dirs.get(name)!,
     key: (name) => identities.get(name)!.signingKeyObject(),
     signPub: (name) => pubs.get(identities.get(name)!.peerId)!,

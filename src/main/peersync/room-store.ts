@@ -396,8 +396,12 @@ function parseConflict(raw: unknown): StoredConflict | null {
 function assertRoom(room: StoredRoom): void {
   if (room.messages.length > MESSAGE_MAX) room.messages.splice(0, room.messages.length - MESSAGE_MAX)
   const epochs = [...room.epochs].sort((a, b) => a.epoch - b.epoch)
-  if (epochs.some((epoch, index) => epochs.findIndex((item) => item.epoch === epoch.epoch) !== index)) {
-    throw new PeerSyncError('store-corrupt', 'PeerSync room epoch is duplicated')
+  const seenEpochs = new Set<number>()
+  for (const epoch of epochs) {
+    if (seenEpochs.has(epoch.epoch)) {
+      throw new PeerSyncError('store-corrupt', 'PeerSync room epoch is duplicated')
+    }
+    seenEpochs.add(epoch.epoch)
   }
   room.epochs = epochs
 }
