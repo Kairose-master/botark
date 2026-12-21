@@ -30,7 +30,9 @@ function idleState(): PeerSyncStateView {
     inviteToken: null,
     inviteExpiresAt: null,
     peers: [],
-    transcripts: {}
+    transcripts: {},
+    rooms: [],
+    roomTranscripts: {}
   }
 }
 
@@ -143,6 +145,53 @@ export function registerPeerSyncIpc(): void {
     if (typeof peerId !== 'string') throw new TypeError('peerId must be a string')
     if (typeof body !== 'string') throw new TypeError('body must be a string')
     return (await openService()).send(peerId, body)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.createRoom, async (event, title: unknown) => {
+    assertPeerSyncDesktopWindow(event)
+    if (typeof title !== 'string') throw new TypeError('title must be a string')
+    return (await openService()).createRoom(title)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.addRoomMember, async (event, roomId: unknown, peerId: unknown) => {
+    assertPeerSyncDesktopWindow(event)
+    if (typeof roomId !== 'string') throw new TypeError('roomId must be a string')
+    if (typeof peerId !== 'string') throw new TypeError('peerId must be a string')
+    return (await openService()).addRoomMember(roomId, peerId)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.renameRoom, async (event, roomId: unknown, title: unknown) => {
+    assertPeerSyncDesktopWindow(event)
+    if (typeof roomId !== 'string') throw new TypeError('roomId must be a string')
+    if (typeof title !== 'string') throw new TypeError('title must be a string')
+    return (await openService()).renameRoom(roomId, title)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.leaveRoom, async (event, roomId: unknown) => {
+    assertPeerSyncDesktopWindow(event)
+    if (typeof roomId !== 'string') throw new TypeError('roomId must be a string')
+    return (await openService()).leaveRoom(roomId)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.sendRoom, async (event, roomId: unknown, body: unknown) => {
+    assertPeerSyncDesktopWindow(event)
+    if (typeof roomId !== 'string') throw new TypeError('roomId must be a string')
+    if (typeof body !== 'string') throw new TypeError('body must be a string')
+    return (await openService()).sendRoom(roomId, body)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.setRoomMuted, async (event, roomId: unknown, muted: unknown) => {
+    assertPeerSyncDesktopWindow(event)
+    if (typeof roomId !== 'string') throw new TypeError('roomId must be a string')
+    if (typeof muted !== 'boolean') throw new TypeError('muted must be a boolean')
+    return (await openService()).setRoomMuted(roomId, muted)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.setRoomArchived, async (event, roomId: unknown, archived: unknown) => {
+    assertPeerSyncDesktopWindow(event)
+    if (typeof roomId !== 'string') throw new TypeError('roomId must be a string')
+    if (typeof archived !== 'boolean') throw new TypeError('archived must be a boolean')
+    return (await openService()).setRoomArchived(roomId, archived)
   })
 }
 

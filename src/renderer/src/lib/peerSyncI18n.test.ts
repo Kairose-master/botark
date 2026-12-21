@@ -35,7 +35,32 @@ const PEER_STRINGS = [
   'Send',
   'Start',
   'Stop',
-  'Close'
+  'Close',
+  'Group rooms',
+  'New room',
+  'No group rooms yet',
+  'Create room',
+  'Room title',
+  'Room members',
+  'Add member',
+  'Select a paired desktop',
+  'Rename room',
+  'Leave room',
+  'Mute room',
+  'Unmute room',
+  'Archive room',
+  'Unarchive room',
+  'Roster conflict',
+  'Two different rosters were signed for this epoch. The first roster is kept.',
+  'Human messages only',
+  'Archived',
+  'Muted',
+  'You left this room',
+  'Admin',
+  'Room member',
+  'The room admin was revoked',
+  'This room is no longer available',
+  'Bots'
 ]
 
 describe('PeerSync copy', () => {

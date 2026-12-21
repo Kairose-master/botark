@@ -31,7 +31,8 @@ import {
 import { discoverPeerSyncHosts } from './hosts'
 import { PeerSyncIdentity } from './identity'
 import { createInvite, decodeInvite } from './invite'
-import { inviteIdFromNonce, decodeBase64Url, safeEqualBytes } from './keys'
+import { inviteIdFromNonce, bytesToBase64Url, decodeBase64Url, safeEqualBytes } from './keys'
+import { RoomHub } from './room-hub'
 import {
   CONNECT_TIMEOUT_MS,
   HANDSHAKE_TIMEOUT_MS,
@@ -109,6 +110,7 @@ export class PeerSyncService {
   private readonly handshakes = new Set<WebSocket>()
   /** Inbound acks held until the transcript and seen.json flush. */
   private readonly pendingAcks: Array<{ peerId: string; id: string }> = []
+  private readonly rooms: RoomHub
   /** Serializes start and stop so an older stop cannot clear a newer listener. */
   private gate: Promise<unknown> = Promise.resolve()
   private generation = 0
@@ -136,6 +138,32 @@ export class PeerSyncService {
       flushDelayMs: options.flushDelayMs
     })
     this.admission = new HandshakeAdmission(this.now, IP_ATTEMPT_LIMIT, IP_ATTEMPT_WINDOW_MS, MAX_CONCURRENT_HANDSHAKES)
+    this.rooms = new RoomHub(options.directory, {
+      selfId: options.identity.peerId,
+      signPub: bytesToBase64Url(options.identity.signingPublicKey()),
+      signingKey: () => options.identity.signingKeyObject(),
+      now: this.now,
+      pinnedSignPub: (peerId) => {
+        const peer = this.store.getPeer(peerId)
+        if (!peer || peer.status === 'revoked') return null
+        return peer.signingPublicKey
+      },
+      isRevoked: (peerId) => this.store.getPeer(peerId)?.status === 'revoked',
+      isDeliverable: (peerId) => this.dmOpen(peerId),
+      supportsRooms: (peerId) => this.files.caps(peerId)?.includes('room.v1') === true,
+      label: (peerId) => {
+        const label = this.store.getPeer(peerId)?.label
+        return label ? label : null
+      },
+      enqueue: (peerId, frame) => {
+        if (!('id' in frame) || typeof frame.id !== 'string') {
+          throw new PeerSyncError('room-invalid', 'Room frame is missing an id')
+        }
+        const body = Buffer.from(encodeFrame(frame)).toString('utf8')
+        this.files.enqueue({ id: frame.id, peerId, body, createdAt: this.now(), channel: 'room' }, OUTBOX_PER_PEER)
+        this.flush(peerId)
+      }
+    })
   }
 
   getState(): PeerSyncStateView {
@@ -152,6 +180,7 @@ export class PeerSyncService {
         endpoints: peer.endpoints
       }
     })
+    const rooms = this.rooms.snapshot()
     return {
       running: this.running,
       disabledReason: null,
@@ -160,7 +189,9 @@ export class PeerSyncService {
       inviteToken: this.invite?.token ?? null,
       inviteExpiresAt: this.invite?.expiresAt ?? null,
       peers,
-      transcripts
+      transcripts,
+      rooms: rooms.rooms,
+      roomTranscripts: rooms.transcripts
     }
   }
 
@@ -339,7 +370,45 @@ export class PeerSyncService {
       }
       this.dropLink(peerId, link.ws)
     }
+    this.rooms.onPeerRevoked(peerId)
     return this.publish()
+  }
+
+  createRoom(title: string): { roomId: string } {
+    const roomId = this.rooms.create(title)
+    this.publish()
+    return { roomId }
+  }
+
+  addRoomMember(roomId: string, peerId: string): PeerSyncStateView {
+    this.rooms.addMember(roomId, peerId)
+    return this.publish()
+  }
+
+  renameRoom(roomId: string, title: string): PeerSyncStateView {
+    this.rooms.rename(roomId, title)
+    return this.publish()
+  }
+
+  leaveRoom(roomId: string): PeerSyncStateView {
+    this.rooms.leave(roomId)
+    return this.publish()
+  }
+
+  setRoomMuted(roomId: string, muted: boolean): PeerSyncStateView {
+    this.rooms.setMuted(roomId, muted)
+    return this.publish()
+  }
+
+  setRoomArchived(roomId: string, archived: boolean): PeerSyncStateView {
+    this.rooms.setArchived(roomId, archived)
+    return this.publish()
+  }
+
+  sendRoom(roomId: string, body: string): { id: string } {
+    const id = this.rooms.send(roomId, body)
+    this.publish()
+    return { id }
   }
 
   send(peerId: string, body: string): { id: string } {
@@ -691,6 +760,7 @@ export class PeerSyncService {
       this.dropLink(open.peerId, existing.ws)
     }
     this.links.set(open.peerId, link)
+    this.files.setCaps(open.peerId, open.caps)
     ws.on('message', (data, isBinary) => this.onMessage(link, data, isBinary))
     ws.on('close', () => {
       if (this.links.get(open.peerId)?.ws === ws) this.links.delete(open.peerId)
@@ -751,10 +821,17 @@ export class PeerSyncService {
       if (current && current.status !== 'revoked') this.store.revokePeer(link.peerId, this.now())
       this.forgetPeerQueue(link.peerId)
       this.dropLink(link.peerId, link.ws)
+      this.rooms.onPeerRevoked(link.peerId)
       this.publish()
       return
     }
     if (frame.type === 'error') return
+    if (frame.type === 'room.msg' || frame.type === 'room.roster' || frame.type === 'room.leave') {
+      const outcome = this.rooms.ingest(link.peerId, frame)
+      if (outcome.ack) this.sendAck(link, frame.id)
+      this.publish()
+      return
+    }
     if (frame.from !== link.peerId) return
     if (!this.dmOpen(link.peerId)) return
     const inserted = this.files.appendTranscript(link.peerId, {
@@ -813,6 +890,30 @@ export class PeerSyncService {
     }
     const next = this.files.nextOutbox(peerId)
     if (!next) return
+    if (next.channel === 'room') {
+      const caps = this.files.caps(peerId)
+      if (!caps) {
+        this.scheduleRetry(peerId, next.id)
+        return
+      }
+      if (!caps.includes('room.v1')) {
+        this.files.acknowledge(peerId, next.id)
+        this.pump(peerId)
+        return
+      }
+      let roomFrame: PeerFrame
+      try {
+        roomFrame = decodeFrame(Buffer.from(next.body, 'utf8'))
+      } catch {
+        this.files.acknowledge(peerId, next.id)
+        this.pump(peerId)
+        return
+      }
+      this.writeFrame(link, roomFrame)
+      this.files.markInflight(peerId, next.id)
+      this.scheduleRetry(peerId, next.id)
+      return
+    }
     this.writeFrame(link, { v: 1, type: 'dm', id: next.id, from: this.options.identity.peerId, body: next.body })
     this.files.markInflight(peerId, next.id)
     this.scheduleRetry(peerId, next.id)

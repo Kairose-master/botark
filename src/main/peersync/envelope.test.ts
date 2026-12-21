@@ -12,11 +12,16 @@ describe('peer envelopes', () => {
   })
 
   it('intersects hello capabilities and version ranges', () => {
-    expect(negotiateHello(LOCAL_HELLO, { caps: ['dm.v1', 'room.v1'], minVersion: 1, maxVersion: 1 })).toEqual({
+    expect(LOCAL_HELLO.caps).toEqual(['dm.v1', 'room.v1'])
+    expect(negotiateHello(LOCAL_HELLO, { caps: ['dm.v1'], minVersion: 1, maxVersion: 1 })).toEqual({
       caps: ['dm.v1'],
       version: 1
     })
-    expect(() => negotiateHello(LOCAL_HELLO, { caps: ['room.v1'], minVersion: 1, maxVersion: 1 })).toThrow(/capability/)
+    expect(negotiateHello(LOCAL_HELLO, { caps: ['dm.v1', 'room.v1', 'relay.v1'], minVersion: 1, maxVersion: 1 })).toEqual({
+      caps: ['dm.v1', 'room.v1'],
+      version: 1
+    })
+    expect(() => negotiateHello({ caps: ['dm.v1'], minVersion: 1, maxVersion: 1 }, { caps: ['room.v1'], minVersion: 1, maxVersion: 1 })).toThrow(/capability/)
     expect(() => negotiateHello(LOCAL_HELLO, { caps: ['dm.v1'], minVersion: 2, maxVersion: 3 })).toThrow(/capability/)
   })
 

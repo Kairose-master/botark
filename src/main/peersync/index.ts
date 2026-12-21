@@ -1,6 +1,6 @@
 /**
  * PeerSync: local identity, invite tokens, the paired-peer store, and direct
- * LAN/Tailscale human DMs. Group rooms and bot dispatch are later layers.
+ * LAN/Tailscale human DMs and signed group rooms. Bot dispatch is a later layer.
  */
 export { PeerSyncError, isPeerSyncError } from './errors'
 export type { PeerSyncErrorCode } from './errors'

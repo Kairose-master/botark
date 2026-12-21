@@ -75,6 +75,8 @@ export interface OpenSession {
   peerId: string
   /** Final Noise handshake hash. Both sides derive the same SAS from it. */
   handshakeHash: Uint8Array
+  /** Intersection of advertised capabilities. `room.v1` is absent for a PR 2b peer. */
+  caps: readonly string[]
 }
 
 export interface PairingOpen {
@@ -129,7 +131,7 @@ export function finishPairingResponder(
     throw new PeerSyncError('handshake', 'Handshake did not produce a remote static key')
   }
   assertX25519PublicKey(remoteStatic)
-  negotiateHello(LOCAL_HELLO, opened.body.hello)
+  const negotiated = negotiateHello(LOCAL_HELLO, opened.body.hello)
   const peerId = peerIdFromPublicKeys(remoteStatic, opened.body.signPub)
   const reply = opened.session.writeMessage2((hash) => encodeHandshakeBody({
     hello: LOCAL_HELLO,
@@ -150,7 +152,8 @@ export function finishPairingResponder(
       remoteSignPub: opened.body.signPub,
       remoteEndpoints: opened.body.endpoints,
       peerId,
-      handshakeHash
+      handshakeHash,
+      caps: negotiated.caps
     }
   }
 }
@@ -170,7 +173,7 @@ export function finishPairingInitiator(
     if (!verifyHandshakeHash(body.signPub, read.handshakeHash, body.signature)) {
       throw new PeerSyncError('handshake', 'Handshake signature is invalid')
     }
-    negotiateHello(LOCAL_HELLO, body.hello)
+    const negotiated = negotiateHello(LOCAL_HELLO, body.hello)
     const handshakeHash = session.handshakeHash()
     const [send, recv] = session.split()
     const peerId = peerIdFromPublicKeys(options.responderStatic, options.responderSignPub)
@@ -183,7 +186,8 @@ export function finishPairingInitiator(
       remoteSignPub: new Uint8Array(options.responderSignPub),
       remoteEndpoints: body.endpoints,
       peerId,
-      handshakeHash
+      handshakeHash,
+      caps: negotiated.caps
     }
   } catch (error) {
     session.destroy()
@@ -268,6 +272,7 @@ export function finishReconnectResponder(
     signature: signHandshakeHash(options.identity.signingKeyObject(), hash),
     endpoints: [...options.localEndpoints]
   }))
+  const negotiated = negotiateHello(LOCAL_HELLO, body.hello)
   const handshakeHash = session.handshakeHash()
   const [send, recv] = session.split()
   const peerId = peerIdFromPublicKeys(remoteStatic, body.signPub)
@@ -282,7 +287,8 @@ export function finishReconnectResponder(
       remoteSignPub: body.signPub,
       remoteEndpoints: body.endpoints,
       peerId,
-      handshakeHash
+      handshakeHash,
+      caps: negotiated.caps
     }
   }
 }
@@ -325,7 +331,7 @@ export function finishReconnectInitiator(session: NoiseIKInitiator, message2: Ui
     if (!verifyHandshakeHash(body.signPub, read.handshakeHash, body.signature)) {
       throw new PeerSyncError('handshake', 'Handshake signature is invalid')
     }
-    negotiateHello(LOCAL_HELLO, body.hello)
+    const negotiated = negotiateHello(LOCAL_HELLO, body.hello)
     const handshakeHash = session.handshakeHash()
     const [send, recv] = session.split()
     session.destroy()
@@ -337,7 +343,8 @@ export function finishReconnectInitiator(session: NoiseIKInitiator, message2: Ui
       remoteSignPub: new Uint8Array(options.remoteSignPub),
       remoteEndpoints: body.endpoints,
       peerId: options.remotePeerId,
-      handshakeHash
+      handshakeHash,
+      caps: negotiated.caps
     }
   } catch (error) {
     session.destroy()

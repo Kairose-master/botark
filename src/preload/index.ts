@@ -337,6 +337,13 @@ const bridge: BotHubBridge = {
     decline: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.decline, peerId),
     revoke: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revoke, peerId),
     send: (peerId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.send, peerId, body),
+    createRoom: (title) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.createRoom, title),
+    addRoomMember: (roomId, peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.addRoomMember, roomId, peerId),
+    renameRoom: (roomId, title) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.renameRoom, roomId, title),
+    leaveRoom: (roomId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.leaveRoom, roomId),
+    sendRoom: (roomId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.sendRoom, roomId, body),
+    setRoomMuted: (roomId, muted) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRoomMuted, roomId, muted),
+    setRoomArchived: (roomId, archived) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRoomArchived, roomId, archived),
     onStateChanged: (listener) => {
       const handler = (_event: unknown, payload: PeerSyncStateView) => listener(payload)
       ipcRenderer.on(PEER_SYNC_CHANNELS.stateChanged, handler)

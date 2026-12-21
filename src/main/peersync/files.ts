@@ -14,11 +14,14 @@ export interface OutboxItem {
   peerId: string
   body: string
   createdAt: number
+  /** Present for a room frame. Absent on a human DM, which keeps the old file shape. */
+  channel?: 'room'
 }
 
 interface SessionNote {
   sas?: string
   remoteAccepted: boolean
+  caps?: string[]
 }
 
 const SEEN_PER_PEER = 4096
@@ -220,6 +223,19 @@ export class PeerFiles {
     return this.sessions[peerId]?.remoteAccepted === true
   }
 
+  /** Capabilities negotiated on the last handshake. Null until a session completes. */
+  setCaps(peerId: string, caps: readonly string[]): void {
+    const note = this.sessions[peerId] ?? { remoteAccepted: false }
+    note.caps = [...caps]
+    this.sessions[peerId] = note
+    this.persistSessions()
+  }
+
+  caps(peerId: string): readonly string[] | null {
+    const caps = this.sessions[peerId]?.caps
+    return caps ? [...caps] : null
+  }
+
   private inflightKey(peerId: string, id: string): string {
     return `${peerId}\0${id}`
   }
@@ -339,7 +355,17 @@ function readOutbox(path: string): OutboxItem[] {
     if (!isRecord(item) || typeof item.id !== 'string' || typeof item.peerId !== 'string' || typeof item.body !== 'string' || typeof item.createdAt !== 'number') {
       throw new PeerSyncError('store-corrupt', 'PeerSync outbox file is invalid')
     }
-    return { id: item.id, peerId: item.peerId, body: item.body, createdAt: item.createdAt }
+    const channel = item.channel === 'room' ? 'room' : undefined
+    if (item.channel !== undefined && channel === undefined) {
+      throw new PeerSyncError('store-corrupt', 'PeerSync outbox file is invalid')
+    }
+    return {
+      id: item.id,
+      peerId: item.peerId,
+      body: item.body,
+      createdAt: item.createdAt,
+      ...(channel ? { channel } : {})
+    }
   })
 }
 
@@ -354,9 +380,16 @@ function readSessions(path: string): Record<string, SessionNote> {
     if (!isRecord(note) || typeof note.remoteAccepted !== 'boolean') {
       throw new PeerSyncError('store-corrupt', 'PeerSync session file is invalid')
     }
+    const caps = Array.isArray(note.caps) && note.caps.every((cap) => typeof cap === 'string' && cap.length > 0 && cap.length <= 32)
+      ? [...note.caps]
+      : undefined
+    if (note.caps !== undefined && !caps) {
+      throw new PeerSyncError('store-corrupt', 'PeerSync session file is invalid')
+    }
     peers[peerId] = {
       remoteAccepted: note.remoteAccepted,
-      ...(typeof note.sas === 'string' ? { sas: note.sas } : {})
+      ...(typeof note.sas === 'string' ? { sas: note.sas } : {}),
+      ...(caps ? { caps } : {})
     }
   }
   return peers

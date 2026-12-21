@@ -33,6 +33,11 @@ export type PeerSyncErrorCode =
   | 'unsupported'
   | 'rate-limited'
   | 'outbox-full'
+  | 'room-invalid'
+  | 'room-signature'
+  | 'room-full'
+  | 'room-forbidden'
+  | 'room-epoch'
 
 export class PeerSyncError extends Error {
   readonly code: PeerSyncErrorCode

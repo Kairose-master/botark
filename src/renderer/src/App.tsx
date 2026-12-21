@@ -5,6 +5,7 @@ import { ChatArea } from '@/components/chat/ChatArea'
 import { AppShell } from '@/components/layout/AppShell'
 import { hasSeenOnboarding } from '@/components/onboarding/onboardingState'
 import { PeerDmView } from '@/components/peers/PeerDmView'
+import { PeerRoomView } from '@/components/peers/PeerRoomView'
 import { PeerPairingDialog } from '@/components/peers/PeerPairingDialog'
 import { Sidebar } from '@/components/sidebar/Sidebar'
 import { usePeerSelection } from '@/services/peerSelection'
@@ -57,6 +58,8 @@ export default function App() {
   const paletteOpen = useBotStore((s) => s.paletteOpen)
   const selectedBotId = useBotStore((s) => s.selectedBotId)
   const selectedPeerId = usePeerSelection((s) => s.selectedPeerId)
+  const selectedPeerRoomId = usePeerSelection((s) => s.selectedRoomId)
+  const creatingPeerRoom = usePeerSelection((s) => s.creatingRoom)
   const pairingOpen = usePeerSelection((s) => s.pairingOpen)
   const activeRoom = useRooms((s) => s.rooms.find((r) => r.id === selectedBotId))
   const roomSelected = selectedBotId === 'room-create' || Boolean(activeRoom)
@@ -269,13 +272,13 @@ export default function App() {
           asideOpen={infoOpen}
           sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
           main={
-            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : canvasOpen ? 'canvas' : selectedPeerId ?? selectedBotId}>
+            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : canvasOpen ? 'canvas' : selectedPeerRoomId ?? selectedPeerId ?? selectedBotId}>
               <Suspense fallback={null}>
                 {settingsOpen ? <SettingsView /> : canvasOpen ? (
                   <ErrorBoundary surface={desktopCopy("工作台", "Workspace")} resetKey="canvas">
                     <WorkspaceCanvas />
                   </ErrorBoundary>
-                ) : selectedPeerId ? <PeerDmView key={selectedPeerId} peerId={selectedPeerId} /> : roomSelected && selectedBotId ? <RoomView key={selectedBotId} id={selectedBotId} /> : <ChatArea />}
+                ) : creatingPeerRoom ? <PeerRoomView /> : selectedPeerRoomId ? <PeerRoomView key={selectedPeerRoomId} roomId={selectedPeerRoomId} /> : selectedPeerId ? <PeerDmView key={selectedPeerId} peerId={selectedPeerId} /> : roomSelected && selectedBotId ? <RoomView key={selectedBotId} id={selectedBotId} /> : <ChatArea />}
               </Suspense>
             </ErrorBoundary>
           }
