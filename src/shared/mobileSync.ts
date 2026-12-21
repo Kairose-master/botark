@@ -121,6 +121,21 @@ export interface MobileSyncedRoomTaskCounts {
   total: number
 }
 
+/**
+ * Optional bounded per-room local memory mirrored into workspace snapshots so
+ * companion clients retain earlier decisions and artifact references beyond
+ * the 60-message mobile transcript tail. Legacy clients ignore unknown keys.
+ */
+export interface MobileSyncedRoomMemory {
+  coveredCount: number
+  foldedCount: number
+  decisions: string[]
+  artifacts: string[]
+  digest: string[]
+  notes?: string
+  updatedAtMs: number
+}
+
 export interface MobileSyncedRoom {
   id: string
   title: string
@@ -139,6 +154,7 @@ export interface MobileSyncedRoom {
   tasks: MobileSyncedRoomTask[]
   messages: MobileSyncedRoomMessage[]
   liveReply?: MobileSyncedRoomMessage
+  memory?: MobileSyncedRoomMemory
   updatedAtMs: number
 }
 
@@ -472,7 +488,7 @@ export function stripDecisionsFromMobileSnapshotPatch(
   }
 }
 
-const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply'] as const
+const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory'] as const
 const ROOM_PATCH_KEYS = [
   'title',
   'pinned',
@@ -490,6 +506,7 @@ const ROOM_PATCH_KEYS = [
   'tasks',
   'messages',
   'liveReply',
+  'memory',
   'updatedAtMs'
 ] as const
 

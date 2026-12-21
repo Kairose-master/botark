@@ -2,6 +2,7 @@ import { getEventBot } from './sessionEvents'
 import { adapterRegistry } from "@adapters/registry"
 import type { AdapterEvent, IncomingMessage, PlatformId } from "@adapters/types"
 import { useBotStore } from "@/store/botStore"
+import { usePeerSelection } from "@/services/peerSelection"
 import { HISTORY_POLL_INTERVAL_MS, historyRefreshCoordinator, type HistoryRefreshReason } from "@/store/historyRefresh"
 import { replyWatchdog as watchdog } from "@/store/replyWatchdog"
 import { appendSpontaneousBotMessage } from "@/rooms/roomStore"
@@ -51,6 +52,7 @@ function isDocumentVisible(): boolean {
 
 function refreshOpenBot(reason: HistoryRefreshReason): void {
   const store = useBotStore.getState()
+  if (usePeerSelection.getState().selectedPeerId) return
   if (!store.selectedBotId || store.settingsOpen || store.canvasOpen || store.webSessionOpen) return
   const bot = store.bots.find((b) => b.id === store.selectedBotId)
   if (!bot) return

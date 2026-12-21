@@ -3,6 +3,8 @@ import type { HermesApprovalView } from '@shared/ipc'
 import {
   applyMobileSnapshotPatch,
   diffMobileSnapshots,
+  stripDecisionsFromMobileSnapshot,
+  stripOrcaFromMobileSnapshot,
   type MobilePlatformId,
   type MobileSyncedAccount,
   type MobileSyncedRoom,
@@ -11,7 +13,8 @@ import {
   type MobileWorkspaceSnapshotPatch
 } from '@shared/mobileSync'
 import type { CollabRoom } from '@/rooms/model'
-import { useRooms } from '@/rooms/roomStore'
+import { advanceRoomMemory } from '@/rooms/roomMemory'
+import { clearRoomTranscript, updateRoomMemoryNotes, useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { deriveRoomTasks } from '@/workspace/roomTasks'
@@ -139,6 +142,17 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
       tasks: taskSnapshot.tasks.slice(-40),
       messages: room.messages.slice(-60).map(mapRoomMsg),
       ...(liveReply ? { liveReply: mapRoomMsg(liveReply) } : {}),
+      ...(room.memory ? {
+        memory: {
+          coveredCount: room.memory.coveredCount,
+          foldedCount: room.memory.foldedCount,
+          decisions: room.memory.decisions.map((d) => `[${d.author}] ${d.text}`),
+          artifacts: room.memory.artifacts.map((a) => a.ref),
+          digest: room.memory.digest.map((d) => `#${d.index} ${d.author}: ${d.text}`),
+          ...(room.memory.notes ? { notes: room.memory.notes } : {}),
+          updatedAtMs: room.memory.updatedAt
+        }
+      } : {}),
       updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
     }
   })
@@ -390,5 +404,67 @@ describe('createMobileSnapshotBuilder', () => {
     const members = snapshot.rooms?.[0]?.members ?? []
     expect(members.find((member) => member.botId === 'bot_orca')?.platformId).toBe('orca')
     expect(members.find((member) => member.botId === 'bot_gem')?.platformId).toBeUndefined()
+  })
+
+  it('syncs bounded per-room memory across snapshot patches, legacy strips, and transcript resets', () => {
+    const build = createMobileSnapshotBuilder()
+    const initial = build(undefined, {})
+    expect(initial.rooms?.[0]?.memory).toBeUndefined()
+
+    useRooms.setState((s) => ({
+      rooms: s.rooms.map((r) => r.id === 'room_0'
+        ? advanceRoomMemory({
+            ...r,
+            messages: [
+              ...r.messages,
+              { id: 'mem_1', author: 'Bot 0', authorBotId: 'bot_0', text: '[DECISION] Keep schema v1.\nArtifact: `docs/schema-v1.md`', createdAt: 50 }
+            ]
+          }, { now: 60 })
+        : r)
+    }))
+    updateRoomMemoryNotes('room_0', 'Preserve mobile compatibility')
+    const withMemory = build(undefined, {})
+    const syncedMemory = withMemory.rooms?.[0]?.memory
+    expect(syncedMemory).toMatchObject({
+      coveredCount: 4,
+      foldedCount: 4,
+      decisions: ['[Bot 0] Keep schema v1.'],
+      artifacts: ['docs/schema-v1.md'],
+      notes: 'Preserve mobile compatibility',
+      updatedAtMs: 1_760_000_000_000
+    })
+    expect(withMemory).toEqual(buildReferenceSnapshot({}))
+
+    const patch1 = diffMobileSnapshots(initial, withMemory, 'epoch', 1, 2)
+    expect(patch1?.rooms?.upsert[0]).toMatchObject({ id: 'room_0', memory: syncedMemory })
+    expect(applyMobileSnapshotPatch(initial, patch1!)).toEqual(withMemory)
+
+    // Legacy clients without orca/decisions capabilities keep valid room objects (and ignore unknown memory key).
+    const legacyStripped = stripDecisionsFromMobileSnapshot(stripOrcaFromMobileSnapshot(withMemory))
+    expect(legacyStripped.rooms?.[0]?.memory).toBe(syncedMemory)
+
+    // Streaming-only update reuses the exact mapped room object and memory reference.
+    useRooms.setState((s) => ({ speakers: { ...s.speakers, room_0: 'Bot 1' } }))
+    const streamed = build(undefined, {})
+    expect(streamed.rooms?.[0]?.memory).toBe(syncedMemory)
+    expect(streamed.rooms?.[1]).toBe(withMemory.rooms?.[1])
+
+    // Memory-only notes edits reuse derived tasks, members, and message tails instead of re-running deriveRoomTasks.
+    const beforeNotes = streamed.rooms?.[0]
+    updateRoomMemoryNotes('room_0', 'Updated pinned note only')
+    const afterNotes = build(undefined, {})
+    expect(afterNotes.rooms?.[0]?.members).toBe(beforeNotes?.members)
+    expect(afterNotes.rooms?.[0]?.tasks).toBe(beforeNotes?.tasks)
+    expect(afterNotes.rooms?.[0]?.messages).toBe(beforeNotes?.messages)
+    expect(afterNotes.rooms?.[0]?.memory?.notes).toBe('Updated pinned note only')
+
+    // Clearing the transcript removes memory; patch falls back to a full room upsert so phone state clears too.
+    clearRoomTranscript('room_0')
+    const cleared = build(undefined, {})
+    expect(cleared.rooms?.[0]?.memory).toBeUndefined()
+    expect(cleared).toEqual(buildReferenceSnapshot({}))
+    const patch2 = diffMobileSnapshots(afterNotes, cleared, 'epoch', 3, 4)
+    expect(patch2?.rooms?.upsert[0]).toMatchObject({ id: 'room_0', title: 'Room 0' })
+    expect(applyMobileSnapshotPatch(afterNotes, patch2!)).toEqual(cleared)
   })
 })

@@ -41,6 +41,7 @@ import {
   type MuseMainEvent,
   type UpdateStatusEvent
 } from '@shared/ipc'
+import { PEER_SYNC_CHANNELS, type PeerInbound, type PeerSyncStateView } from '@shared/peerSync'
 import {
   MOBILE_SYNC_CHANNELS,
   type MobileRelayCommand,
@@ -324,6 +325,27 @@ const bridge: BotHubBridge = {
       const handler = () => listener()
       ipcRenderer.on(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler)
       return () => { ipcRenderer.removeListener(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler) }
+    }
+  },
+  peerSync: {
+    getState: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.getState),
+    start: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.start),
+    stop: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.stop),
+    rotateInvite: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.rotateInvite),
+    pair: (token) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.pair, token),
+    accept: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.accept, peerId),
+    decline: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.decline, peerId),
+    revoke: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revoke, peerId),
+    send: (peerId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.send, peerId, body),
+    onStateChanged: (listener) => {
+      const handler = (_event: unknown, payload: PeerSyncStateView) => listener(payload)
+      ipcRenderer.on(PEER_SYNC_CHANNELS.stateChanged, handler)
+      return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.stateChanged, handler)
+    },
+    onInbound: (listener) => {
+      const handler = (_event: unknown, payload: PeerInbound) => listener(payload)
+      ipcRenderer.on(PEER_SYNC_CHANNELS.inbound, handler)
+      return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.inbound, handler)
     }
   },
   credentialVault: {

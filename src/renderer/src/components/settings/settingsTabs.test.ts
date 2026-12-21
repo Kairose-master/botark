@@ -21,6 +21,8 @@ describe('settings tab routing', () => {
     expect(isBotConnectionsTab('overview')).toBe(false)
     expect(isBotConnectionsTab('general')).toBe(false)
     expect(isBotConnectionsTab('dispatch-mcp')).toBe(false)
+    expect(isBotConnectionsTab('peer-sync')).toBe(false)
+    expect(isBotConnectionsTab('mobile-sync')).toBe(false)
     expect(isPlatformSettingsTab('bot-connections')).toBe(false)
     expect(platformSettingsEntryForTab('bot-connections')).toBeUndefined()
   })

@@ -26,6 +26,7 @@ import { deriveRoomTasks } from '@/workspace/roomTasks'
 import { roomRecipient, type CollabRoom } from './model'
 import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { collectOnlineBotIds, memberLiveStatusText } from './RoomGoalStrip'
+import { RoomMemorySection } from './RoomMemorySection'
 import { exportRoomMarkdownFile } from './roomExport'
 export { exportRoomMarkdownFile }
 import {
@@ -415,6 +416,8 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                   })}
                 </ul>
               </Section>
+
+              <RoomMemorySection room={room} />
 
               <Section title={desktopCopy("操作", "Actions")}>
                 <div className="flex items-center gap-1.5">

@@ -1,0 +1,1144 @@
+/**
+ * Direct LAN / Tailscale human DM.
+ * Noise_IKpsk2 carries the invite. Noise_IK with a pinned static key carries reconnects.
+ * DMs stay blocked until both owners Accept. A local revoke tombstone blocks reconnects.
+ */
+import { randomBytes } from 'node:crypto'
+import { createServer, type IncomingMessage, type Server as HttpServer } from 'node:http'
+import type { Duplex } from 'node:stream'
+import { WebSocket, WebSocketServer, type RawData } from 'ws'
+import type { CipherState, CipherStateOptions } from '../crypto/noise/index'
+import type { PeerInbound, PeerSyncStateView } from '@shared/peerSync'
+import { resolveDialTarget } from './dial'
+import { MOBILE_SYNC_PORT, assertDialableAddress } from './endpoints'
+import { decodeFrame, decodeHeader, encodeFrame, encodeUtf8, hasLoneSurrogate, type PeerFrame } from './envelope'
+import { PeerSyncError, isPeerSyncError } from './errors'
+import { PeerFiles } from './files'
+import { HandshakeAdmission, InviteStrikes } from './strike'
+import {
+  beginPairingResponder,
+  beginReconnectResponder,
+  buildPairingMsg1,
+  buildReconnectMsg1,
+  finishPairingInitiator,
+  finishPairingResponder,
+  finishReconnectInitiator,
+  finishReconnectResponder,
+  openFrame,
+  sealFrame,
+  type OpenSession
+} from './handshake'
+import { discoverPeerSyncHosts } from './hosts'
+import { PeerSyncIdentity } from './identity'
+import { createInvite, decodeInvite } from './invite'
+import { inviteIdFromNonce, decodeBase64Url, safeEqualBytes } from './keys'
+import {
+  CONNECT_TIMEOUT_MS,
+  HANDSHAKE_TIMEOUT_MS,
+  IP_ATTEMPT_LIMIT,
+  IP_ATTEMPT_WINDOW_MS,
+  MAX_CONCURRENT_HANDSHAKES,
+  OUTBOX_BUFFER_CAP,
+  OUTBOX_PER_PEER,
+  PEER_SYNC_MAX_PAYLOAD,
+  PEER_SYNC_PATH,
+  PEER_SYNC_PORT,
+  outboxMaySend
+} from './limits'
+import { PeerStore } from './peer-store'
+import { initiatedBySmaller, keepExistingSocket } from './tiebreak'
+
+export interface UpgradeObservation {
+  url: string
+  raw: string
+}
+
+export interface PeerSyncServiceOptions {
+  directory: string
+  identity: PeerSyncIdentity
+  store?: PeerStore
+  /** Addresses to bind. Production discovers LAN / Tailscale and never passes loopback. */
+  bindHosts?: readonly string[]
+  /** Hosts placed in invites. Defaults to the bound hosts, excluding loopback. */
+  advertiseHosts?: readonly string[]
+  port?: number
+  allowLoopback?: boolean
+  resolveHost?: (host: string) => Promise<readonly string[]>
+  now?: () => number
+  transportNonce?: CipherStateOptions
+  onState?: (state: PeerSyncStateView) => void
+  onInbound?: (message: PeerInbound) => void
+  /** Test hook. Production reads `socket.bufferedAmount`. */
+  bufferedAmount?: () => number
+  /** TCP and WebSocket handshake limit. Aborted by `stop()`. */
+  connectTimeoutMs?: number
+  /** Lets tests write an authenticated frame on an existing Noise link. */
+  allowTestFrames?: boolean
+  /** Debounce before an inbound DM is durable and acked. */
+  flushDelayMs?: number
+}
+
+interface ActiveInvite {
+  token: string
+  nonce: Uint8Array
+  inviteId: string
+  expiresAt: number
+  strikes: InviteStrikes
+}
+
+interface Link {
+  ws: WebSocket
+  send: CipherState
+  recv: CipherState
+  peerId: string
+  localInitiated: boolean
+  sas: string
+}
+
+export class PeerSyncService {
+  private readonly files: PeerFiles
+  private readonly store: PeerStore
+  private readonly now: () => number
+  private readonly admission: HandshakeAdmission
+  private readonly links = new Map<string, Link>()
+  private readonly pendingAccept = new Set<string>()
+  private readonly dialing = new Set<string>()
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+  private readonly backpressureTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Sockets still inside pairing or reconnect, inbound and outbound. */
+  private readonly handshakes = new Set<WebSocket>()
+  /** Inbound acks held until the transcript and seen.json flush. */
+  private readonly pendingAcks: Array<{ peerId: string; id: string }> = []
+  /** Serializes start and stop so an older stop cannot clear a newer listener. */
+  private gate: Promise<unknown> = Promise.resolve()
+  private generation = 0
+  private dialAbort = new AbortController()
+  private http: HttpServer[] = []
+  private wss: WebSocketServer | null = null
+  private invite: ActiveInvite | null = null
+  private running = false
+  private port: number | null = null
+  private hosts: string[] = []
+  /** Assigned before the server is constructed so the limit is in place before any byte is buffered. */
+  readonly maxPayload = PEER_SYNC_MAX_PAYLOAD
+  readonly upgradeLog: UpgradeObservation[] = []
+
+  /** In-flight handshake slots. A stopped listener reports zero. */
+  get handshakeSlots(): number {
+    return this.admission.inFlight
+  }
+
+  constructor(private readonly options: PeerSyncServiceOptions) {
+    this.now = options.now ?? Date.now
+    this.store = options.store ?? new PeerStore(options.directory, { now: this.now })
+    this.files = new PeerFiles(options.directory, {
+      onDurable: () => this.deliverPendingAcks(),
+      flushDelayMs: options.flushDelayMs
+    })
+    this.admission = new HandshakeAdmission(this.now, IP_ATTEMPT_LIMIT, IP_ATTEMPT_WINDOW_MS, MAX_CONCURRENT_HANDSHAKES)
+  }
+
+  getState(): PeerSyncStateView {
+    const transcripts: Record<string, ReturnType<PeerFiles['transcript']>> = {}
+    const peers = this.store.listPeers().map((peer) => {
+      transcripts[peer.peerId] = this.files.transcript(peer.peerId)
+      return {
+        peerId: peer.peerId,
+        label: peer.label,
+        status: peer.status,
+        sas: this.files.sas(peer.peerId),
+        remoteAccepted: this.files.remoteAccepted(peer.peerId),
+        connected: this.links.has(peer.peerId),
+        endpoints: peer.endpoints
+      }
+    })
+    return {
+      running: this.running,
+      disabledReason: null,
+      port: this.port,
+      hosts: [...this.hosts],
+      inviteToken: this.invite?.token ?? null,
+      inviteExpiresAt: this.invite?.expiresAt ?? null,
+      peers,
+      transcripts
+    }
+  }
+
+  async start(): Promise<PeerSyncStateView> {
+    return this.enqueue(() => this.openListener())
+  }
+
+  async stop(): Promise<PeerSyncStateView> {
+    return this.enqueue(() => this.shutdown())
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.gate.then(task, task)
+    this.gate = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  private async openListener(): Promise<PeerSyncStateView> {
+    if (this.running) return this.publish()
+    const generation = ++this.generation
+    const requested = this.options.port ?? PEER_SYNC_PORT
+    if (requested === MOBILE_SYNC_PORT) {
+      throw new PeerSyncError('dial', 'PeerSync cannot bind the mobile sync port')
+    }
+    const hosts = [...(this.options.bindHosts ?? discoverPeerSyncHosts())]
+    for (const host of hosts) assertDialableAddress(host, { allowLoopback: this.options.allowLoopback === true })
+    this.wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: this.maxPayload,
+      perMessageDeflate: false,
+      skipUTF8Validation: true
+    })
+    let port = requested
+    let assigned = false
+    try {
+      for (const host of hosts) {
+        const server = createServer((_req, res) => {
+          res.writeHead(404)
+          res.end()
+        })
+        server.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head))
+        this.http.push(server)
+        // Later hosts share the port the first bind actually received, including a second 127.0.0.1.
+        port = await listen(server, assigned ? port : requested, host)
+        assigned = true
+      }
+    } catch (error) {
+      await this.closeListeners()
+      if (this.generation === generation) {
+        this.running = false
+        this.port = null
+        this.hosts = []
+      }
+      throw error
+    }
+    if (this.generation !== generation) {
+      await this.closeListeners()
+      return this.getState()
+    }
+    this.port = hosts.length > 0 ? port : null
+    this.hosts = hosts
+    this.running = true
+    for (const peer of this.store.listPeers()) {
+      if (peer.status === 'revoked') continue
+      if (this.options.identity.peerId < peer.peerId) void this.dialPeer(peer.peerId).catch(() => undefined)
+    }
+    return this.publish()
+  }
+
+  private async shutdown(): Promise<PeerSyncStateView> {
+    const generation = ++this.generation
+    this.running = false
+    this.dialAbort.abort()
+    this.dialAbort = new AbortController()
+    this.admission.reset()
+    this.dropInvite()
+    for (const timer of this.timers) clearTimeout(timer)
+    this.timers.clear()
+    this.backpressureTimers.clear()
+    for (const ws of this.handshakes) terminateQuietly(ws)
+    this.handshakes.clear()
+    try {
+      // Links are still open, so a clean shutdown can ack what this flush just made durable.
+      this.files.flush()
+    } finally {
+      for (const link of this.links.values()) this.closeLink(link)
+      this.links.clear()
+      this.pendingAcks.length = 0
+      if (this.wss) {
+        for (const client of this.wss.clients) terminateQuietly(client)
+      }
+      await this.closeListeners()
+    }
+    if (this.generation !== generation) return this.getState()
+    this.port = null
+    this.hosts = []
+    return this.publish()
+  }
+
+  rotateInvite(): PeerSyncStateView {
+    this.assertRunning()
+    this.dropInvite()
+    const endpoints = this.endpointHints()
+    const created = createInvite({
+      staticPublicKey: this.options.identity.publicKey(),
+      signingPublicKey: this.options.identity.signingPublicKey(),
+      endpoints,
+      now: this.now()
+    })
+    this.invite = {
+      token: created.token,
+      nonce: created.invite.nonce,
+      inviteId: inviteIdFromNonce(created.invite.nonce),
+      expiresAt: created.invite.expiresAt,
+      strikes: new InviteStrikes()
+    }
+    return this.publish()
+  }
+
+  async pair(token: string): Promise<PeerSyncStateView> {
+    this.assertRunning()
+    const invite = decodeInvite(token, { now: this.now() })
+    const revoked = this.store.getPeer(invite.peerId)
+    if (revoked?.status === 'revoked') throw new PeerSyncError('peer-revoked', 'Refusing to dial a revoked peer')
+    if (invite.endpoints.length === 0) throw new PeerSyncError('dial', 'Invite has no dialable endpoint')
+    let last: unknown
+    for (const endpoint of invite.endpoints) {
+      try {
+        const target = await resolveDialTarget(endpoint, {
+          resolveHost: this.options.resolveHost,
+          allowLoopback: this.options.allowLoopback === true
+        })
+        this.assertCleanUrl(target.url, invite.nonce)
+        await this.dialPairing(target.url, invite.staticPublicKey, invite.signingPublicKey, invite.nonce, inviteIdFromNonce(invite.nonce), token)
+        return this.publish()
+      } catch (error) {
+        last = error
+      }
+    }
+    throw last instanceof Error ? last : new PeerSyncError('dial', 'Could not dial the invite')
+  }
+
+  accept(peerId: string): PeerSyncStateView {
+    const peer = this.store.getPeer(peerId)
+    if (!peer) throw new PeerSyncError('peer-not-found', 'Peer was not found')
+    const staticKey = decodeBase64Url(peer.staticPublicKey, 32)
+    const signPub = decodeBase64Url(peer.signingPublicKey, 32)
+    if (!staticKey || !signPub) throw new PeerSyncError('store-corrupt', 'Stored peer public key is not canonical')
+    this.store.markVerified(peerId, staticKey, signPub, this.now())
+    this.pendingAccept.add(peerId)
+    this.flush(peerId)
+    return this.publish()
+  }
+
+  decline(peerId: string): PeerSyncStateView {
+    const peer = this.store.getPeer(peerId)
+    if (!peer) throw new PeerSyncError('peer-not-found', 'Peer was not found')
+    if (peer.status === 'pending') this.store.removePeer(peerId)
+    this.forgetPeerQueue(peerId)
+    const link = this.links.get(peerId)
+    if (link) this.dropLink(peerId, link.ws)
+    return this.publish()
+  }
+
+  revoke(peerId: string): PeerSyncStateView {
+    const peer = this.store.getPeer(peerId)
+    if (!peer) throw new PeerSyncError('peer-not-found', 'Peer was not found')
+    this.store.revokePeer(peerId, this.now())
+    this.forgetPeerQueue(peerId)
+    const link = this.links.get(peerId)
+    if (link) {
+      try {
+        this.writeFrame(link, { v: 1, type: 'pair.revoke' })
+      } catch {
+        /* closing anyway */
+      }
+      this.dropLink(peerId, link.ws)
+    }
+    return this.publish()
+  }
+
+  send(peerId: string, body: string): { id: string } {
+    if (typeof body !== 'string' || body.length === 0 || body.length > 16000 || hasLoneSurrogate(body)) {
+      throw new PeerSyncError('handshake', 'DM body is invalid')
+    }
+    if (!this.dmOpen(peerId)) {
+      throw new PeerSyncError('dm-blocked', 'DMs stay blocked until both owners Accept')
+    }
+    const id = randomBytes(16).toString('base64url')
+    const at = this.now()
+    this.files.enqueue({ id, peerId, body, createdAt: at }, OUTBOX_PER_PEER)
+    this.files.appendTranscript(peerId, { id, from: this.options.identity.peerId, body, at, direction: 'out' })
+    this.flush(peerId)
+    this.publish()
+    return { id }
+  }
+
+  flush(peerId?: string): void {
+    const ids = peerId ? [peerId] : [...this.links.keys()]
+    for (const id of ids) {
+      this.clearBackpressure(id)
+      this.pump(id)
+    }
+  }
+
+  /** Encrypt a frame on the live Noise link. Tests use this to reproduce a peer's ack. */
+  sendTestFrame(peerId: string, frame: PeerFrame): void {
+    if (!this.options.allowTestFrames) throw new PeerSyncError('handshake', 'Test frames are disabled')
+    const link = this.links.get(peerId)
+    if (!link) throw new PeerSyncError('peer-not-found', 'Peer is not connected')
+    this.writeFrame(link, frame)
+  }
+
+  private async dialPairing(
+    url: string,
+    responderStatic: Uint8Array,
+    responderSignPub: Uint8Array,
+    nonce: Uint8Array,
+    inviteId: string,
+    token: string
+  ): Promise<void> {
+    const generation = this.generation
+    const signal = this.dialAbort.signal
+    const ws = await openSocket(url, { signal, timeoutMs: this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS })
+    if (!this.stillRunning(generation)) {
+      terminateQuietly(ws)
+      throw new PeerSyncError('dial', 'Dial aborted')
+    }
+    const releaseHandshake = this.holdHandshake(ws)
+    const frames = new FrameQueue(ws)
+    try {
+      const built = buildPairingMsg1({
+        identity: this.options.identity,
+        responderStatic,
+        psk: nonce,
+        inviteId,
+        token: nonce,
+        localEndpoints: this.endpointHints(),
+        transportNonce: this.options.transportNonce
+      })
+      sendBinary(ws, encodeUtf8({ v: 1, type: 'pair' }))
+      sendBinary(ws, built.message)
+      const reply = await frames.next(HANDSHAKE_TIMEOUT_MS)
+      const open = finishPairingInitiator(built.session, reply, { responderStatic, responderSignPub })
+      const trailing = frames.drain()
+      if (!this.stillRunning(generation)) {
+        open.send.destroy()
+        open.recv.destroy()
+        terminateQuietly(ws)
+        throw new PeerSyncError('dial', 'Dial aborted')
+      }
+      try {
+        this.store.pairFromInvite(token, { now: this.now() })
+      } catch (error) {
+        if (!isPeerSyncError(error, 'peer-exists')) throw error
+      }
+      this.remember(open)
+      this.adopt(ws, open, true, generation, trailing)
+    } catch (error) {
+      frames.close()
+      ws.close()
+      throw error
+    } finally {
+      releaseHandshake()
+    }
+  }
+
+  private async dialPeer(peerId: string): Promise<void> {
+    if (this.dialing.has(peerId) || this.links.has(peerId)) return
+    const peer = this.store.getPeer(peerId)
+    if (!peer || peer.status === 'revoked' || peer.endpoints.length === 0) return
+    const staticKey = decodeBase64Url(peer.staticPublicKey, 32)
+    const signPub = decodeBase64Url(peer.signingPublicKey, 32)
+    if (!staticKey || !signPub) return
+    this.dialing.add(peerId)
+    try {
+      let last: unknown
+      for (const endpoint of peer.endpoints) {
+        try {
+          const target = await resolveDialTarget(endpoint, {
+            resolveHost: this.options.resolveHost,
+            allowLoopback: this.options.allowLoopback === true
+          })
+          const generation = this.generation
+          const signal = this.dialAbort.signal
+          const ws = await openSocket(target.url, {
+            signal,
+            timeoutMs: this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
+          })
+          if (!this.stillRunning(generation)) {
+            terminateQuietly(ws)
+            throw new PeerSyncError('dial', 'Dial aborted')
+          }
+          const releaseHandshake = this.holdHandshake(ws)
+          const frames = new FrameQueue(ws)
+          try {
+            const built = buildReconnectMsg1({
+              identity: this.options.identity,
+              remoteStatic: staticKey,
+              remotePeerId: peerId,
+              localEndpoints: this.endpointHints(),
+              transportNonce: this.options.transportNonce
+            })
+            sendBinary(ws, encodeUtf8({ v: 1, type: 'reconnect' }))
+            sendBinary(ws, built.message)
+            const reply = await frames.next(HANDSHAKE_TIMEOUT_MS)
+            const open = finishReconnectInitiator(built.session, reply, {
+              remoteStatic: staticKey,
+              remoteSignPub: signPub,
+              remotePeerId: peerId
+            })
+            const trailing = frames.drain()
+            if (!this.stillRunning(generation)) {
+              open.send.destroy()
+              open.recv.destroy()
+              terminateQuietly(ws)
+              throw new PeerSyncError('dial', 'Dial aborted')
+            }
+            this.remember(open)
+            this.adopt(ws, open, true, generation, trailing)
+            return
+          } catch (error) {
+            frames.close()
+            ws.close()
+            last = error
+          } finally {
+            releaseHandshake()
+          }
+        } catch (error) {
+          last = error
+        }
+      }
+      if (last) throw last
+    } finally {
+      this.dialing.delete(peerId)
+    }
+  }
+
+  private onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const url = req.url ?? ''
+    const raw = `${req.method ?? ''} ${url} ${JSON.stringify(req.rawHeaders ?? [])}`
+    this.upgradeLog.push({ url, raw })
+    if (this.upgradeLog.length > 20) this.upgradeLog.shift()
+    if (!this.wss || url !== PEER_SYNC_PATH) {
+      socket.destroy()
+      return
+    }
+    if (!upgradeHeadersAllow(req)) {
+      socket.destroy()
+      return
+    }
+    const ip = remoteAddress(req.socket.remoteAddress)
+    const release = this.admission.tryAdmit(ip)
+    if (!release) {
+      socket.destroy()
+      return
+    }
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      release()
+    }
+    socket.once('close', finish)
+    socket.once('error', finish)
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      socket.off('close', finish)
+      socket.off('error', finish)
+      const frames = new FrameQueue(ws)
+      void this.handshake(ws, frames).finally(finish)
+    })
+  }
+
+  private async handshake(ws: WebSocket, frames: FrameQueue): Promise<void> {
+    const releaseHandshake = this.holdHandshake(ws)
+    try {
+      const headerBytes = await frames.next(HANDSHAKE_TIMEOUT_MS)
+      const header = decodeHeader(headerBytes)
+      const msg1 = await frames.next(HANDSHAKE_TIMEOUT_MS)
+      if (header === 'pair') await this.acceptPairing(ws, msg1, frames)
+      else await this.acceptReconnect(ws, msg1, frames)
+    } catch {
+      frames.close()
+      if (ws.readyState === WebSocket.OPEN) ws.close()
+    } finally {
+      releaseHandshake()
+    }
+  }
+
+  private async acceptPairing(ws: WebSocket, msg1: Uint8Array, frames: FrameQueue): Promise<void> {
+    const invite = this.invite
+    if (!invite || invite.expiresAt <= this.now()) {
+      frames.close()
+      ws.close()
+      return
+    }
+    let opened: ReturnType<typeof beginPairingResponder>
+    try {
+      opened = beginPairingResponder(msg1, {
+        identity: this.options.identity,
+        psk: invite.nonce,
+        inviteId: invite.inviteId,
+        transportNonce: this.options.transportNonce
+      })
+    } catch (error) {
+      if (error instanceof PeerSyncError) {
+        if (invite.strikes.noteBadToken()) this.dropInvite()
+      } else {
+        invite.strikes.noteUnauthenticated()
+      }
+      throw error
+    }
+    const presented = opened.body.token
+    if (!presented || !safeEqualBytes(presented, invite.nonce)) {
+      opened.session.destroy()
+      if (invite.strikes.noteBadToken()) this.dropInvite()
+      throw new PeerSyncError('handshake', 'Invite token was rejected')
+    }
+    let finished: ReturnType<typeof finishPairingResponder>
+    try {
+      finished = finishPairingResponder(opened, {
+        identity: this.options.identity,
+        localEndpoints: this.endpointHints()
+      })
+    } catch (error) {
+      opened.session.destroy()
+      throw error
+    }
+    const existing = this.store.getPeer(finished.session.peerId)
+    if (existing?.status === 'revoked') {
+      finished.session.send.destroy()
+      finished.session.recv.destroy()
+      throw new PeerSyncError('peer-revoked', 'Revoked peer cannot reconnect')
+    }
+    if (!existing) {
+      this.store.addPeer({
+        staticPublicKey: finished.session.remoteStatic,
+        signingPublicKey: finished.session.remoteSignPub,
+        endpoints: finished.session.remoteEndpoints,
+        status: 'pending',
+        now: this.now()
+      })
+    }
+    this.dropInvite()
+    sendBinary(ws, finished.reply)
+    this.remember(finished.session)
+    this.adopt(ws, finished.session, false, this.generation, frames.drain())
+  }
+
+  private async acceptReconnect(ws: WebSocket, msg1: Uint8Array, frames: FrameQueue): Promise<void> {
+    const localStatic = this.options.identity.toStaticKey()
+    let rejected: unknown
+    try {
+    for (const peer of this.store.listPeers()) {
+      const staticKey = decodeBase64Url(peer.staticPublicKey, 32)
+      const signPub = decodeBase64Url(peer.signingPublicKey, 32)
+      if (!staticKey || !signPub) continue
+      try {
+        const opened = beginReconnectResponder(msg1, {
+          identity: this.options.identity,
+          staticKey: localStatic,
+          expectedRemoteStatic: staticKey,
+          remotePeerId: peer.peerId,
+          transportNonce: this.options.transportNonce
+        })
+        if (peer.status === 'revoked') {
+          opened.session.destroy()
+          throw new PeerSyncError('peer-revoked', 'Revoked peer cannot reconnect')
+        }
+        if (!safeEqualBytes(opened.body.signPub, signPub)) {
+          opened.session.destroy()
+          throw new PeerSyncError('peer-pinned', 'Reconnect signing key does not match the pin')
+        }
+        const finished = finishReconnectResponder(opened.session, opened.body, {
+          identity: this.options.identity,
+          localEndpoints: this.endpointHints()
+        })
+        sendBinary(ws, finished.reply)
+        this.remember(finished.open)
+        this.adopt(ws, finished.open, false, this.generation, frames.drain())
+        return
+      } catch (error) {
+        rejected = error
+        if (isPeerSyncError(error, 'peer-revoked')) throw error
+      }
+    }
+    throw rejected instanceof Error ? rejected : new PeerSyncError('handshake', 'Reconnect was rejected')
+    } finally {
+      if (localStatic.privateKey instanceof Uint8Array) localStatic.privateKey.fill(0)
+    }
+  }
+
+  private remember(open: OpenSession): void {
+    this.files.setSas(open.peerId, open.sas)
+  }
+
+  private adopt(
+    ws: WebSocket,
+    open: OpenSession,
+    localInitiated: boolean,
+    generation = this.generation,
+    trailingFrames: readonly Uint8Array[] = []
+  ): void {
+    if (!this.running || generation !== this.generation || ws.readyState !== WebSocket.OPEN) {
+      open.send.destroy()
+      open.recv.destroy()
+      terminateQuietly(ws)
+      return
+    }
+    const link: Link = {
+      ws,
+      send: open.send,
+      recv: open.recv,
+      peerId: open.peerId,
+      localInitiated,
+      sas: open.sas
+    }
+    const existing = this.links.get(open.peerId)
+    if (existing && existing.ws !== ws) {
+      const keepOld = keepExistingSocket(
+        initiatedBySmaller(this.options.identity.peerId, open.peerId, existing.localInitiated),
+        initiatedBySmaller(this.options.identity.peerId, open.peerId, localInitiated)
+      )
+      if (keepOld) {
+        this.closeLink(link)
+        return
+      }
+      this.dropLink(open.peerId, existing.ws)
+    }
+    this.links.set(open.peerId, link)
+    ws.on('message', (data, isBinary) => this.onMessage(link, data, isBinary))
+    ws.on('close', () => {
+      if (this.links.get(open.peerId)?.ws === ws) this.links.delete(open.peerId)
+      this.publish()
+    })
+    for (const frame of trailingFrames) {
+      if (this.links.get(open.peerId) !== link || ws.readyState !== WebSocket.OPEN) break
+      this.onMessage(link, frame, true)
+    }
+    if (this.links.get(open.peerId) !== link || ws.readyState !== WebSocket.OPEN) {
+      this.publish()
+      return
+    }
+    this.flush(open.peerId)
+    this.publish()
+  }
+
+  private onMessage(link: Link, data: RawData | Uint8Array, isBinary: boolean): void {
+    if (!isBinary) {
+      this.dropLink(link.peerId, link.ws)
+      return
+    }
+    let plain: Uint8Array
+    try {
+      plain = openFrame(link.recv, toBytes(data))
+    } catch {
+      this.dropLink(link.peerId, link.ws)
+      return
+    }
+    let frame: PeerFrame
+    try {
+      frame = decodeFrame(plain)
+    } catch (error) {
+      if (isPeerSyncError(error, 'unsupported')) {
+        try {
+          this.writeFrame(link, { v: 1, type: 'error', message: 'unsupported message type' })
+        } catch {
+          /* ignore */
+        }
+      }
+      return
+    }
+    if (frame.type === 'ack') {
+      this.files.acknowledge(link.peerId, frame.id)
+      this.maybeRehandshake(link)
+      this.pump(link.peerId)
+      return
+    }
+    if (frame.type === 'pair.accept') {
+      this.files.setRemoteAccepted(link.peerId, true)
+      this.maybeRehandshake(link)
+      this.flush(link.peerId)
+      this.publish()
+      return
+    }
+    if (frame.type === 'pair.revoke') {
+      const current = this.store.getPeer(link.peerId)
+      if (current && current.status !== 'revoked') this.store.revokePeer(link.peerId, this.now())
+      this.forgetPeerQueue(link.peerId)
+      this.dropLink(link.peerId, link.ws)
+      this.publish()
+      return
+    }
+    if (frame.type === 'error') return
+    if (frame.from !== link.peerId) return
+    if (!this.dmOpen(link.peerId)) return
+    const inserted = this.files.appendTranscript(link.peerId, {
+      id: frame.id,
+      from: frame.from,
+      body: frame.body,
+      at: this.now(),
+      direction: 'in'
+    })
+    if (inserted) {
+      this.pendingAcks.push({ peerId: link.peerId, id: frame.id })
+      this.options.onInbound?.({ peerId: link.peerId, id: frame.id, from: frame.from, body: frame.body, at: this.now() })
+    } else if (this.files.durability(link.peerId, frame.id) === 'durable') {
+      this.sendAck(link, frame.id)
+    }
+    this.publish()
+  }
+
+  /** Ack only while the link is still open. A closed link leaves the sender to retry. */
+  private sendAck(link: Link, id: string): void {
+    if (link.ws.readyState !== WebSocket.OPEN) return
+    try {
+      this.writeFrame(link, { v: 1, type: 'ack', id })
+      this.maybeRehandshake(link)
+    } catch {
+      /* the sender keeps the outbox copy */
+    }
+  }
+
+  private deliverPendingAcks(): void {
+    const batch = this.pendingAcks.splice(0)
+    for (const ack of batch) {
+      const link = this.links.get(ack.peerId)
+      if (!link) continue
+      this.sendAck(link, ack.id)
+    }
+  }
+
+  private pump(peerId: string): void {
+    const link = this.links.get(peerId)
+    if (!link || link.ws.readyState !== WebSocket.OPEN) return
+    const sentAccept = this.pushControl(peerId)
+    if (link.send.needsRehandshake) {
+      // A `pair.accept` that itself crosses the ceiling stays on this open socket.
+      // Closing now drops the frame, and queueing another dial loops when the
+      // ceiling is 1. The next send takes the rehandshake path. A normal ceiling
+      // is 2^16 nonces higher, so this branch does not run for an ordinary accept.
+      if (!sentAccept) this.maybeRehandshake(link)
+      return
+    }
+    if (!this.dmOpen(peerId)) return
+    const buffered = this.options.bufferedAmount?.() ?? link.ws.bufferedAmount
+    if (!outboxMaySend(buffered, OUTBOX_BUFFER_CAP)) {
+      this.schedule(peerId)
+      return
+    }
+    const next = this.files.nextOutbox(peerId)
+    if (!next) return
+    this.writeFrame(link, { v: 1, type: 'dm', id: next.id, from: this.options.identity.peerId, body: next.body })
+    this.files.markInflight(peerId, next.id)
+    this.scheduleRetry(peerId, next.id)
+  }
+
+  /** A DM dropped before both sides are open, or a lost ack, has to leave the outbox. */
+  private scheduleRetry(peerId: string, id: string): void {
+    const timer = setTimeout(() => {
+      this.timers.delete(timer)
+      if (!this.files.listOutbox().some((item) => item.id === id)) return
+      this.files.clearInflight(peerId)
+      this.pump(peerId)
+    }, 200)
+    this.timers.add(timer)
+  }
+
+  private schedule(peerId: string): void {
+    if (this.backpressureTimers.has(peerId)) return
+    const timer = setTimeout(() => {
+      this.backpressureTimers.delete(peerId)
+      this.timers.delete(timer)
+      this.pump(peerId)
+    }, 30)
+    this.backpressureTimers.set(peerId, timer)
+    this.timers.add(timer)
+  }
+
+  private clearBackpressure(peerId: string): void {
+    const timer = this.backpressureTimers.get(peerId)
+    if (!timer) return
+    clearTimeout(timer)
+    this.backpressureTimers.delete(peerId)
+    this.timers.delete(timer)
+  }
+
+  private pushControl(peerId: string): boolean {
+    if (!this.pendingAccept.has(peerId)) return false
+    const link = this.links.get(peerId)
+    if (!link || link.ws.readyState !== WebSocket.OPEN) return false
+    const buffered = this.options.bufferedAmount?.() ?? link.ws.bufferedAmount
+    if (!outboxMaySend(buffered, OUTBOX_BUFFER_CAP)) return false
+    this.writeFrame(link, { v: 1, type: 'pair.accept' })
+    this.pendingAccept.delete(peerId)
+    return true
+  }
+
+  private writeFrame(link: Link, frame: PeerFrame): void {
+    sendBinary(link.ws, sealFrame(link.send, encodeFrame(frame)))
+  }
+
+  private dmOpen(peerId: string): boolean {
+    const peer = this.store.getPeer(peerId)
+    return peer?.status === 'paired' && this.files.remoteAccepted(peerId)
+  }
+
+  private dropLink(peerId: string, ws: WebSocket): void {
+    this.clearBackpressure(peerId)
+    const link = this.links.get(peerId)
+    if (link && link.ws === ws) {
+      this.links.delete(peerId)
+      this.files.clearInflight(peerId)
+      this.closeLink(link)
+    } else if (ws.readyState === WebSocket.OPEN) {
+      ws.close()
+    }
+    this.publish()
+  }
+
+  private closeLink(link: Link): void {
+    link.send.destroy()
+    link.recv.destroy()
+    if (link.ws.readyState === WebSocket.OPEN) link.ws.close()
+  }
+
+  private dropInvite(): void {
+    if (!this.invite) return
+    this.invite.nonce.fill(0)
+    this.invite = null
+  }
+
+  private endpointHints(): string[] {
+    if (!this.port) return []
+    const hosts = this.options.advertiseHosts ?? this.hosts.filter((host) => host !== '127.0.0.1' && host !== '::1')
+    return hosts.map((host) => (host.includes(':') ? `[${host}]:${this.port}` : `${host}:${this.port}`))
+  }
+
+  private assertRunning(): void {
+    if (!this.running) throw new PeerSyncError('handshake', 'PeerSync is not running')
+  }
+
+  private assertCleanUrl(url: string, nonce: Uint8Array): void {
+    const secret = Buffer.from(nonce).toString('base64url')
+    if (url.includes('?') || url.includes(secret) || url.includes('/api/mobile/')) {
+      throw new PeerSyncError('dial', 'Refusing to put the invite token on the WebSocket URL')
+    }
+  }
+
+  private maybeRehandshake(link: Link): void {
+    if (!link.send.needsRehandshake) return
+    const peerId = link.peerId
+    this.dropLink(peerId, link.ws)
+    void this.dialPeer(peerId).then(() => this.flush(peerId)).catch(() => undefined)
+  }
+
+  private forgetPeerQueue(peerId: string): void {
+    this.pendingAccept.delete(peerId)
+    this.clearBackpressure(peerId)
+    this.files.dropPeer(peerId)
+  }
+
+  private holdHandshake(ws: WebSocket): () => void {
+    this.handshakes.add(ws)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.handshakes.delete(ws)
+    }
+  }
+
+  private stillRunning(generation: number): boolean {
+    return this.running && generation === this.generation
+  }
+
+  private async closeListeners(): Promise<void> {
+    const sockets = this.wss
+    this.wss = null
+    await Promise.all(this.http.splice(0).map((server) => new Promise<void>((resolve) => {
+      server.close(() => resolve())
+    })))
+    if (sockets) await new Promise<void>((resolve) => sockets.close(() => resolve()))
+  }
+
+  private publish(): PeerSyncStateView {
+    const state = this.getState()
+    this.options.onState?.(state)
+    return state
+  }
+}
+
+function terminateQuietly(ws: WebSocket): void {
+  ws.on('error', () => undefined)
+  try {
+    ws.terminate()
+  } catch {
+    /* The socket may not be open yet. */
+  }
+}
+
+function sendBinary(ws: WebSocket, bytes: Uint8Array): void {
+  ws.send(Buffer.from(bytes), { binary: true })
+}
+
+/** Buffers frames from the moment it is attached, including ones delivered synchronously. */
+export class FrameQueue {
+  private readonly pending: Uint8Array[] = []
+  private readonly waiters: Array<{
+    deliver: (bytes: Uint8Array) => void
+    reject: (error: Error) => void
+  }> = []
+  private failure: Error | null = null
+  private readonly onMessage = (data: RawData, isBinary: boolean) => {
+    if (!isBinary) {
+      this.fail(new PeerSyncError('handshake', 'binary frames only'))
+      this.ws.close(1003, 'binary frames only')
+      return
+    }
+    this.push(toBytes(data))
+  }
+  private readonly onClose = () => {
+    this.fail(new PeerSyncError('handshake', 'Socket closed during handshake'))
+  }
+  private readonly onError = (error: Error) => {
+    this.fail(error)
+  }
+
+  constructor(private readonly ws: WebSocket) {
+    ws.on('message', this.onMessage)
+    ws.on('close', this.onClose)
+    ws.on('error', this.onError)
+  }
+
+  next(timeoutMs: number): Promise<Uint8Array> {
+    const queued = this.pending.shift()
+    if (queued) return Promise.resolve(queued)
+    if (this.failure) return Promise.reject(this.failure)
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        deliver: (bytes: Uint8Array) => {
+          clearTimeout(timer)
+          resolve(bytes)
+        },
+        reject: (error: Error) => {
+          clearTimeout(timer)
+          reject(error)
+        }
+      }
+      const timer = setTimeout(() => {
+        const index = this.waiters.indexOf(waiter)
+        if (index >= 0) this.waiters.splice(index, 1)
+        reject(new PeerSyncError('handshake', 'Handshake timed out'))
+      }, timeoutMs)
+      this.waiters.push(waiter)
+    })
+  }
+
+  close(): void {
+    this.detach()
+  }
+
+  /** Detach the socket and return every frame still buffered, oldest first. */
+  drain(): Uint8Array[] {
+    this.detach()
+    const frames = this.pending.splice(0)
+    const ended = new PeerSyncError('handshake', 'Handshake ended')
+    for (const waiter of this.waiters.splice(0)) waiter.reject(ended)
+    return frames
+  }
+
+  private detach(): void {
+    this.ws.off('message', this.onMessage)
+    this.ws.off('close', this.onClose)
+    this.ws.off('error', this.onError)
+  }
+
+  private push(bytes: Uint8Array): void {
+    const waiter = this.waiters.shift()
+    if (waiter) waiter.deliver(bytes)
+    else this.pending.push(bytes)
+  }
+
+  private fail(error: Error): void {
+    if (this.failure) return
+    this.failure = error
+    for (const waiter of this.waiters.splice(0)) waiter.reject(error)
+  }
+}
+
+export function openSocket(
+  url: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number }
+): Promise<WebSocket> {
+  const timeoutMs = options?.timeoutMs ?? CONNECT_TIMEOUT_MS
+  return new Promise((resolve, reject) => {
+    if (options?.signal?.aborted) {
+      reject(new PeerSyncError('dial', 'Dial aborted'))
+      return
+    }
+    const ws = new WebSocket(url, {
+      maxPayload: PEER_SYNC_MAX_PAYLOAD,
+      perMessageDeflate: false,
+      handshakeTimeout: timeoutMs
+    })
+    const timer = setTimeout(() => {
+      cleanup()
+      terminateQuietly(ws)
+      reject(new PeerSyncError('dial', 'Dial timed out'))
+    }, timeoutMs)
+    const onAbort = () => {
+      cleanup()
+      terminateQuietly(ws)
+      reject(new PeerSyncError('dial', 'Dial aborted'))
+    }
+    const onOpen = () => {
+      cleanup()
+      resolve(ws)
+    }
+    const onError = (error: Error) => {
+      cleanup()
+      reject(error)
+    }
+    function cleanup(): void {
+      clearTimeout(timer)
+      options?.signal?.removeEventListener('abort', onAbort)
+      ws.off('open', onOpen)
+      ws.off('error', onError)
+    }
+    options?.signal?.addEventListener('abort', onAbort, { once: true })
+    ws.on('open', onOpen)
+    ws.on('error', onError)
+  })
+}
+
+const WS_ACCEPT_KEY = /^[+/0-9A-Za-z]{22}==$/
+
+/** Reject upgrades `ws` would refuse before a handshake slot is reserved. */
+export function upgradeHeadersAllow(req: IncomingMessage): boolean {
+  if (req.method !== 'GET') return false
+  const upgrade = req.headers.upgrade
+  if (typeof upgrade !== 'string' || upgrade.toLowerCase() !== 'websocket') return false
+  const key = req.headers['sec-websocket-key']
+  if (typeof key !== 'string' || !WS_ACCEPT_KEY.test(key)) return false
+  const version = req.headers['sec-websocket-version']
+  return version === '13' || version === '8'
+}
+
+function listen(server: HttpServer, port: number, host: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: Error) => {
+      server.off('listening', onListening)
+      reject(error)
+    }
+    const onListening = () => {
+      server.off('error', onError)
+      const address = server.address()
+      if (!address || typeof address === 'string') {
+        reject(new PeerSyncError('dial', 'PeerSync listener has no port'))
+        return
+      }
+      resolve(address.port)
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(port, host)
+  })
+}
+
+function remoteAddress(address: string | undefined): string {
+  if (!address) return 'unknown'
+  return address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
+}
+
+function toBytes(data: RawData | Uint8Array): Uint8Array {
+  if (Buffer.isBuffer(data)) return new Uint8Array(data)
+  if (data instanceof ArrayBuffer) return new Uint8Array(data)
+  if (data instanceof Uint8Array) return new Uint8Array(data)
+  const chunks = data as Buffer[]
+  return new Uint8Array(Buffer.concat(chunks))
+}

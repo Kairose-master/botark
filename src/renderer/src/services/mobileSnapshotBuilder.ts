@@ -9,6 +9,7 @@ import type {
   MobileSyncedGroup,
   MobileSyncedMessage,
   MobileSyncedRoom,
+  MobileSyncedRoomMemory,
   MobileSyncedRoomMessage,
   MobileWorkspaceSnapshot
 } from '@shared/mobileSync'
@@ -255,6 +256,8 @@ interface CachedMobileRoom {
   tasksOut: MobileSyncedRoom['tasks']
   messagesOut: MobileSyncedRoomMessage[]
   liveReplyOut: MobileSyncedRoomMessage | undefined
+  memoryRef: CollabRoom['memory']
+  memoryOut: MobileSyncedRoomMemory | undefined
   mapped: MobileSyncedRoom
 }
 
@@ -298,6 +301,7 @@ export function createMobileSnapshotBuilder(): (
   const roomMessageCache = new WeakMap<RoomMessage, CachedRoomMessage>()
   const botTailCache = new Map<string, CachedBotTail>()
   const roomCache = new WeakMap<CollabRoom, CachedMobileRoom>()
+  const lastRoomCacheById = new Map<string, CachedMobileRoom>()
   let messagesOut: Record<string, MobileSyncedMessage[]> = {}
   let roomsOut: MobileSyncedRoom[] = []
   let lastMediaVersion = -1
@@ -506,7 +510,7 @@ export function createMobileSnapshotBuilder(): (
       const turnProgress = roomState.turnProgress[room.id]
       const liveReply = roomState.liveReplies[room.id]
       const lastMessage = room.messages.at(-1)
-      const cached = roomCache.get(room)
+      const cached = roomCache.get(room) ?? lastRoomCacheById.get(room.id)
 
       const roomBaseUnchanged =
         cached &&
@@ -525,7 +529,8 @@ export function createMobileSnapshotBuilder(): (
         cached.roomMembersRef === room.members &&
         cached.messagesRef === room.messages &&
         cached.messageCount === room.messages.length &&
-        cached.lastMessage === lastMessage
+        cached.lastMessage === lastMessage &&
+        cached.memoryRef === room.memory
 
       if (
         roomBaseUnchanged &&
@@ -566,13 +571,13 @@ export function createMobileSnapshotBuilder(): (
         cached.messageCount === room.messages.length &&
         cached.lastMessage === lastMessage
 
-      let taskSnapshot = cached && roomBaseUnchanged ? cached.taskSnapshot : undefined
-      if (!taskSnapshot) {
-        taskSnapshot = deriveRoomTasks(room, { speaker, error, onlineBotIds })
-      }
+      // Task derivation does not depend on room.memory, so memory-only updates reuse it.
       const sameTaskSnapshot = Boolean(
-        cached && roomMetaUnchanged && cached.taskSnapshot === taskSnapshot
+        cached && roomMetaUnchanged && cached.onlineBotIds === onlineBotIds
       )
+      const taskSnapshot = sameTaskSnapshot && cached
+        ? cached.taskSnapshot
+        : deriveRoomTasks(room, { speaker, error, onlineBotIds })
       const roomMembersById = cached?.roomMembersRef === room.members
         ? cached.roomMembersById
         : new Map(room.members.map((m) => [m.botId, m]))
@@ -628,12 +633,27 @@ export function createMobileSnapshotBuilder(): (
           : mapRoomMessageCached(liveReply, onMediaResolved)
       }
 
+      const memoryOut: MobileSyncedRoomMemory | undefined = !room.memory
+        ? undefined
+        : cached?.memoryRef === room.memory
+          ? cached.memoryOut
+          : {
+              coveredCount: room.memory.coveredCount,
+              foldedCount: room.memory.foldedCount,
+              decisions: room.memory.decisions.map((d) => `[${d.author}] ${d.text}`),
+              artifacts: room.memory.artifacts.map((a) => a.ref),
+              digest: room.memory.digest.map((d) => `#${d.index} ${d.author}: ${d.text}`),
+              ...(room.memory.notes ? { notes: room.memory.notes } : {}),
+              updatedAtMs: room.memory.updatedAt
+            }
+
       const sameRoomOutput = Boolean(
         cached &&
         sameTaskSnapshot &&
         cached.turnProgress === turnProgress &&
         cached.liveReplyOut === liveReplyOut &&
-        cached.messagesOut === messagesForRoom
+        cached.messagesOut === messagesForRoom &&
+        cached.memoryOut === memoryOut
       )
       const mapped: MobileSyncedRoom = sameRoomOutput && cached
         ? cached.mapped
@@ -655,9 +675,10 @@ export function createMobileSnapshotBuilder(): (
             tasks: tasksOut,
             messages: messagesForRoom,
             ...(liveReplyOut ? { liveReply: liveReplyOut } : {}),
+            ...(memoryOut ? { memory: memoryOut } : {}),
             updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
           }
-      roomCache.set(room, {
+      const cacheEntry: CachedMobileRoom = {
         title: room.title,
         pinned: room.pinned,
         mode: room.mode,
@@ -683,10 +704,20 @@ export function createMobileSnapshotBuilder(): (
         tasksOut,
         messagesOut: messagesForRoom,
         liveReplyOut,
+        memoryRef: room.memory,
+        memoryOut,
         mapped
-      })
+      }
+      roomCache.set(room, cacheEntry)
+      lastRoomCacheById.set(room.id, cacheEntry)
       if (roomsOut[i] !== mapped) sameRooms = false
       nextRooms.push(mapped)
+    }
+    if (lastRoomCacheById.size > roomState.rooms.length) {
+      const activeRoomIds = new Set(roomState.rooms.map((r) => r.id))
+      for (const id of lastRoomCacheById.keys()) {
+        if (!activeRoomIds.has(id)) lastRoomCacheById.delete(id)
+      }
     }
     if (!sameRooms || nextRooms.length !== roomsOut.length) roomsOut = nextRooms
     lastMediaVersion = mediaCacheVersion

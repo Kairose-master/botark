@@ -956,8 +956,10 @@ export function parseToolCall(
   messageId: string,
   displayText?: string
 ): MuseToolCall | null {
-  const started = /(?:start(?:ed)?|tool_use)$/.test(eventName)
   const tool = toolDetails(payload)
+  const rawStatus = (firstField([payload, tool], 'status', 'state') ?? '').toLowerCase()
+  const started = /(?:start(?:ed)?|tool_use|progress|running|pending|queued)$/.test(eventName) ||
+    /^(?:running|working|in[ _-]progress|pending|queued|started)$/.test(rawStatus)
   const fields = [payload, tool, asObj(payload['function']), asObj(tool['function'])]
   const name = firstField(fields, 'name', 'tool_name', 'toolName') || 'tool_call'
   const toolType = firstField(fields, 'tool_type', 'toolType')
@@ -965,13 +967,62 @@ export function parseToolCall(
   let status: MuseToolCall['status'] = started ? 'running' : 'completed'
   if (!started) {
     const result = asObj(payload['result']) ?? {}
-    if (result['success'] === false || payload['is_error'] === true || tool['is_error'] === true) status = 'errored'
+    if (result['success'] === false || payload['is_error'] === true || tool['is_error'] === true ||
+        /^(?:failed|error(?:ed)?|cancel(?:led|ed))$/.test(rawStatus)) status = 'errored'
   }
   const summary =
     (displayText && displayText.trim()) ||
     museString(payload['summary']) ||
     undefined
   return { id, name, toolType, status, summary }
+}
+
+export type MuseTaskStatusKind = 'subagent' | 'approval' | 'task'
+
+export interface MuseTaskStatusUpdate {
+  id: string
+  kind: MuseTaskStatusKind
+  active: boolean
+}
+
+const TASK_TERMINAL_STATUS =
+  /^(?:completed?|done|finished|succeeded|success|failed|error(?:ed)?|cancel(?:led|ed)|stopped|interrupted|aborted|expired|timed[ _-]?out|timeout|approved|allowed|denied|rejected|resolved|decided|skipped|closed)$/i
+const TASK_APPROVAL_STATUS =
+  /^(?:needs_approval|pending_user_confirmation|awaiting_approval|awaiting_confirmation|waiting_for_approval|approval_pending)$/i
+
+/** Parse `task.status` / `subagent.*` / `approval.*` updates that block post-reply settling while unfinished. */
+export function parseTaskStatus(eventName: string, payload: Record<string, unknown>): MuseTaskStatusUpdate | null {
+  const data = asObj(payload['data']) ?? {}
+  const nested = asObj(
+    payload['task'] ?? payload['subagent'] ?? payload['approval'] ??
+    data['task'] ?? data['subagent'] ?? data['approval']
+  ) ?? {}
+  const fields = [payload, nested, data]
+  const status = (firstField(fields, 'status', 'state') ?? '').trim().toLowerCase()
+  const rawKind = (firstField(fields, 'kind', 'type', 'task_type', 'taskType', 'agent_type', 'agentType') ?? '').toLowerCase()
+  const approval =
+    TASK_APPROVAL_STATUS.test(status) ||
+    /^approval[.:_]/i.test(eventName) ||
+    Boolean(asObj(payload['approval']) ?? asObj(data['approval'])) ||
+    Boolean(firstField(fields, 'approval_id', 'approvalId')) ||
+    /approval|confirmation|permission/i.test(rawKind)
+  const subagent =
+    !approval &&
+    (/^subagent[.:_]/i.test(eventName) ||
+      Boolean(asObj(payload['subagent']) ?? asObj(data['subagent'])) ||
+      Boolean(firstField(fields, 'subagent_id', 'subagentId')) ||
+      /subagent|sub_agent|child_agent/i.test(rawKind))
+  const kind: MuseTaskStatusKind = approval ? 'approval' : subagent ? 'subagent' : 'task'
+  const id = firstField(fields, 'task_id', 'taskId', 'subagent_id', 'subagentId', 'approval_id', 'approvalId', 'id', 'agent_id', 'agentId') ||
+    `${kind}:${status || eventName}`
+  let active: boolean
+  if (status) {
+    active = !TASK_TERMINAL_STATUS.test(status)
+  } else {
+    const tail = eventName.split(/[.:_]/).pop() ?? eventName
+    active = !TASK_TERMINAL_STATUS.test(tail)
+  }
+  return { id, kind, active }
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|avif|bmp)(?:[?#].*)?$/i

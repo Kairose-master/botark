@@ -164,15 +164,6 @@ export async function watchUntilReply(
   let isAgentRunning = false
   let settleTimer: ReturnType<typeof setTimeout> | undefined
   let roomProgressUntil: number | undefined
-  /**
-   * A finished substantive reply arms one settle window. Later `isRunning`
-   * heartbeats must not clear or refresh it — that left room turns on
-   * "Thinking…" after the reply was already visible.
-   */
-  let substantiveSettleArmed = false
-  const hasOpenStream = () => [...bubbles.values()].some(({ entry }) => entry.isStreaming)
-  const hasQuietSubstantiveReply = () => [...bubbles.values()].some(({ entry, bubble }) =>
-    !entry.isStreaming && !isRoomProgressReply(bubble))
 
   const assertCurrent = () => {
     signal.throwIfAborted()
@@ -190,7 +181,10 @@ export async function watchUntilReply(
     } else {
       roomProgressUntil = undefined
     }
-    settleTimer = setTimeout(() => ac.abort(), ms)
+    settleTimer = setTimeout(() => {
+      settleTimer = undefined
+      ac.abort()
+    }, ms)
   }
 
   const lookupEchoEntryId = async (readSignal: AbortSignal): Promise<string | undefined> => {
@@ -307,13 +301,8 @@ export async function watchUntilReply(
         type: 'stream', accountId, conversationId: args.conversationId, agentId,
         sessionId: sessionId || undefined, ...bubble, done: !entry.isStreaming
       })
-      if (entry.isStreaming) {
-        substantiveSettleArmed = false
-        clearTimeout(settleTimer)
-      } else {
-        substantiveSettleArmed = isAgentRunning
-        armSettle(isAgentRunning ? GROK_REPLY_SETTLE_MS : 2_200)
-      }
+      if (entry.isStreaming) clearTimeout(settleTimer)
+      else armSettle(isAgentRunning ? GROK_REPLY_SETTLE_MS : 2_200)
     }
     return receivedReply
   }
@@ -331,7 +320,6 @@ export async function watchUntilReply(
     nextPrompt = undefined
     nextAnchorLookupAt = 0
     roomProgressUntil = undefined
-    substantiveSettleArmed = false
     clearTimeout(settleTimer)
   }
 
@@ -389,20 +377,18 @@ export async function watchUntilReply(
     if (state && matchesScope(state)) {
       isAgentRunning = Boolean(state['isRunning'] ?? state['is_running']) ||
         Boolean(state['isComposingMessage'] ?? state['is_composing_message'])
+      const hasCompletedBubble = [...bubbles.values()].some(({ entry }) => !entry.isStreaming)
       if (isAgentRunning) {
-        if (hasOpenStream()) {
-          substantiveSettleArmed = false
-          clearTimeout(settleTimer)
-        } else if (hasQuietSubstantiveReply()) {
-          if (!substantiveSettleArmed) {
-            substantiveSettleArmed = true
-            armSettle(GROK_REPLY_SETTLE_MS)
+        if (roomProgressUntil === undefined) {
+          // Keep the bounded settle armed once a reply is visible; isRunning heartbeats
+          // on multi-message/tool turns must not leave the room in Thinking… until timeout.
+          if (hasCompletedBubble) {
+            if (!settleTimer) armSettle(GROK_REPLY_SETTLE_MS)
+          } else {
+            clearTimeout(settleTimer)
           }
-        } else if (roomProgressUntil === undefined) {
-          clearTimeout(settleTimer)
         }
-      } else if ([...bubbles.values()].some(({ entry }) => !entry.isStreaming)) {
-        substantiveSettleArmed = false
+      } else if (hasCompletedBubble) {
         armSettle(1_800)
       }
     }

@@ -1,0 +1,90 @@
+import { usePeerSelection } from '@/services/peerSelection'
+import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { cn } from '@/lib/cn'
+import { useT } from '@/lib/i18n'
+import { useBotStore } from '@/store/botStore'
+
+/** Human peers, between bots and collaboration rooms. The peer id is not stored in `selectedBotId`. */
+export function PeerList({ compact = false }: { compact?: boolean }) {
+  const tr = useT()
+  const state = usePeerSyncState()
+  const selectedPeerId = usePeerSelection((s) => s.selectedPeerId)
+  const selectPeer = usePeerSelection((s) => s.selectPeer)
+  const setPairingOpen = usePeerSelection((s) => s.setPairingOpen)
+  const settingsOpen = useBotStore((s) => s.settingsOpen)
+  const canvasOpen = useBotStore((s) => s.canvasOpen)
+  const peerDmActive = !settingsOpen && !canvasOpen
+  const peers = (state?.peers ?? []).filter((peer) => peer.status !== 'revoked')
+  const highlighted = (peerId: string) => peerDmActive && selectedPeerId === peerId
+  const openPeer = (peerId: string) => {
+    useBotStore.setState({
+      selectedBotId: null,
+      infoPanelOpen: false,
+      settingsOpen: false,
+      canvasOpen: false
+    })
+    selectPeer(peerId)
+  }
+  if (compact) {
+    return (
+      <div className="mt-1 flex flex-col items-center gap-1">
+        {peers.map((peer) => (
+          <button
+            key={peer.peerId}
+            type="button"
+            className={cn(
+              'no-drag press grid size-8 place-items-center rounded-full text-[11px] font-semibold',
+              highlighted(peer.peerId) ? 'bg-active text-ink' : 'text-ink-secondary hover:bg-hover'
+            )}
+            aria-label={peer.label || tr('Peer')}
+            onClick={() => openPeer(peer.peerId)}
+          >
+            {(peer.label || tr('Peer')).slice(0, 1)}
+          </button>
+        ))}
+        <button
+          type="button"
+          className="no-drag press grid size-8 place-items-center rounded-full text-[11px] font-semibold text-ink-secondary hover:bg-hover"
+          aria-label={tr('Pair')}
+          onClick={() => setPairingOpen(true)}
+        >
+          +
+        </button>
+      </div>
+    )
+  }
+  return (
+    <section className="mt-2 flex min-h-0 flex-col">
+      <div className="flex items-center justify-between px-2 pb-1">
+        <h2 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">{tr('Peers')}</h2>
+        <button
+          type="button"
+          className="no-drag press rounded-full px-2 py-0.5 text-[11px] font-medium text-ink-secondary hover:bg-hover"
+          onClick={() => setPairingOpen(true)}
+        >
+          {tr('Pair')}
+        </button>
+      </div>
+      <div className="flex flex-col gap-0.5">
+        {peers.length === 0 && (
+          <p className="px-2 py-1 text-[12px] text-ink-muted">{tr('No paired desktops yet')}</p>
+        )}
+        {peers.map((peer) => (
+          <button
+            key={peer.peerId}
+            type="button"
+            onClick={() => openPeer(peer.peerId)}
+            className={cn(
+              'no-drag press flex h-8 items-center gap-2 rounded-xl px-2 text-left text-[13px]',
+              highlighted(peer.peerId) ? 'bg-active text-ink' : 'text-ink-secondary hover:bg-hover hover:text-ink'
+            )}
+          >
+            <span className={cn('size-1.5 rounded-full', peer.connected ? 'bg-accent-600' : 'bg-ink-muted/40')} />
+            <span className="min-w-0 flex-1 truncate">{peer.label || peer.peerId.slice(0, 8)}</span>
+            {peer.status === 'pending' && <span className="text-[10px] text-ink-muted">{tr('Accept')}</span>}
+          </button>
+        ))}
+      </div>
+    </section>
+  )
+}

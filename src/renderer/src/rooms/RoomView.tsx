@@ -844,6 +844,7 @@ export function RoomView({ id }: { id: string }) {
   }
 
   const speakingMember = speaker ? room.members.find((m) => m.name === speaker) : undefined
+  const speakerReplyVisible = Boolean(speaker && liveReply && liveReply.author === speaker)
   const speakingBot = speakingMember
     ? bots.find((b) => b.id === speakingMember.botId)
     : undefined
@@ -856,7 +857,7 @@ export function RoomView({ id }: { id: string }) {
       {/* Quiet Grok Bot 3-Zone Header */}
       <PaneHeader className="gap-3 pr-3">
         <div className="no-drag flex min-w-0 flex-1 items-center gap-2">
-          {speaker ? (
+          {speaker && !speakerReplyVisible ? (
             <span
               role="status"
               className="hidden min-w-0 truncate text-[12px] shimmer-text sm:inline"
@@ -1017,7 +1018,7 @@ export function RoomView({ id }: { id: string }) {
               onExport={exportMessage}
             />
 
-            {speaker && (
+            {speaker && !speakerReplyVisible && (
               <div className="mx-auto flex w-full max-w-[780px] items-center gap-3 animate-veil-in">
                 <BotAvatar
                   emoji={speakingBot?.emoji ?? '🤖'}

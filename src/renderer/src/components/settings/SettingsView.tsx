@@ -4,6 +4,7 @@ import { Activity, ArrowLeft, Cable, KeyRound, LayoutDashboard, Server, Settings
 import type { PlatformId } from '@adapters/types'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { MobileSyncSettingsPanel } from '@/components/mobile-sync/MobileSyncSettingsPanel'
+import { PeerSyncSettingsPanel } from '@/components/peers/PeerSyncSettingsPanel'
 import { ArkMobileLinkSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { cn } from '@/lib/cn'
@@ -99,6 +100,7 @@ export function SettingsView() {
     { id: 'dispatch-mcp', label: tr('Dot MCP Connector'), icon: Cable },
     { id: 'credential-vault', label: tr('Password Vault'), icon: KeyRound },
     { id: 'mobile-sync', label: tr('Mobile Sync'), icon: Smartphone },
+    { id: 'peer-sync', label: tr('Peer Sync'), icon: Users },
     { id: 'proxy-pool', label: tr('Proxy pool'), icon: Server, count: proxyPool.pool.length },
     { id: 'general', label: tr('General & Security'), icon: Settings }
   ]
@@ -205,6 +207,7 @@ export function SettingsView() {
             {settingsTab === 'dispatch-mcp' && <DispatchMcpSettingsPanel />}
             {settingsTab === 'credential-vault' && <CredentialVaultSettingsPanel />}
             {settingsTab === 'mobile-sync' && <MobileSyncSettingsPanel />}
+            {settingsTab === 'peer-sync' && <PeerSyncSettingsPanel />}
             <ProxyPoolSection
               active={settingsTab === 'proxy-pool'}
               credentialRevision={credentialRevision}

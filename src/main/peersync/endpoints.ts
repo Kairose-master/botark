@@ -224,6 +224,100 @@ function isLegacyIpv4Literal(host: string): boolean {
   return parts.every((part) => /^(?:0|[1-9]\d+|0[xX][0-9a-fA-F]+|0[0-7]+)$/.test(part))
 }
 
+export interface ParsedPeerEndpoint {
+  host: string
+  port: number
+}
+
+/** Canonical `host:port` split. IPv6 hosts are returned without brackets. */
+export function parsePeerEndpoint(raw: string): ParsedPeerEndpoint {
+  const normalized = normalizePeerEndpoint(raw)
+  const parsed = splitHostPort(normalized)
+  if (!parsed) throw new PeerSyncError('invite-endpoint', 'Endpoint must be host:port or [ipv6]:port')
+  return parsed
+}
+
+/**
+ * Accept a dial target that is already an IP. Hostnames are rejected here so
+ * the caller connects to a verified address instead of a name that can rebind.
+ * Loopback is rejected unless `allowLoopback` is set for tests. `0.0.0.0`,
+ * public addresses, `169.254.0.0/16`, `100.100.100.200`, `fd00:ec2::254`,
+ * IPv4-mapped IPv6, and NAT64 are always rejected.
+ */
+export function assertDialableAddress(address: string, options?: { allowLoopback?: boolean }): string {
+  if (typeof address !== 'string' || address.length === 0 || address.length > MAX_ENDPOINT_LENGTH) {
+    throw new PeerSyncError('dial', 'Dial address is not allowed')
+  }
+  let host = address.trim()
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1)
+  if (host.includes('%') || host.includes('/') || host.includes('@') || host.includes(' ')) {
+    throw new PeerSyncError('dial', 'Dial address is not allowed')
+  }
+  const lower = host.toLowerCase()
+  if (lower.startsWith('::ffff:') || lower.includes('.')) {
+    if (lower.startsWith('::ffff:')) {
+      throw new PeerSyncError('dial', 'IPv4-mapped IPv6 addresses are not allowed')
+    }
+  }
+  const ipv4 = parseIpv4(host)
+  if (ipv4) {
+    if (ipv4.every((octet) => octet === 0)) {
+      throw new PeerSyncError('dial', 'Unspecified addresses are not allowed')
+    }
+    if (ipv4[0] === 127) {
+      if (options?.allowLoopback) return ipv4.join('.')
+      throw new PeerSyncError('dial', 'Loopback addresses are not allowed')
+    }
+    if (isCloudMetadataIpv4(ipv4)) {
+      throw new PeerSyncError('dial', 'Cloud metadata addresses are not allowed')
+    }
+    if (!isPrivateOrTailscaleIpv4(ipv4)) {
+      throw new PeerSyncError('dial', 'Public addresses are not allowed')
+    }
+    return ipv4.join('.')
+  }
+  const hextets = parseIpv6(lower)
+  if (!hextets) throw new PeerSyncError('dial', 'Dial address is not an IP address')
+  if (isIpv4Mapped(hextets)) {
+    throw new PeerSyncError('dial', 'IPv4-mapped IPv6 addresses are not allowed')
+  }
+  if (isNat64(hextets)) throw new PeerSyncError('dial', 'NAT64 addresses are not allowed')
+  if (hextets.every((part) => part === 0)) {
+    throw new PeerSyncError('dial', 'Unspecified addresses are not allowed')
+  }
+  if (isIpv6Loopback(hextets)) {
+    if (options?.allowLoopback) return '::1'
+    throw new PeerSyncError('dial', 'Loopback addresses are not allowed')
+  }
+  if (isCloudMetadataIpv6(hextets)) {
+    throw new PeerSyncError('dial', 'Cloud metadata addresses are not allowed')
+  }
+  if (!isPrivateOrTailscaleIpv6(hextets)) {
+    throw new PeerSyncError('dial', 'Public addresses are not allowed')
+  }
+  return canonicalIpv6(hextets)
+}
+
+function isIpv4Mapped(hextets: number[]): boolean {
+  return hextets[0] === 0
+    && hextets[1] === 0
+    && hextets[2] === 0
+    && hextets[3] === 0
+    && hextets[4] === 0
+    && hextets[5] === 0xffff
+}
+
+/** Well-known NAT64 prefixes `64:ff9b::/96` and `64:ff9b:1::/48`. */
+function isNat64(hextets: number[]): boolean {
+  if (hextets[0] !== 0x64 || hextets[1] !== 0xff9b) return false
+  if (hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0) return true
+  return hextets[2] === 1
+}
+
+function isIpv6Loopback(hextets: number[]): boolean {
+  return hextets.slice(0, 7).every((part) => part === 0) && hextets[7] === 1
+}
+
 function isAllowedHostname(host: string): boolean {
   if (host.length === 0 || host.length > 253 || host.endsWith('.')) return false
   const labels = host.split('.')

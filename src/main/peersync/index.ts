@@ -1,6 +1,6 @@
 /**
- * PeerSync foundation: local identity, invite tokens, and the paired-peer store.
- * No sockets, IPC, or UI. Direct LAN/Tailscale DM is a later layer.
+ * PeerSync: local identity, invite tokens, the paired-peer store, and direct
+ * LAN/Tailscale human DMs. Group rooms and bot dispatch are later layers.
  */
 export { PeerSyncError, isPeerSyncError } from './errors'
 export type { PeerSyncErrorCode } from './errors'

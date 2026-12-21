@@ -20,6 +20,36 @@ interface WrittenRoomShard {
   messages: RoomMessage[]
   /** Number of persisted messages, mirrored in the envelope manifest. */
   count: number
+  /** Number of leading messages dropped by quota compaction (used to rebase cursors). */
+  trimmed?: number
+}
+
+/**
+ * Adjusts `members[].cursor` and `memory.coveredCount` after `trimmedCount`
+ * leading messages are dropped from a room's transcript shard so persisted
+ * cursors keep pointing at the same logical unseen messages.
+ */
+export function rebaseRoomAfterFrontTrim(room: CollabRoom, trimmedCount: number, retainedCount?: number): CollabRoom {
+  if (trimmedCount <= 0) return room
+  const members = Array.isArray(room.members)
+    ? room.members.map((m) => {
+        if (!m || typeof m !== 'object') return m
+        const raw = typeof m.cursor === 'number' && Number.isFinite(m.cursor) ? m.cursor : 0
+        const rebased = Math.max(0, raw - trimmedCount)
+        const cursor = retainedCount !== undefined ? Math.min(rebased, retainedCount) : rebased
+        return cursor === m.cursor ? m : { ...m, cursor }
+      })
+    : room.members
+  const memory = room.memory && typeof room.memory === 'object'
+    ? {
+        ...room.memory,
+        coveredCount: Math.min(
+          retainedCount ?? Number.MAX_SAFE_INTEGER,
+          Math.max(0, (typeof room.memory.coveredCount === 'number' && Number.isFinite(room.memory.coveredCount) ? room.memory.coveredCount : 0) - trimmedCount)
+        )
+      }
+    : room.memory
+  return { ...room, members, ...(memory ? { memory } : {}) }
 }
 
 const QUOTA_FALLBACK_BYTES = 4 * 1024 * 1024
@@ -271,13 +301,13 @@ export function createShardedRoomStorage(opts: {
       if (compacted.count === 0) {
         try { store.removeItem(key) } catch { /* best effort */ }
         shardTierByRoom.set(room.id, tier)
-        return { room, messages, count: 0 }
+        return { room, messages, count: 0, trimmed: messages.length }
       }
       if (tier < serializer.compactionTiers - 1 && compacted.json.length * 2 > compacted.bytes) continue
       try {
         store.setItem(key, compacted.json)
         shardTierByRoom.set(room.id, tier)
-        return { room, messages, count: compacted.count }
+        return { room, messages, count: compacted.count, trimmed: messages.length - compacted.count }
       } catch (error) {
         if (!isQuotaError(error)) throw error
       }
@@ -329,7 +359,10 @@ export function createShardedRoomStorage(opts: {
         }
         const shard = shards.get(entry.room.id)
         if (shard && shard.count > 0) manifest[entry.room.id] = shard.count
-        stubJson.push(serializer.serializeRoomStub(entry.room))
+        const stubRoom = shard && (shard.trimmed ?? 0) > 0
+          ? rebaseRoomAfterFrontTrim(entry.room, shard.trimmed!, shard.count)
+          : entry.room
+        stubJson.push(serializer.serializeRoomStub(stubRoom))
       }
       const envelopeJson = serializer.serializeEnvelope(value, stubJson, manifest)
       if (envelopeJson === lastEnvelopeJson && globalTier === 0) return
@@ -446,9 +479,23 @@ export function createShardedRoomStorage(opts: {
           if (shardRaw) {
             const shard = JSON.parse(shardRaw) as unknown
             if (Array.isArray(shard)) {
-              const nextRoom = { ...room, messages: shard as RoomMessage[] }
-              restoredShards.set(room.id, shard.length)
-              writtenShards.set(room.id, { room: nextRoom, messages: shard as RoomMessage[], count: shard.length })
+              const messages = shard as RoomMessage[]
+              const covered = typeof room.memory?.coveredCount === 'number' && Number.isFinite(room.memory.coveredCount)
+                ? room.memory.coveredCount
+                : undefined
+              const maxCursor = Array.isArray(room.members)
+                ? Math.max(0, ...room.members.map((m) => (typeof m?.cursor === 'number' && Number.isFinite(m.cursor) ? m.cursor : 0)))
+                : 0
+              const legacyTrimmed = covered !== undefined && covered > messages.length
+                ? covered - messages.length
+                : covered === undefined && maxCursor > messages.length
+                  ? maxCursor - messages.length
+                  : 0
+              const nextRoom = legacyTrimmed > 0
+                ? rebaseRoomAfterFrontTrim({ ...room, messages }, legacyTrimmed, messages.length)
+                : { ...room, messages }
+              restoredShards.set(room.id, messages.length)
+              writtenShards.set(room.id, { room: nextRoom, messages, count: messages.length })
               return nextRoom
             }
           }

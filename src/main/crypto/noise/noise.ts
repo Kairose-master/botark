@@ -3,6 +3,13 @@
  * (js/2iv-bzae6ju_t.js). AES-GCM, empty AD for transport, nonce = u64 BE at
  * IV bytes 4..11.
  *
+ * Also Noise_IK_25519_AESGCM_SHA256 and Noise_IKpsk2_25519_AESGCM_SHA256
+ * (initiator and responder). Those patterns take an injected static key.
+ * `expectedRemoteStatic` is pinned: a mismatch calls `destroy()` and throws.
+ * IKpsk2 mixes the 32-byte PSK with MixKeyAndHash at the `psk2` token
+ * (end of message 2, before that message's payload).
+ * XX's empty-prologue path is unchanged, including Muse's ephemeral static.
+ *
  * `new NoiseXXInitiator()` keeps Muse's empty prologue and generates a fresh
  * static key inside `writeMessage3`. Callers may inject a persistent X25519
  * static key and an optional prologue. Injected key bytes are copied.
@@ -91,6 +98,19 @@ function hkdf2(ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array] {
     const o1 = hmac(temp, Uint8Array.of(1))
     const o2 = hmac(temp, concat(o1, Uint8Array.of(2)))
     return [o1, o2]
+  } finally {
+    temp.fill(0)
+  }
+}
+
+/** Noise HKDF with three outputs (MixKeyAndHash). The intermediate HMAC key is wiped. */
+function hkdf3(ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array, Uint8Array] {
+  const temp = hmac(ck, ikm)
+  try {
+    const o1 = hmac(temp, Uint8Array.of(1))
+    const o2 = hmac(temp, concat(o1, Uint8Array.of(2)))
+    const o3 = hmac(temp, concat(o2, Uint8Array.of(3)))
+    return [o1, o2, o3]
   } finally {
     temp.fill(0)
   }
@@ -340,18 +360,22 @@ class SymmetricState {
   private ck: Uint8Array
   private cs = new CipherState()
   private destroyed = false
+  private readonly label: string
 
-  constructor(prologue: Uint8Array = EMPTY) {
-    const name = new TextEncoder().encode(PROTOCOL)
+  constructor(prologue: Uint8Array = EMPTY, protocol = PROTOCOL, label = 'NoiseXX') {
+    this.label = label
+    const name = new TextEncoder().encode(protocol)
+    // XX's name is 28 bytes. IK is 28. IKpsk2 is exactly 32. All pad, none are hashed.
+    if (name.byteLength > 32) throw new Error(`${label}: protocol name is too long`)
     const padded = new Uint8Array(32)
-    padded.set(name) // name is exactly 28 bytes → zero-padded
+    padded.set(name) // zero-padded when the name is shorter than HASHLEN
     this.h = padded
     this.ck = new Uint8Array(padded)
     this.mixHash(prologue)
   }
 
   private assertLive(): void {
-    if (this.destroyed) throw new Error('NoiseXX: destroyed')
+    if (this.destroyed) throw new Error(`${this.label}: destroyed`)
   }
 
   mixHash(data: Uint8Array): void {
@@ -376,6 +400,22 @@ class SymmetricState {
     }
   }
 
+  /** Noise `MixKeyAndHash`. Used by the IKpsk2 `psk` token. XX never calls this. */
+  mixKeyAndHash(ikm: Uint8Array): void {
+    this.assertLive()
+    const [ck, tempH, tempK] = hkdf3(this.ck, ikm)
+    this.ck.fill(0)
+    this.ck = ck
+    try {
+      this.mixHash(tempH)
+      this.cs.destroy()
+      this.cs = new CipherState(tempK)
+    } finally {
+      tempH.fill(0)
+      tempK.fill(0)
+    }
+  }
+
   encryptAndHash(p: Uint8Array): Uint8Array {
     this.assertLive()
     const c = this.cs.encryptWithAd(this.h, p)
@@ -391,11 +431,11 @@ class SymmetricState {
   }
 
   /** Returns initiator-send and responder-send keys. Sources are wiped. */
-  split(): [CipherState, CipherState] {
+  split(options?: CipherStateOptions): [CipherState, CipherState] {
     this.assertLive()
     const [k1, k2] = hkdf2(this.ck, EMPTY)
     try {
-      return [new CipherState(k1), new CipherState(k2)]
+      return [new CipherState(k1, options), new CipherState(k2, options)]
     } finally {
       k1.fill(0)
       k2.fill(0)
@@ -624,4 +664,329 @@ export class NoiseXXResponder {
     this.rs = null
     this.ss.destroy()
   }
+}
+
+const IK_PROTOCOL = 'Noise_IK_25519_AESGCM_SHA256'
+const IKPSK2_PROTOCOL = 'Noise_IKpsk2_25519_AESGCM_SHA256'
+
+export type NoisePayload = Uint8Array | ((handshakeHash: Uint8Array) => Uint8Array)
+
+export interface NoiseReadResult {
+  payload: Uint8Array
+  /** Handshake hash used as AEAD associated data, captured before the payload was mixed in. */
+  handshakeHash: Uint8Array
+}
+
+export interface NoiseIKOptions {
+  staticKey: NoiseStaticKeyPair
+  /**
+   * Initiator: responder static from the `<- s` pre-message. Required.
+   * Responder: not a DH input. The pre-message is the local static key.
+   */
+  remoteStatic?: Uint8Array
+  /**
+   * Pinned remote static. Initiator: must equal `remoteStatic`.
+   * Responder: the decrypted initiator static must match or `destroy()` runs.
+   */
+  expectedRemoteStatic?: Uint8Array
+  prologue?: Uint8Array
+  /** Applied to the transport ciphers returned by `split()`. */
+  transportNonce?: CipherStateOptions
+}
+
+export interface NoiseIKpsk2Options extends NoiseIKOptions {
+  /** 32-byte pre-shared key mixed at the IKpsk2 `psk` token. Copied. */
+  psk: Uint8Array
+}
+
+function resolvePayload(ss: SymmetricState, payload: NoisePayload, label: string): Uint8Array {
+  if (payload instanceof Uint8Array) return payload
+  if (typeof payload === 'function') return payload(ss.handshakeHash())
+  throw new Error(`${label}: payload must be bytes or a builder`)
+}
+
+function copyPsk(psk: Uint8Array, label: string): Uint8Array {
+  if (!(psk instanceof Uint8Array) || psk.byteLength !== 32) throw new Error(`${label}: psk must be 32 bytes`)
+  return new Uint8Array(psk)
+}
+
+function copyRemote(remote: Uint8Array | undefined, label: string, required: boolean): Uint8Array | null {
+  if (remote === undefined) {
+    if (required) throw new Error(`${label}: remote static key is required`)
+    return null
+  }
+  if (!(remote instanceof Uint8Array) || remote.byteLength !== 32) {
+    throw new Error(`${label}: remote static key must be 32 bytes`)
+  }
+  return new Uint8Array(remote)
+}
+
+/**
+ * Noise_IK and Noise_IKpsk2.
+ *   <- s
+ *   -> e, es, s, ss
+ *   <- e, ee, se          (IK)
+ *   <- e, ee, se, psk     (IKpsk2; MixKeyAndHash before the message-2 payload)
+ * `split()` returns [send, recv] for both roles.
+ * A pinned static mismatch calls `destroy()` before the error propagates.
+ */
+class NoiseIkHandshake {
+  private ss!: SymmetricState
+  private readonly label: string
+  private readonly pattern: 'IK' | 'IKpsk2'
+  private readonly role: 'initiator' | 'responder'
+  private readonly transportNonce?: CipherStateOptions
+  private e: X25519Pair | null = null
+  private s: X25519Pair | null = null
+  private re: Uint8Array | null = null
+  private rs: Uint8Array | null = null
+  private psk: Uint8Array | null = null
+  private expectedRemoteStatic: Uint8Array | null = null
+  private phase = 1
+  private destroyed = false
+
+  constructor(pattern: 'IK' | 'IKpsk2', role: 'initiator' | 'responder', options: NoiseIKOptions & { psk?: Uint8Array }) {
+    this.pattern = pattern
+    this.role = role
+    this.label = pattern === 'IKpsk2' ? 'NoiseIKpsk2' : 'NoiseIK'
+    if (typeof options !== 'object' || options === null || options instanceof Uint8Array || Array.isArray(options)) {
+      throw new Error(`${this.label}: options must be an object`)
+    }
+    if (options.staticKey === undefined) throw new Error(`${this.label}: staticKey is required`)
+    this.transportNonce = options.transportNonce
+    const prologue = resolvePrologue(options.prologue)
+    if (pattern === 'IKpsk2') {
+      if (options.psk === undefined) throw new Error(`${this.label}: psk must be 32 bytes`)
+      this.psk = copyPsk(options.psk, this.label)
+    } else if (options.psk !== undefined) {
+      throw new Error(`${this.label}: psk is only valid for IKpsk2`)
+    }
+    let staticKey: X25519Pair
+    try {
+      staticKey = importStaticKey(options.staticKey)
+    } catch (error) {
+      this.psk?.fill(0)
+      throw error
+    }
+    this.s = staticKey
+    try {
+      this.ss = new SymmetricState(prologue, pattern === 'IKpsk2' ? IKPSK2_PROTOCOL : IK_PROTOCOL, this.label)
+    } catch (error) {
+      destroyPair(this.s)
+      this.s = null
+      this.psk?.fill(0)
+      throw error
+    }
+    const remote = copyRemote(options.remoteStatic, this.label, role === 'initiator')
+    const expected = copyRemote(options.expectedRemoteStatic, this.label, false)
+    try {
+      if (role === 'initiator') {
+        if (expected && remote && !equalBytes(expected, remote)) {
+          throw new Error(`${this.label}: remote static key mismatch`)
+        }
+        this.rs = remote
+        this.expectedRemoteStatic = expected ?? (remote ? new Uint8Array(remote) : null)
+        this.ss.mixHash(remote!)
+      } else {
+        this.expectedRemoteStatic = expected
+        this.ss.mixHash(this.s.pub)
+        remote?.fill(0)
+      }
+    } catch (error) {
+      remote?.fill(0)
+      if (expected && expected !== this.expectedRemoteStatic) expected.fill(0)
+      this.destroy()
+      throw error
+    }
+  }
+
+  private assertLive(): void {
+    if (this.destroyed) throw new Error(`${this.label}: destroyed`)
+  }
+
+  writeMessage1(payload: NoisePayload): Uint8Array {
+    this.assertLive()
+    if (this.role !== 'initiator' || this.phase !== 1 || !this.s || !this.rs) {
+      throw new Error(`${this.label}: writeMessage1 wrong phase`)
+    }
+    this.e = genX25519()
+    this.ss.mixHash(this.e.pub)
+    mixKeyDh(this.ss, this.e.priv, this.rs)
+    const encS = this.ss.encryptAndHash(this.s.pub)
+    mixKeyDh(this.ss, this.s.priv, this.rs)
+    const plaintext = resolvePayload(this.ss, payload, this.label)
+    const encPayload = this.ss.encryptAndHash(plaintext)
+    this.phase = 2
+    return concat(this.e.pub, encS, encPayload)
+  }
+
+  readMessage1(message: Uint8Array): NoiseReadResult {
+    this.assertLive()
+    if (this.role !== 'responder' || this.phase !== 1 || !this.s) {
+      throw new Error(`${this.label}: readMessage1 wrong phase`)
+    }
+    if (message.byteLength < 96) throw new Error(`${this.label}: message 1 too short (${message.byteLength})`)
+    this.re = message.slice(0, 32)
+    this.ss.mixHash(this.re)
+    mixKeyDh(this.ss, this.s.priv, this.re)
+    let remoteStatic: Uint8Array
+    try {
+      remoteStatic = this.ss.decryptAndHash(message.subarray(32, 80))
+    } catch (error) {
+      this.destroy()
+      throw error
+    }
+    if (this.expectedRemoteStatic && !equalBytes(remoteStatic, this.expectedRemoteStatic)) {
+      remoteStatic.fill(0)
+      this.destroy()
+      throw new Error(`${this.label}: remote static key mismatch`)
+    }
+    this.rs = remoteStatic
+    mixKeyDh(this.ss, this.s.priv, remoteStatic)
+    const handshakeHash = this.ss.handshakeHash()
+    let plaintext: Uint8Array
+    try {
+      plaintext = this.ss.decryptAndHash(message.subarray(80))
+    } catch (error) {
+      this.destroy()
+      throw error
+    }
+    this.phase = 2
+    return { payload: plaintext, handshakeHash }
+  }
+
+  writeMessage2(payload: NoisePayload): Uint8Array {
+    this.assertLive()
+    if (this.role !== 'responder' || this.phase !== 2 || !this.re || !this.rs) {
+      throw new Error(`${this.label}: writeMessage2 wrong phase`)
+    }
+    this.e = genX25519()
+    this.ss.mixHash(this.e.pub)
+    mixKeyDh(this.ss, this.e.priv, this.re)
+    mixKeyDh(this.ss, this.e.priv, this.rs)
+    this.mixPsk()
+    const plaintext = resolvePayload(this.ss, payload, this.label)
+    const encPayload = this.ss.encryptAndHash(plaintext)
+    this.phase = 3
+    return concat(this.e.pub, encPayload)
+  }
+
+  readMessage2(message: Uint8Array): NoiseReadResult {
+    this.assertLive()
+    if (this.role !== 'initiator' || this.phase !== 2 || !this.e || !this.s) {
+      throw new Error(`${this.label}: readMessage2 wrong phase`)
+    }
+    if (message.byteLength < 48) throw new Error(`${this.label}: message 2 too short (${message.byteLength})`)
+    this.re = message.slice(0, 32)
+    this.ss.mixHash(this.re)
+    mixKeyDh(this.ss, this.e.priv, this.re)
+    mixKeyDh(this.ss, this.s.priv, this.re)
+    this.mixPsk()
+    const handshakeHash = this.ss.handshakeHash()
+    let plaintext: Uint8Array
+    try {
+      plaintext = this.ss.decryptAndHash(message.subarray(32))
+    } catch (error) {
+      this.destroy()
+      throw error
+    }
+    this.phase = 3
+    return { payload: plaintext, handshakeHash }
+  }
+
+  /** Returns [send, recv]. */
+  split(): [CipherState, CipherState] {
+    this.assertLive()
+    if (this.phase !== 3) throw new Error(`${this.label}: split wrong phase`)
+    this.phase = 4
+    const [initSend, respSend] = this.ss.split(this.transportNonce)
+    return this.role === 'initiator' ? [initSend, respSend] : [respSend, initSend]
+  }
+
+  remoteStatic(): Uint8Array | null {
+    this.assertLive()
+    return this.rs ? new Uint8Array(this.rs) : null
+  }
+
+  handshakeHash(): Uint8Array {
+    this.assertLive()
+    return this.ss.handshakeHash()
+  }
+
+  /** Idempotent. Zeroes handshake-owned secrets, including the copied PSK. Transport ciphers from `split()` stay usable. */
+  destroy(): void {
+    if (this.destroyed) return
+    this.destroyed = true
+    destroyPair(this.e)
+    destroyPair(this.s)
+    this.e = null
+    this.s = null
+    this.re = null
+    if (this.rs) this.rs.fill(0)
+    this.rs = null
+    if (this.expectedRemoteStatic) this.expectedRemoteStatic.fill(0)
+    this.expectedRemoteStatic = null
+    if (this.psk) this.psk.fill(0)
+    this.psk = null
+    this.ss?.destroy()
+    this.ss = undefined as unknown as SymmetricState
+  }
+
+  private mixPsk(): void {
+    if (this.pattern !== 'IKpsk2') return
+    if (!this.psk) throw new Error(`${this.label}: psk must be 32 bytes`)
+    this.ss.mixKeyAndHash(this.psk)
+  }
+}
+
+export class NoiseIKInitiator {
+  private readonly inner: NoiseIkHandshake
+  constructor(options: NoiseIKOptions) {
+    this.inner = new NoiseIkHandshake('IK', 'initiator', options)
+  }
+  writeMessage1(payload: NoisePayload): Uint8Array { return this.inner.writeMessage1(payload) }
+  readMessage2(message: Uint8Array): NoiseReadResult { return this.inner.readMessage2(message) }
+  split(): [CipherState, CipherState] { return this.inner.split() }
+  remoteStatic(): Uint8Array | null { return this.inner.remoteStatic() }
+  handshakeHash(): Uint8Array { return this.inner.handshakeHash() }
+  destroy(): void { this.inner.destroy() }
+}
+
+export class NoiseIKResponder {
+  private readonly inner: NoiseIkHandshake
+  constructor(options: NoiseIKOptions) {
+    this.inner = new NoiseIkHandshake('IK', 'responder', options)
+  }
+  readMessage1(message: Uint8Array): NoiseReadResult { return this.inner.readMessage1(message) }
+  writeMessage2(payload: NoisePayload): Uint8Array { return this.inner.writeMessage2(payload) }
+  split(): [CipherState, CipherState] { return this.inner.split() }
+  remoteStatic(): Uint8Array | null { return this.inner.remoteStatic() }
+  handshakeHash(): Uint8Array { return this.inner.handshakeHash() }
+  destroy(): void { this.inner.destroy() }
+}
+
+export class NoiseIKpsk2Initiator {
+  private readonly inner: NoiseIkHandshake
+  constructor(options: NoiseIKpsk2Options) {
+    this.inner = new NoiseIkHandshake('IKpsk2', 'initiator', options)
+  }
+  writeMessage1(payload: NoisePayload): Uint8Array { return this.inner.writeMessage1(payload) }
+  readMessage2(message: Uint8Array): NoiseReadResult { return this.inner.readMessage2(message) }
+  split(): [CipherState, CipherState] { return this.inner.split() }
+  remoteStatic(): Uint8Array | null { return this.inner.remoteStatic() }
+  handshakeHash(): Uint8Array { return this.inner.handshakeHash() }
+  destroy(): void { this.inner.destroy() }
+}
+
+export class NoiseIKpsk2Responder {
+  private readonly inner: NoiseIkHandshake
+  constructor(options: NoiseIKpsk2Options) {
+    this.inner = new NoiseIkHandshake('IKpsk2', 'responder', options)
+  }
+  readMessage1(message: Uint8Array): NoiseReadResult { return this.inner.readMessage1(message) }
+  writeMessage2(payload: NoisePayload): Uint8Array { return this.inner.writeMessage2(payload) }
+  split(): [CipherState, CipherState] { return this.inner.split() }
+  remoteStatic(): Uint8Array | null { return this.inner.remoteStatic() }
+  handshakeHash(): Uint8Array { return this.inner.handshakeHash() }
+  destroy(): void { this.inner.destroy() }
 }

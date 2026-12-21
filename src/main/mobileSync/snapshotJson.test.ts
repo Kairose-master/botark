@@ -186,6 +186,15 @@ describe('MobileSnapshotJsonEncoder', () => {
           tasks: [{ id: 't1', assigneeBotId: 'bot_"1"', assigneeName: 'Muse', prompt: 'Review', assignedBy: 'User', state: 'working' }],
           messages: [{ id: 'rm1', author: 'Muse', text: 'Checking "quotes" & 中文', createdAt: 5 }],
           liveReply: { id: 'live_1', author: 'Muse', text: 'Draft 1' },
+          memory: {
+            coveredCount: 12,
+            foldedCount: 12,
+            decisions: ['[Muse] Ship "v1"'],
+            artifacts: ['docs/spec.md'],
+            digest: ['#1 Muse: Started'],
+            notes: 'Keep quotes "intact"',
+            updatedAtMs: 9
+          },
           updatedAtMs: 10
         },
         {
@@ -221,6 +230,18 @@ describe('MobileSnapshotJsonEncoder', () => {
     }
     expect(encoder.encodeSnapshotEvent(roomStream, 2)).toBe(
       JSON.stringify({ type: 'snapshot', snapshot: roomStream, snapshotRevision: 2 })
+    )
+
+    const memoryUpdated: MobileWorkspaceSnapshot = {
+      ...roomStream,
+      updatedAtMs: roomStream.updatedAtMs + 1,
+      rooms: [
+        { ...roomStream.rooms![0]!, memory: { ...roomStream.rooms![0]!.memory!, coveredCount: 13, foldedCount: 13 } },
+        roomStream.rooms![1]!
+      ]
+    }
+    expect(encoder.encodeSnapshotEvent(memoryUpdated, 22)).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: memoryUpdated, snapshotRevision: 22 })
     )
 
     // Bot-only update: same rooms array ref, new message tail.

@@ -11,6 +11,7 @@ import { createSeed } from '@/data/seed'
 import { t } from '@/lib/i18n'
 import type { AccountDraft, Bot, BotAccount, BotGroup, ChatMessage, ChatReplyTarget, NewBotInput } from '@/types'
 import { getEventBot } from '@/services/sessionEvents'
+import { usePeerSelection } from '@/services/peerSelection'
 import {
   disambiguateDsBotName, disambiguateGrokBotName, dsBotNamesForOtherAccounts, grokNamesForOtherAccounts,
   isCuePlaceholderAgentId, isGenericDsBotName, isGenericGrokName, materializeAccounts,
@@ -157,6 +158,7 @@ export interface BotHubState {
     | 'dispatch-mcp'
     | 'credential-vault'
     | 'mobile-sync'
+    | 'peer-sync'
     | 'proxy-pool'
   /** Active document/article opened in the right-side Split-Pane Document Canvas. */
   activeDocument: import('@/components/chat/NativeDocumentDialog').NativeDocumentTarget | null
@@ -218,6 +220,7 @@ export interface BotHubState {
       | 'dispatch-mcp'
       | 'credential-vault'
       | 'mobile-sync'
+      | 'peer-sync'
       | 'proxy-pool'
   ) => void
   openPalette: (query?: string) => void
@@ -1151,6 +1154,7 @@ export const useBotStore = create<BotHubState>()(
       }),
 
     selectBot: (botId) => {
+      usePeerSelection.getState().clear()
       const prevBotId = get().selectedBotId
       const prevWebOpen = get().webSessionOpen
       set((state) => {
