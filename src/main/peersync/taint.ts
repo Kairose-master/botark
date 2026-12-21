@@ -27,7 +27,7 @@ export function displayRemoteRoomText(body: string): string {
  * characters and the full-width at-sign.
  */
 export function ingestRemoteRoomText(body: string): TaintedPeerText {
-  const quoted = stripInvisible(body).split('\n').map((line) => {
+  const quoted = stripInvisible(body).split(/\r\n|[\n\r\u2028\u2029]/).map((line) => {
     if (quotesAsData(line)) return `'${line}`
     return line
   }).join('\n')

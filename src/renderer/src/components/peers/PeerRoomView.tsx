@@ -59,7 +59,7 @@ function RoomConversation({ room }: { room: PeerRoom }) {
   const [body, setBody] = useState('')
   const [error, setError] = useState<string>()
   const sync = getBridge()?.peerSync
-  const open = !room.left && !room.adminRevoked
+  const open = !room.left && !room.adminRevoked && !room.conflict
   const names = new Map(room.members.map((member) => [member.peerId, member.label || member.peerId.slice(0, 8)]))
   return (
     <div className="flex h-full min-h-0 flex-col bg-main">
@@ -116,7 +116,7 @@ function RoomConversation({ room }: { room: PeerRoom }) {
               </ul>
             </>
           )}
-          {room.role === 'admin' && !room.left && <AddMember roomId={room.roomId} taken={room.members.map((member) => member.peerId)} />}
+          {room.role === 'admin' && !room.left && !room.conflict && <AddMember roomId={room.roomId} taken={room.members.map((member) => member.peerId)} />}
         </aside>
       </div>
       <form
@@ -154,7 +154,7 @@ function RoomControls({ room }: { room: PeerRoom }) {
   if (!sync) return null
   return (
     <div className="flex flex-wrap items-center gap-2">
-      {room.role === 'admin' && !room.left && renaming && (
+      {room.role === 'admin' && !room.left && !room.conflict && renaming && (
         <form
           className="flex gap-2"
           onSubmit={(event) => {
@@ -171,7 +171,7 @@ function RoomControls({ room }: { room: PeerRoom }) {
           <Button size="sm" type="submit" variant="primary">{tr('Rename room')}</Button>
         </form>
       )}
-      {room.role === 'admin' && !room.left && !renaming && (
+      {room.role === 'admin' && !room.left && !room.conflict && !renaming && (
         <Button size="sm" onClick={() => setRenaming(true)}>{tr('Rename room')}</Button>
       )}
       <Button size="sm" onClick={() => void sync.setRoomMuted(room.roomId, !room.muted)}>
@@ -183,7 +183,7 @@ function RoomControls({ room }: { room: PeerRoom }) {
       {room.role === 'admin' && !room.left && room.members.some((member) => !member.linked) && (
         <p className="basis-full text-[12px] text-ink-secondary">{tr('Some members are not directly connected. They may stop receiving this room after you leave.')}</p>
       )}
-      {!room.left && (
+      {!room.left && !room.conflict && (
         <Button size="sm" variant="danger" onClick={() => void sync.leaveRoom(room.roomId)}>{tr('Leave room')}</Button>
       )}
     </div>
@@ -196,8 +196,10 @@ function AddMember({ roomId, taken }: { roomId: string; taken: readonly string[]
   const [peerId, setPeerId] = useState('')
   const [error, setError] = useState<string>()
   const sync = getBridge()?.peerSync
-  const candidates = (state?.peers ?? []).filter((peer) => peer.status === 'paired' && peer.remoteAccepted && !taken.includes(peer.peerId))
-  if (!sync || candidates.length === 0) return null
+  const paired = (state?.peers ?? []).filter((peer) => peer.status === 'paired' && peer.remoteAccepted && !taken.includes(peer.peerId))
+  const candidates = paired.filter((peer) => peer.caps.includes('room.v1'))
+  const dmOnly = paired.filter((peer) => !peer.caps.includes('room.v1'))
+  if (!sync || (candidates.length === 0 && dmOnly.length === 0)) return null
   return (
     <form
       className="mt-4 space-y-2"
@@ -225,7 +227,11 @@ function AddMember({ roomId, taken }: { roomId: string; taken: readonly string[]
         {candidates.map((peer) => (
           <option key={peer.peerId} value={peer.peerId}>{peer.label || peer.peerId.slice(0, 8)}</option>
         ))}
+        {dmOnly.map((peer) => (
+          <option key={peer.peerId} value={peer.peerId} disabled>{peer.label || peer.peerId.slice(0, 8)}</option>
+        ))}
       </select>
+      {dmOnly.length > 0 && <p className="text-[12px] text-ink-muted">{tr('This desktop does not support group rooms')}</p>}
       <Button size="sm" type="submit" variant="primary" disabled={peerId === ''}>{tr('Add member')}</Button>
       {error && <p className="text-[12px] text-status-error">{error}</p>}
     </form>

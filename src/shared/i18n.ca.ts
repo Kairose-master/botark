@@ -2766,4 +2766,5 @@ export const CA: Record<string, string> = {
   "The room admin was revoked": "S'ha revocat l'administrador de la sala",
   "This room is no longer available": "Aquesta sala ja no està disponible",
   "Some members are not directly connected. They may stop receiving this room after you leave.": "Alguns membres no estan connectats directament. Pot ser que deixin de rebre aquesta sala quan marxis.",
+  "This desktop does not support group rooms": "Aquest escriptori no admet sales de grup",
 }

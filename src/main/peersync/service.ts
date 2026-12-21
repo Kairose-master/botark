@@ -41,6 +41,7 @@ import {
   MAX_CONCURRENT_HANDSHAKES,
   OUTBOX_BUFFER_CAP,
   OUTBOX_PER_PEER,
+  ROSTER_OUTBOX_PER_PEER,
   PEER_SYNC_MAX_PAYLOAD,
   PEER_SYNC_PATH,
   PEER_SYNC_PORT,
@@ -110,6 +111,8 @@ export class PeerSyncService {
   private readonly handshakes = new Set<WebSocket>()
   /** Inbound acks held until the transcript and seen.json flush. */
   private readonly pendingAcks: Array<{ peerId: string; id: string }> = []
+  /** Room message acks held until the room transcript flush. */
+  private readonly pendingRoomAcks: Array<{ peerId: string; id: string }> = []
   private readonly rooms: RoomHub
   /** Serializes start and stop so an older stop cannot clear a newer listener. */
   private gate: Promise<unknown> = Promise.resolve()
@@ -160,9 +163,20 @@ export class PeerSyncService {
           throw new PeerSyncError('room-invalid', 'Room frame is missing an id')
         }
         const body = Buffer.from(encodeFrame(frame)).toString('utf8')
-        this.files.enqueue({ id: frame.id, peerId, body, createdAt: this.now(), channel: 'room' }, OUTBOX_PER_PEER)
+        const roster = frame.type === 'room.roster'
+        this.files.enqueue({
+          id: frame.id,
+          peerId,
+          body,
+          createdAt: this.now(),
+          channel: roster ? 'room-roster' : 'room'
+        }, roster ? ROSTER_OUTBOX_PER_PEER : OUTBOX_PER_PEER)
         this.flush(peerId)
-      }
+      },
+      dropRosterFrames: (peerId, roomId) => this.files.dropRosterFrames(peerId, roomId)
+    }, {
+      flushDelayMs: options.flushDelayMs ?? 50,
+      onDurable: () => this.deliverPendingRoomAcks()
     })
   }
 
@@ -177,7 +191,8 @@ export class PeerSyncService {
         sas: this.files.sas(peer.peerId),
         remoteAccepted: this.files.remoteAccepted(peer.peerId),
         connected: this.links.has(peer.peerId),
-        endpoints: peer.endpoints
+        endpoints: peer.endpoints,
+        caps: this.files.caps(peer.peerId) ?? []
       }
     })
     const rooms = this.rooms.snapshot()
@@ -275,11 +290,13 @@ export class PeerSyncService {
     this.handshakes.clear()
     try {
       // Links are still open, so a clean shutdown can ack what this flush just made durable.
+      this.rooms.flush()
       this.files.flush()
     } finally {
       for (const link of this.links.values()) this.closeLink(link)
       this.links.clear()
       this.pendingAcks.length = 0
+      this.pendingRoomAcks.length = 0
       if (this.wss) {
         for (const client of this.wss.clients) terminateQuietly(client)
       }
@@ -761,6 +778,7 @@ export class PeerSyncService {
     }
     this.links.set(open.peerId, link)
     this.files.setCaps(open.peerId, open.caps)
+    this.rooms.resync(open.peerId)
     ws.on('message', (data, isBinary) => this.onMessage(link, data, isBinary))
     ws.on('close', () => {
       if (this.links.get(open.peerId)?.ws === ws) this.links.delete(open.peerId)
@@ -804,7 +822,15 @@ export class PeerSyncService {
       return
     }
     if (frame.type === 'ack') {
-      this.files.acknowledge(link.peerId, frame.id)
+      const removed = this.files.acknowledge(link.peerId, frame.id)
+      if (removed?.channel === 'room-roster') {
+        try {
+          const parsed = decodeFrame(Buffer.from(removed.body, 'utf8'))
+          if (parsed.type === 'room.roster') this.rooms.noteRosterAck(link.peerId, parsed.roomId, parsed.epoch)
+        } catch {
+          /* A bad outbox row is already gone. */
+        }
+      }
       this.maybeRehandshake(link)
       this.pump(link.peerId)
       return
@@ -833,7 +859,15 @@ export class PeerSyncService {
       }
       try {
         const outcome = this.rooms.ingest(link.peerId, frame)
-        if (outcome.disposition !== 'retry') this.sendAck(link, frame.id)
+        if (outcome.disposition === 'retry') {
+          this.publish()
+          return
+        }
+        if (outcome.disposition === 'applied' && this.rooms.messagePending(frame.id)) {
+          this.pendingRoomAcks.push({ peerId: link.peerId, id: frame.id })
+        } else {
+          this.sendAck(link, frame.id)
+        }
       } catch {
         /* A room frame must not take down the process. A retry stays in the sender outbox. */
       }
@@ -869,6 +903,15 @@ export class PeerSyncService {
     }
   }
 
+  private deliverPendingRoomAcks(): void {
+    const batch = this.pendingRoomAcks.splice(0)
+    for (const ack of batch) {
+      const link = this.links.get(ack.peerId)
+      if (!link) continue
+      this.sendAck(link, ack.id)
+    }
+  }
+
   private deliverPendingAcks(): void {
     const batch = this.pendingAcks.splice(0)
     for (const ack of batch) {
@@ -898,7 +941,7 @@ export class PeerSyncService {
     }
     const next = this.files.nextOutbox(peerId)
     if (!next) return
-    if (next.channel === 'room') {
+    if (next.channel === 'room' || next.channel === 'room-roster') {
       const caps = this.files.caps(peerId)
       if (!caps) {
         this.scheduleRetry(peerId, next.id)

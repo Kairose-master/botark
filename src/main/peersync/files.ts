@@ -7,6 +7,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomic } from '../jsonFile'
 import { PeerSyncError } from './errors'
+import { ROSTER_OUTBOX_PER_PEER } from './limits'
 import type { PeerTranscriptEntry } from '@shared/peerSync'
 
 export interface OutboxItem {
@@ -14,8 +15,8 @@ export interface OutboxItem {
   peerId: string
   body: string
   createdAt: number
-  /** Present for a room frame. Absent on a human DM, which keeps the old file shape. */
-  channel?: 'room'
+  /** Absent on a human DM. Roster frames use their own outbox quota. */
+  channel?: 'room' | 'room-roster'
 }
 
 interface SessionNote {
@@ -154,8 +155,10 @@ export class PeerFiles {
 
   enqueue(item: OutboxItem, perPeer = 32): void {
     if (this.outbox.some((entry) => entry.peerId === item.peerId && entry.id === item.id)) return
-    const count = this.outbox.filter((entry) => entry.peerId === item.peerId).length
-    if (count >= perPeer) throw new PeerSyncError('outbox-full', 'PeerSync outbox is full')
+    const roster = item.channel === 'room-roster'
+    const cap = roster ? ROSTER_OUTBOX_PER_PEER : perPeer
+    const count = this.outbox.filter((entry) => entry.peerId === item.peerId && (entry.channel === 'room-roster') === roster).length
+    if (count >= cap) throw new PeerSyncError('outbox-full', 'PeerSync outbox is full')
     this.outbox.push(item)
     this.persistOutbox()
   }
@@ -179,11 +182,29 @@ export class PeerFiles {
     }
   }
 
-  /** Remove one queued DM only when both the peer and the id match. */
-  acknowledge(peerId: string, id: string): void {
+  /** Remove one queued frame only when both the peer and the id match. */
+  acknowledge(peerId: string, id: string): OutboxItem | null {
     this.inflight.delete(this.inflightKey(peerId, id))
-    const next = this.outbox.filter((item) => !(item.peerId === peerId && item.id === id))
+    const found = this.outbox.find((item) => item.peerId === peerId && item.id === id) ?? null
+    if (!found) return null
+    this.outbox = this.outbox.filter((item) => item !== found)
+    this.persistOutbox()
+    return found
+  }
+
+  /** Forget unacked roster frames so a resync can send the missing suffix in order. */
+  dropRosterFrames(peerId: string, roomId: string): void {
+    const next = this.outbox.filter((item) => {
+      if (item.peerId !== peerId || item.channel !== 'room-roster') return true
+      try {
+        const parsed = JSON.parse(item.body) as { roomId?: string }
+        return parsed.roomId !== roomId
+      } catch {
+        return true
+      }
+    })
     if (next.length === this.outbox.length) return
+    this.clearInflight(peerId)
     this.outbox = next
     this.persistOutbox()
   }
@@ -355,7 +376,7 @@ function readOutbox(path: string): OutboxItem[] {
     if (!isRecord(item) || typeof item.id !== 'string' || typeof item.peerId !== 'string' || typeof item.body !== 'string' || typeof item.createdAt !== 'number') {
       throw new PeerSyncError('store-corrupt', 'PeerSync outbox file is invalid')
     }
-    const channel = item.channel === 'room' ? 'room' : undefined
+    const channel = item.channel === 'room' || item.channel === 'room-roster' ? item.channel : undefined
     if (item.channel !== undefined && channel === undefined) {
       throw new PeerSyncError('store-corrupt', 'PeerSync outbox file is invalid')
     }

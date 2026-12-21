@@ -35,6 +35,8 @@ export interface PeerSyncPeerView {
   remoteAccepted: boolean
   connected: boolean
   endpoints: readonly string[]
+  /** Capabilities negotiated on the last handshake. Empty until then. */
+  caps: readonly string[]
 }
 
 export interface PeerRoomMemberView {

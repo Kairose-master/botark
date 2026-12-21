@@ -6,6 +6,8 @@ export const PEER_SYNC_MAX_PAYLOAD = 65536
 /** Per-peer cap. One offline peer cannot fill the outbox for everyone else. */
 export const OUTBOX_MAX = 32
 export const OUTBOX_PER_PEER = OUTBOX_MAX
+/** Roster control frames do not consume the chat outbox, and are not dropped to make room for it. */
+export const ROSTER_OUTBOX_PER_PEER = 128
 export const CONNECT_TIMEOUT_MS = 10_000
 export const OUTBOX_BUFFER_CAP = 65536
 export const HANDSHAKE_TIMEOUT_MS = 10_000

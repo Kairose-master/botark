@@ -17,6 +17,9 @@ import {
 
 const SEEN_MAX = 8192
 const MESSAGE_MAX = 2000
+/** IPC tail. Matches the DM transcript window. */
+export const VIEW_MAX = 200
+const FLUSH_MS = 50
 
 export interface StoredEpoch {
   epoch: number
@@ -55,55 +58,125 @@ export interface StoredRoom {
   archived: boolean
   left: boolean
   conflict: StoredConflict | null
+  /** Highest roster epoch this member has ACKed. Absent until the first ack. */
+  rosterAck: Record<string, number>
   epochs: StoredEpoch[]
   messages: StoredRoomMessage[]
+}
+
+export interface RoomStoreOptions {
+  /** Debounce for message rows. Roster and conflict writes flush immediately. */
+  flushDelayMs?: number
+  onDurable?: () => void
 }
 
 export class RoomStore {
   private readonly dir: string
   private readonly seenPath: string
+  private readonly flushDelayMs: number
+  private readonly onDurable?: () => void
   private readonly rooms = new Map<string, StoredRoom>()
-  private seen: string[] = []
+  private seen = new Set<string>()
+  private seenOrder: string[] = []
+  private readonly dirty = new Set<string>()
+  private readonly pendingIds = new Set<string>()
+  private seenDirty = false
+  private timer: ReturnType<typeof setTimeout> | null = null
 
-  constructor(directory: string) {
+  constructor(directory: string, options?: RoomStoreOptions) {
     this.dir = join(directory, 'rooms')
     this.seenPath = join(this.dir, 'seen.json')
+    this.flushDelayMs = options?.flushDelayMs ?? FLUSH_MS
+    this.onDurable = options?.onDurable
     this.loadSeen()
     this.loadRooms()
   }
 
+  /** Live rooms. Callers mutate them and then `save` or `noteMessage`. */
   list(): StoredRoom[] {
-    return [...this.rooms.values()].map((room) => clone(room))
+    return [...this.rooms.values()]
   }
 
   get(roomId: string): StoredRoom | null {
-    const room = this.rooms.get(roomId)
-    return room ? clone(room) : null
+    return this.rooms.get(roomId) ?? null
   }
 
   hasSeen(id: string): boolean {
-    return this.seen.includes(id)
+    return this.seen.has(id)
   }
 
-  /** Transcript file first, then the seen-id file, so a crash cannot mark an id without its row. */
+  isPending(id: string): boolean {
+    return this.pendingIds.has(id)
+  }
+
+  /**
+   * Roster, membership, and conflict updates. Written before the call returns
+   * so an ACK cannot outrun the checkpoint.
+   */
   save(room: StoredRoom, seenId?: string): void {
-    const copy = clone(room)
-    assertRoom(copy)
-    if (seenId && this.seen.includes(seenId)) {
-      writeJsonAtomic(roomPath(this.dir, copy.roomId), { version: 1, room: copy }, 0o600)
-      this.rooms.set(copy.roomId, copy)
+    this.keep(room, seenId, true)
+  }
+
+  /** Chat row. The transcript file and seen ids are written by the next flush. */
+  noteMessage(room: StoredRoom, seenId: string): void {
+    this.keep(room, seenId, false)
+  }
+
+  /** Write dirty rooms, then seen ids. `stop()` calls this. */
+  flush(): void {
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
+    const rooms = [...this.dirty]
+    const writeSeen = this.seenDirty
+    if (rooms.length === 0 && !writeSeen) {
+      this.onDurable?.()
       return
     }
-    writeJsonAtomic(roomPath(this.dir, copy.roomId), { version: 1, room: copy }, 0o600)
-    this.rooms.set(copy.roomId, copy)
-    if (!seenId) return
-    this.seen.push(seenId)
-    if (this.seen.length > SEEN_MAX) this.seen.splice(0, this.seen.length - SEEN_MAX)
-    this.persistSeen()
+    for (const roomId of rooms) {
+      const room = this.rooms.get(roomId)
+      if (room) writeJsonAtomic(roomPath(this.dir, roomId), { version: 1, room }, 0o600)
+    }
+    this.dirty.clear()
+    if (writeSeen) {
+      this.persistSeen()
+      this.seenDirty = false
+    }
+    this.pendingIds.clear()
+    this.onDurable?.()
+  }
+
+  private keep(room: StoredRoom, seenId: string | undefined, critical: boolean): void {
+    if (!room.rosterAck) room.rosterAck = {}
+    assertRoom(room)
+    this.rooms.set(room.roomId, room)
+    this.dirty.add(room.roomId)
+    if (seenId && !this.seen.has(seenId)) {
+      this.seen.add(seenId)
+      this.seenOrder.push(seenId)
+      if (this.seenOrder.length > SEEN_MAX) {
+        const dropped = this.seenOrder.splice(0, this.seenOrder.length - SEEN_MAX)
+        for (const id of dropped) this.seen.delete(id)
+      }
+      this.seenDirty = true
+      if (!critical) this.pendingIds.add(seenId)
+    }
+    if (critical || this.flushDelayMs === 0) this.flush()
+    else this.schedule()
+  }
+
+  private schedule(): void {
+    if (this.timer) return
+    this.timer = setTimeout(() => {
+      this.timer = null
+      this.flush()
+    }, this.flushDelayMs)
+    this.timer.unref?.()
   }
 
   private persistSeen(): void {
-    writeJsonAtomic(this.seenPath, { version: 1, ids: [...this.seen] }, 0o600)
+    writeJsonAtomic(this.seenPath, { version: 1, ids: [...this.seenOrder] }, 0o600)
   }
 
   private loadSeen(): void {
@@ -112,7 +185,8 @@ export class RoomStore {
     if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.ids) || raw.ids.some((id) => typeof id !== 'string')) {
       throw new PeerSyncError('store-corrupt', 'PeerSync room seen-id file is invalid')
     }
-    this.seen = [...raw.ids]
+    this.seenOrder = [...raw.ids]
+    this.seen = new Set(this.seenOrder)
   }
 
   private loadRooms(): void {
@@ -128,9 +202,12 @@ export class RoomStore {
       const roomId = name.slice(0, -'.json'.length)
       if (!/^[A-Za-z0-9_-]{8,64}$/.test(roomId)) continue
       const room = readRoom(join(this.dir, name), roomId)
+      if (!room.rosterAck) room.rosterAck = {}
       this.rooms.set(roomId, room)
       for (const message of room.messages) {
-        if (!this.seen.includes(message.id)) this.seen.push(message.id)
+        if (this.seen.has(message.id)) continue
+        this.seen.add(message.id)
+        this.seenOrder.push(message.id)
       }
     }
   }
@@ -180,9 +257,23 @@ function parseRoom(raw: Record<string, unknown>, roomId: string): StoredRoom {
     archived: raw.archived,
     left: raw.left,
     conflict: parseConflict(raw.conflict),
+    rosterAck: parseRosterAck(raw.rosterAck),
     epochs,
     messages
   }
+}
+
+function parseRosterAck(raw: unknown): Record<string, number> {
+  if (raw === undefined) return {}
+  if (!isRecord(raw)) throw new PeerSyncError('store-corrupt', 'PeerSync room ack map is invalid')
+  const acks: Record<string, number> = {}
+  for (const [peerId, epoch] of Object.entries(raw)) {
+    if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 1) {
+      throw new PeerSyncError('store-corrupt', 'PeerSync room ack map is invalid')
+    }
+    acks[peerId] = epoch
+  }
+  return acks
 }
 
 function parseEpoch(raw: unknown, roomId: string): StoredEpoch {
@@ -318,10 +409,6 @@ function readJson(path: string): unknown {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw new PeerSyncError('store-corrupt', 'PeerSync room file is unreadable', { cause: error })
   }
-}
-
-function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T
 }
 
 function isRecord(raw: unknown): raw is Record<string, unknown> {

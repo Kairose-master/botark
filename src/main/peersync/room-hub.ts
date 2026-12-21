@@ -1,13 +1,14 @@
 /**
  * Group-room policy on top of the existing 1:1 sessions.
- * Remote bodies enter through `ingestRemoteRoomText` and are stored here.
+ * Transcripts store `displayRemoteRoomText` for the UI. `ingestRemoteRoomText`
+ * is the quoted bot-facing form for a later runner and is not written here.
  * Nothing in this module calls collaboration-room code.
  */
 import { randomBytes, type KeyObject } from 'node:crypto'
 import { hasLoneSurrogate, type PeerFrame } from './envelope'
 import type { PeerRoomMessageView, PeerRoomView } from '@shared/peerSync'
 import { PeerSyncError } from './errors'
-import { RoomStore, type StoredEpoch, type StoredRoom } from './room-store'
+import { VIEW_MAX, RoomStore, type StoredEpoch, type StoredRoom } from './room-store'
 import {
   ROOM_PARTICIPANT_CAP,
   ZERO_PREV_HASH,
@@ -43,6 +44,8 @@ export interface RoomIo {
   supportsRooms: (peerId: string) => boolean
   label: (peerId: string) => string | null
   enqueue: (peerId: string, frame: PeerFrame) => void
+  /** Drop unacked roster frames for one room so a resync can send them in order. */
+  dropRosterFrames?: (peerId: string, roomId: string) => void
 }
 
 export interface RoomIngest {
@@ -56,12 +59,28 @@ export interface RoomIngest {
 
 const APPLIED: RoomIngest = { disposition: 'applied' }
 const PERMANENT: RoomIngest = { disposition: 'permanent' }
+const RETRY: RoomIngest = { disposition: 'retry' }
+
+export interface RoomHubOptions {
+  flushDelayMs?: number
+  onDurable?: () => void
+}
 
 export class RoomHub {
   private readonly store: RoomStore
+  private readonly needsResync = new Set<string>()
 
-  constructor(directory: string, private readonly io: RoomIo) {
-    this.store = new RoomStore(directory)
+  constructor(directory: string, private readonly io: RoomIo, options?: RoomHubOptions) {
+    this.store = new RoomStore(directory, options)
+  }
+
+  flush(): void {
+    this.store.flush()
+  }
+
+  /** True until a debounced transcript flush has written this id. */
+  messagePending(id: string): boolean {
+    return this.store.isPending(id)
   }
 
   snapshot(): { rooms: PeerRoomView[]; transcripts: Record<string, PeerRoomMessageView[]> } {
@@ -96,7 +115,8 @@ export class RoomHub {
           certId: bot.certId
         }))
       })
-      transcripts[room.roomId] = [...room.messages].sort(compareRoomOrder).map((message) => ({
+      const ordered = [...room.messages].sort(compareRoomOrder).slice(-VIEW_MAX)
+      transcripts[room.roomId] = ordered.map((message) => ({
         id: message.id,
         roomId: message.roomId,
         epoch: message.epoch,
@@ -137,6 +157,7 @@ export class RoomHub {
       archived: false,
       left: false,
       conflict: null,
+      rosterAck: {},
       epochs: [epoch],
       messages: []
     })
@@ -145,6 +166,7 @@ export class RoomHub {
 
   addMember(roomId: string, peerId: string): void {
     const room = this.requireAdmin(roomId)
+    this.requireMutable(room)
     const current = currentEpoch(room).roster
     if (current.members.some((member) => member.peerId === peerId)) {
       throw new PeerSyncError('room-invalid', 'That desktop is already in the room')
@@ -168,6 +190,7 @@ export class RoomHub {
 
   rename(roomId: string, title: string): void {
     const room = this.requireAdmin(roomId)
+    this.requireMutable(room)
     const current = currentEpoch(room).roster
     const next = this.succeed(current, { ...current, title: normalizeRoomTitle(title) })
     this.fanoutRoster(next)
@@ -175,6 +198,7 @@ export class RoomHub {
 
   leave(roomId: string): void {
     const room = this.requireRoom(roomId)
+    this.requireMutable(room)
     const current = currentEpoch(room).roster
     const self = current.members.find((member) => member.peerId === this.io.selfId)
     if (!self || room.left) {
@@ -237,6 +261,7 @@ export class RoomHub {
       throw new PeerSyncError('room-invalid', 'Room body is invalid')
     }
     const room = this.requireRoom(roomId)
+    this.requireMutable(room)
     if (room.left) throw new PeerSyncError('room-forbidden', 'You left this room')
     const current = currentEpoch(room)
     const self = current.roster.members.find((member) => member.peerId === this.io.selfId)
@@ -269,7 +294,7 @@ export class RoomHub {
       at: this.io.now(),
       direction: 'out'
     })
-    this.store.save(room, id)
+    this.store.noteMessage(room, id)
     this.fanoutAuthored({ v: 1, type: 'room.msg', ...message, sig })
     return id
   }
@@ -277,7 +302,7 @@ export class RoomHub {
   onPeerRevoked(peerId: string): void {
     for (const listed of this.store.list()) {
       const room = this.store.get(listed.roomId)
-      if (!room || room.left) continue
+      if (!room || room.left || room.conflict) continue
       const current = currentEpoch(room).roster
       const self = current.members.find((member) => member.peerId === this.io.selfId)
       if (!self || self.role !== 'admin') continue
@@ -311,7 +336,11 @@ export class RoomHub {
     const current = currentEpoch(room)
     if (roster.epoch < current.epoch) return PERMANENT
     if (roster.epoch === current.epoch) return this.equivocate(room, linkPeerId, frame, roster, current)
-    if (roster.epoch !== current.epoch + 1) return PERMANENT
+    if (roster.epoch > 1 && roster.prevHash === ZERO_PREV_HASH) return PERMANENT
+    if (roster.epoch > current.epoch + 1) {
+      if (room.left && this.reanchorOk(linkPeerId, roster, frame.sig)) return this.reanchor(room, frame, roster)
+      return RETRY
+    }
     return this.acceptNext(room, linkPeerId, frame, roster, current.roster)
   }
 
@@ -327,12 +356,18 @@ export class RoomHub {
     if (!verifyRosterSignature(admin.signPub, roster, frame.sig)) return PERMANENT
     if (roster.epoch === 1) {
       if (roster.prevHash !== ZERO_PREV_HASH) return PERMANENT
+    } else if (roster.prevHash === ZERO_PREV_HASH) {
+      // A checkpoint after epoch 1 must name a real parent. The zero hash would
+      // claim the chain starts here, which an invite is not allowed to do.
+      return PERMANENT
     }
     const self = roster.members.find((member) => member.peerId === this.io.selfId)
     if (!self) return PERMANENT
     if (!pinsMatch(roster, this.io.pinnedSignPub)) return PERMANENT
     if (participantCount(roster) > ROOM_PARTICIPANT_CAP) return PERMANENT
     const epoch = sealEpoch(roster, frame.sig, admin.peerId, admin.signPub)
+    // anchorEpoch is the trust-on-invite checkpoint: the first roster this
+    // desktop accepted from the pinned admin, without the earlier chain.
     this.store.save({
       roomId: roster.roomId,
       anchorEpoch: roster.epoch,
@@ -342,6 +377,7 @@ export class RoomHub {
       archived: false,
       left: false,
       conflict: null,
+      rosterAck: {},
       epochs: [epoch],
       messages: []
     }, frame.id)
@@ -355,6 +391,7 @@ export class RoomHub {
     roster: RoomRoster,
     parent: RoomRoster
   ): RoomIngest {
+    if (room.conflict) return PERMANENT
     const signer = oneAdmin(parent)
     if (!signer || linkPeerId !== signer.peerId) return PERMANENT
     if (this.io.isRevoked(signer.peerId)) return PERMANENT
@@ -401,10 +438,37 @@ export class RoomHub {
     return APPLIED
   }
 
+  private reanchor(
+    room: StoredRoom,
+    frame: Extract<PeerFrame, { type: 'room.roster' }>,
+    roster: RoomRoster
+  ): RoomIngest {
+    const admin = oneAdmin(roster)!
+    const self = roster.members.find((member) => member.peerId === this.io.selfId)!
+    room.epochs.push(sealEpoch(roster, frame.sig, admin.peerId, admin.signPub))
+    room.anchorEpoch = roster.epoch
+    room.joinedEpoch = self.joinedEpoch
+    room.left = false
+    this.store.save(room, frame.id)
+    return APPLIED
+  }
+
+  private reanchorOk(linkPeerId: string, roster: RoomRoster, signature: string): boolean {
+    const admin = oneAdmin(roster)
+    const self = roster.members.find((member) => member.peerId === this.io.selfId)
+    if (!admin || !self || linkPeerId !== admin.peerId) return false
+    if (self.joinedEpoch !== roster.epoch) return false
+    if (roster.epoch > 1 && roster.prevHash === ZERO_PREV_HASH) return false
+    const pinned = this.io.pinnedSignPub(admin.peerId)
+    if (!pinned || pinned !== admin.signPub) return false
+    if (!verifyRosterSignature(admin.signPub, roster, signature)) return false
+    return pinsMatch(roster, this.io.pinnedSignPub) && participantCount(roster) <= ROOM_PARTICIPANT_CAP
+  }
+
   private ingestMessage(linkPeerId: string, frame: Extract<PeerFrame, { type: 'room.msg' }>): RoomIngest {
     const room = this.store.get(frame.roomId)
     if (!room) return PERMANENT
-    if (room.left) return PERMANENT
+    if (room.conflict || room.left) return PERMANENT
     if (this.store.hasSeen(frame.id) || room.messages.some((message) => message.id === frame.id)) return APPLIED
     const latest = currentEpoch(room)
     const admin = oneAdmin(latest.roster)
@@ -440,7 +504,7 @@ export class RoomHub {
       direction: 'in'
     })
     if (frame.lamport > room.lamport) room.lamport = frame.lamport
-    this.store.save(room, frame.id)
+    this.store.noteMessage(room, frame.id)
     if (admin.peerId === this.io.selfId && frame.directTo === undefined && frame.from !== this.io.selfId) {
       this.fanoutForward(frame)
     }
@@ -490,19 +554,58 @@ export class RoomHub {
   }
 
   /**
-   * `catchUp` peers receive every stored epoch, oldest first, so a member who
-   * missed updates can walk the chain. Everyone else receives only the latest.
-   * One peer's full outbox does not stop the rest.
+   * `catchUp` peers receive epochs from their own `joinedEpoch` through the
+   * latest, never the history they are guaranteed to reject. A failed roster
+   * enqueue is remembered and retried by `resync`. Chat frames may skip a
+   * saturated peer; roster frames are not treated as delivered when that happens.
    */
   private fanoutRoster(roster: RoomRoster, catchUp: readonly string[] = []): void {
     const room = this.requireRoom(roster.roomId)
     const catchUpIds = new Set(catchUp)
-    const targets = new Set<string>(catchUp)
-    for (const member of roster.members) targets.add(member.peerId)
+    const targets = new Set<string>([...catchUp, ...roster.members.map((member) => member.peerId)])
     for (const peerId of targets) {
       if (!this.canDeliver(peerId)) continue
-      const epochs = catchUpIds.has(peerId) ? room.epochs : room.epochs.filter((epoch) => epoch.epoch === roster.epoch)
-      for (const epoch of epochs) this.tryEnqueue(peerId, rosterWire(epoch))
+      const member = roster.members.find((item) => item.peerId === peerId)
+      const start = member?.joinedEpoch ?? roster.epoch
+      const epochs = (catchUpIds.has(peerId) ? room.epochs : room.epochs.filter((epoch) => epoch.epoch === roster.epoch))
+        .filter((epoch) => epoch.epoch >= start && epoch.epoch <= roster.epoch)
+      for (const epoch of epochs) {
+        if (!this.tryEnqueue(peerId, rosterWire(epoch), true)) this.needsResync.add(peerId)
+      }
+    }
+  }
+
+  /** Highest ACKed roster epoch for one member. Called when the outbox ack arrives. */
+  noteRosterAck(peerId: string, roomId: string, epoch: number): void {
+    const room = this.store.get(roomId)
+    if (!room || !Number.isSafeInteger(epoch) || epoch < 1) return
+    const previous = room.rosterAck[peerId] ?? 0
+    if (epoch <= previous) return
+    room.rosterAck[peerId] = epoch
+    this.store.save(room)
+  }
+
+  /**
+   * After a peer reconnects, drop any unacked roster frames and send the
+   * suffix they have not ACKed, starting at their joinedEpoch.
+   */
+  resync(peerId: string): void {
+    if (!this.canDeliver(peerId)) return
+    for (const room of this.store.list()) {
+      if (room.conflict) continue
+      const current = currentEpoch(room)
+      const self = current.roster.members.find((member) => member.peerId === this.io.selfId)
+      if (!self || self.role !== 'admin') continue
+      const member = current.roster.members.find((item) => item.peerId === peerId)
+      if (!member) continue
+      const acked = room.rosterAck[peerId] ?? member.joinedEpoch - 1
+      const start = Math.max(acked + 1, member.joinedEpoch)
+      this.io.dropRosterFrames?.(peerId, room.roomId)
+      for (const epoch of room.epochs) {
+        if (epoch.epoch < start || epoch.epoch > current.epoch) continue
+        this.tryEnqueue(peerId, rosterWire(epoch), true)
+      }
+      this.needsResync.delete(peerId)
     }
   }
 
@@ -536,12 +639,16 @@ export class RoomHub {
     }
   }
 
-  /** A saturated peer is skipped. The exception must not escape a socket handler. */
-  private tryEnqueue(peerId: string, frame: PeerFrame): void {
+  /**
+   * Chat frames skip a saturated peer. Roster frames report failure so the
+   * caller can resync instead of treating the roster as delivered.
+   */
+  private tryEnqueue(peerId: string, frame: PeerFrame, roster = false): boolean {
     try {
       this.io.enqueue(peerId, frame)
+      return true
     } catch {
-      /* This peer's outbox stays as it was. Other peers still receive the frame. */
+      return roster ? false : true
     }
   }
 
@@ -558,8 +665,13 @@ export class RoomHub {
     return room
   }
 
+  private requireMutable(room: StoredRoom): void {
+    if (room.conflict) throw new PeerSyncError('room-conflict', 'This room is quarantined after a roster conflict')
+  }
+
   private requireAdmin(roomId: string): StoredRoom {
     const room = this.requireRoom(roomId)
+    this.requireMutable(room)
     if (room.left) throw new PeerSyncError('room-forbidden', 'You left this room')
     const self = currentEpoch(room).roster.members.find((member) => member.peerId === this.io.selfId)
     if (!self || self.role !== 'admin') throw new PeerSyncError('room-forbidden', 'Only the room admin can do that')

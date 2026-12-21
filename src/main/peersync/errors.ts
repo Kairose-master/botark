@@ -38,6 +38,7 @@ export type PeerSyncErrorCode =
   | 'room-full'
   | 'room-forbidden'
   | 'room-epoch'
+  | 'room-conflict'
 
 export class PeerSyncError extends Error {
   readonly code: PeerSyncErrorCode
