@@ -26,12 +26,23 @@ const TRANSCRIPT_MAX = 2000
 const VIEW_MAX = 200
 const TRANSCRIPT_FLUSH_MS = 50
 
+export type DmDurability = 'absent' | 'pending' | 'durable'
+
+export interface PeerFilesOptions {
+  /** Called after a flush has written the transcript and `seen.json`. */
+  onDurable?: () => void
+  /** Debounce for the shared transcript and seen-id write. */
+  flushDelayMs?: number
+}
+
 export class PeerFiles {
   private readonly seenPath: string
   private readonly outboxPath: string
   private readonly sessionPath: string
   private readonly transcriptDir: string
-  /** Ids remembered even after they age out of the visible transcript. Per peer, not one global FIFO. */
+  private readonly onDurable?: () => void
+  private readonly flushDelayMs: number
+  /** Inbound ids remembered after they age out of the transcript. Outbound ids are not stored here. */
   private seenByPeer = new Map<string, string[]>()
   /** Legacy v1 file: ids that were not stored per peer. */
   private legacySeen: string[] = []
@@ -40,9 +51,14 @@ export class PeerFiles {
   private sessions: Record<string, SessionNote> = {}
   private readonly transcripts = new Map<string, PeerTranscriptEntry[]>()
   private readonly dirtyTranscripts = new Set<string>()
+  /** Inbound ids accepted in memory and not yet written with their transcript row. */
+  private readonly pendingIds = new Set<string>()
+  private seenDirty = false
   private transcriptTimer: ReturnType<typeof setTimeout> | null = null
 
-  constructor(directory: string) {
+  constructor(directory: string, options?: PeerFilesOptions) {
+    this.onDurable = options?.onDurable
+    this.flushDelayMs = options?.flushDelayMs ?? TRANSCRIPT_FLUSH_MS
     this.seenPath = join(directory, 'seen.json')
     this.outboxPath = join(directory, 'outbox.json')
     this.sessionPath = join(directory, 'sessions.json')
@@ -61,14 +77,19 @@ export class PeerFiles {
 
   /**
    * Insert a transcript row. Returns true only when the id was new.
-   * The seen id is persisted before the transcript is marked dirty, so a crash
-   * cannot replay `onInbound` or insert a second row.
+   * Inbound ids join the replay FIFO in memory. The transcript file and `seen.json`
+   * are written together by the next `flush`, transcript first, so a crash cannot
+   * leave an id marked seen without its message.
    */
   appendTranscript(peerId: string, entry: PeerTranscriptEntry): boolean {
     const safe = safePeerId(peerId)
     const messages = this.transcripts.get(safe) ?? []
-    if (messages.some((message) => message.id === entry.id) || this.hasSeen(safe, entry.id)) return false
-    this.rememberSeen(safe, entry.id)
+    if (messages.some((message) => message.id === entry.id)) return false
+    if (entry.direction === 'in' && this.inboundSeen(safe, entry.id)) return false
+    if (entry.direction === 'in') {
+      this.rememberInbound(safe, entry.id)
+      this.pendingIds.add(this.pendingKey(safe, entry.id))
+    }
     messages.push(entry)
     if (messages.length > TRANSCRIPT_MAX) messages.splice(0, messages.length - TRANSCRIPT_MAX)
     this.transcripts.set(safe, messages)
@@ -77,20 +98,55 @@ export class PeerFiles {
     return true
   }
 
+  /**
+   * `pending` until the shared flush writes the transcript and `seen.json`.
+   * A caller can ack a `durable` copy immediately. A `pending` copy is acked once.
+   */
+  durability(peerId: string, id: string): DmDurability {
+    const safe = safePeerId(peerId)
+    if (this.pendingIds.has(this.pendingKey(safe, id))) return 'pending'
+    if ((this.transcripts.get(safe) ?? []).some((message) => message.id === id)) return 'durable'
+    if (this.inboundSeen(safe, id)) return 'durable'
+    return 'absent'
+  }
+
   /** Visible tail. Served from memory; `publish()` does not reread the file. */
   transcript(peerId: string): PeerTranscriptEntry[] {
     const safe = safePeerId(peerId)
     return (this.transcripts.get(safe) ?? []).slice(-VIEW_MAX)
   }
 
-  /** Write dirty transcripts now. `stop()` calls this so a clean exit loses nothing. */
+  /**
+   * Write dirty transcripts, then `seen.json`, and only then report durability.
+   * `stop()` calls this so a clean exit loses nothing.
+   */
   flush(): void {
     if (this.transcriptTimer) {
       clearTimeout(this.transcriptTimer)
       this.transcriptTimer = null
     }
-    for (const peerId of this.dirtyTranscripts) this.writeTranscript(peerId)
+    const writeSeen = this.seenDirty
+    const peers = [...this.dirtyTranscripts]
+    if (peers.length === 0 && !writeSeen) {
+      this.onDurable?.()
+      return
+    }
+    for (const peerId of peers) this.writeTranscript(peerId)
     this.dirtyTranscripts.clear()
+    if (writeSeen) {
+      this.persistSeen()
+      this.seenDirty = false
+    }
+    this.pendingIds.clear()
+    this.onDurable?.()
+  }
+
+  /** Drop the deferred write. Models a crash before `flush()`. */
+  discardUnflushed(): void {
+    if (this.transcriptTimer) {
+      clearTimeout(this.transcriptTimer)
+      this.transcriptTimer = null
+    }
   }
 
   enqueue(item: OutboxItem, perPeer = 32): void {
@@ -168,14 +224,23 @@ export class PeerFiles {
     return `${peerId}\0${id}`
   }
 
-  private rememberSeen(peerId: string, id: string): void {
+  private pendingKey(peerId: string, id: string): string {
+    return `${peerId}\0${id}`
+  }
+
+  private inboundSeen(peerId: string, id: string): boolean {
+    if (this.legacySeen.includes(id)) return true
+    return (this.seenByPeer.get(peerId) ?? []).includes(id)
+  }
+
+  private rememberInbound(peerId: string, id: string): void {
     const list = this.seenByPeer.get(peerId) ?? []
     if (!list.includes(id)) {
       list.push(id)
       if (list.length > SEEN_PER_PEER) list.splice(0, list.length - SEEN_PER_PEER)
       this.seenByPeer.set(peerId, list)
     }
-    this.persistSeen()
+    this.seenDirty = true
   }
 
   private persistSeen(): void {
@@ -218,6 +283,7 @@ export class PeerFiles {
       const messages = readTranscript(join(this.transcriptDir, name), peerId)
       this.transcripts.set(peerId, messages)
       for (const message of messages) {
+        if (message.direction !== 'in') continue
         const list = this.seenByPeer.get(peerId) ?? []
         if (!list.includes(message.id)) list.push(message.id)
         this.seenByPeer.set(peerId, list)
@@ -230,7 +296,7 @@ export class PeerFiles {
     this.transcriptTimer = setTimeout(() => {
       this.transcriptTimer = null
       this.flush()
-    }, TRANSCRIPT_FLUSH_MS)
+    }, this.flushDelayMs)
   }
 
   private writeTranscript(peerId: string): void {

@@ -11,7 +11,7 @@ import type { CipherState, CipherStateOptions } from '../crypto/noise/index'
 import type { PeerInbound, PeerSyncStateView } from '@shared/peerSync'
 import { resolveDialTarget } from './dial'
 import { MOBILE_SYNC_PORT, assertDialableAddress } from './endpoints'
-import { decodeFrame, decodeHeader, encodeFrame, encodeUtf8, type PeerFrame } from './envelope'
+import { decodeFrame, decodeHeader, encodeFrame, encodeUtf8, hasLoneSurrogate, type PeerFrame } from './envelope'
 import { PeerSyncError, isPeerSyncError } from './errors'
 import { PeerFiles } from './files'
 import { HandshakeAdmission, InviteStrikes } from './strike'
@@ -74,6 +74,8 @@ export interface PeerSyncServiceOptions {
   connectTimeoutMs?: number
   /** Lets tests write an authenticated frame on an existing Noise link. */
   allowTestFrames?: boolean
+  /** Debounce before an inbound DM is durable and acked. */
+  flushDelayMs?: number
 }
 
 interface ActiveInvite {
@@ -103,6 +105,12 @@ export class PeerSyncService {
   private readonly dialing = new Set<string>()
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   private readonly backpressureTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Sockets still inside pairing or reconnect, inbound and outbound. */
+  private readonly handshakes = new Set<WebSocket>()
+  /** Inbound acks held until the transcript and seen.json flush. */
+  private readonly pendingAcks: Array<{ peerId: string; id: string }> = []
+  /** Serializes start and stop so an older stop cannot clear a newer listener. */
+  private gate: Promise<unknown> = Promise.resolve()
   private generation = 0
   private dialAbort = new AbortController()
   private http: HttpServer[] = []
@@ -123,7 +131,10 @@ export class PeerSyncService {
   constructor(private readonly options: PeerSyncServiceOptions) {
     this.now = options.now ?? Date.now
     this.store = options.store ?? new PeerStore(options.directory, { now: this.now })
-    this.files = new PeerFiles(options.directory)
+    this.files = new PeerFiles(options.directory, {
+      onDurable: () => this.deliverPendingAcks(),
+      flushDelayMs: options.flushDelayMs
+    })
     this.admission = new HandshakeAdmission(this.now, IP_ATTEMPT_LIMIT, IP_ATTEMPT_WINDOW_MS, MAX_CONCURRENT_HANDSHAKES)
   }
 
@@ -154,7 +165,22 @@ export class PeerSyncService {
   }
 
   async start(): Promise<PeerSyncStateView> {
+    return this.enqueue(() => this.openListener())
+  }
+
+  async stop(): Promise<PeerSyncStateView> {
+    return this.enqueue(() => this.shutdown())
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.gate.then(task, task)
+    this.gate = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  private async openListener(): Promise<PeerSyncStateView> {
     if (this.running) return this.publish()
+    const generation = ++this.generation
     const requested = this.options.port ?? PEER_SYNC_PORT
     if (requested === MOBILE_SYNC_PORT) {
       throw new PeerSyncError('dial', 'PeerSync cannot bind the mobile sync port')
@@ -183,10 +209,16 @@ export class PeerSyncService {
       }
     } catch (error) {
       await this.closeListeners()
-      this.running = false
-      this.port = null
-      this.hosts = []
+      if (this.generation === generation) {
+        this.running = false
+        this.port = null
+        this.hosts = []
+      }
       throw error
+    }
+    if (this.generation !== generation) {
+      await this.closeListeners()
+      return this.getState()
     }
     this.port = hosts.length > 0 ? port : null
     this.hosts = hosts
@@ -198,9 +230,9 @@ export class PeerSyncService {
     return this.publish()
   }
 
-  async stop(): Promise<PeerSyncStateView> {
+  private async shutdown(): Promise<PeerSyncStateView> {
+    const generation = ++this.generation
     this.running = false
-    this.generation += 1
     this.dialAbort.abort()
     this.dialAbort = new AbortController()
     this.admission.reset()
@@ -208,10 +240,21 @@ export class PeerSyncService {
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
     this.backpressureTimers.clear()
-    for (const link of this.links.values()) this.closeLink(link)
-    this.links.clear()
-    this.files.flush()
-    await this.closeListeners()
+    for (const ws of this.handshakes) terminateQuietly(ws)
+    this.handshakes.clear()
+    try {
+      // Links are still open, so a clean shutdown can ack what this flush just made durable.
+      this.files.flush()
+    } finally {
+      for (const link of this.links.values()) this.closeLink(link)
+      this.links.clear()
+      this.pendingAcks.length = 0
+      if (this.wss) {
+        for (const client of this.wss.clients) terminateQuietly(client)
+      }
+      await this.closeListeners()
+    }
+    if (this.generation !== generation) return this.getState()
     this.port = null
     this.hosts = []
     return this.publish()
@@ -268,7 +311,6 @@ export class PeerSyncService {
     if (!staticKey || !signPub) throw new PeerSyncError('store-corrupt', 'Stored peer public key is not canonical')
     this.store.markVerified(peerId, staticKey, signPub, this.now())
     this.pendingAccept.add(peerId)
-    this.pushControl(peerId)
     this.flush(peerId)
     return this.publish()
   }
@@ -301,7 +343,7 @@ export class PeerSyncService {
   }
 
   send(peerId: string, body: string): { id: string } {
-    if (typeof body !== 'string' || body.length === 0 || body.length > 16000) {
+    if (typeof body !== 'string' || body.length === 0 || body.length > 16000 || hasLoneSurrogate(body)) {
       throw new PeerSyncError('handshake', 'DM body is invalid')
     }
     if (!this.dmOpen(peerId)) {
@@ -347,6 +389,7 @@ export class PeerSyncService {
       terminateQuietly(ws)
       throw new PeerSyncError('dial', 'Dial aborted')
     }
+    const releaseHandshake = this.holdHandshake(ws)
     const frames = new FrameQueue(ws)
     try {
       const built = buildPairingMsg1({
@@ -380,6 +423,8 @@ export class PeerSyncService {
       frames.close()
       ws.close()
       throw error
+    } finally {
+      releaseHandshake()
     }
   }
 
@@ -409,6 +454,7 @@ export class PeerSyncService {
             terminateQuietly(ws)
             throw new PeerSyncError('dial', 'Dial aborted')
           }
+          const releaseHandshake = this.holdHandshake(ws)
           const frames = new FrameQueue(ws)
           try {
             const built = buildReconnectMsg1({
@@ -440,6 +486,8 @@ export class PeerSyncService {
             frames.close()
             ws.close()
             last = error
+          } finally {
+            releaseHandshake()
           }
         } catch (error) {
           last = error
@@ -487,6 +535,7 @@ export class PeerSyncService {
   }
 
   private async handshake(ws: WebSocket, frames: FrameQueue): Promise<void> {
+    const releaseHandshake = this.holdHandshake(ws)
     try {
       const headerBytes = await frames.next(HANDSHAKE_TIMEOUT_MS)
       const header = decodeHeader(headerBytes)
@@ -497,6 +546,8 @@ export class PeerSyncService {
     } catch {
       frames.close()
       if (ws.readyState === WebSocket.OPEN) ws.close()
+    } finally {
+      releaseHandshake()
     }
   }
 
@@ -639,7 +690,6 @@ export class PeerSyncService {
       if (this.links.get(open.peerId)?.ws === ws) this.links.delete(open.peerId)
       this.publish()
     })
-    this.pushControl(open.peerId)
     this.flush(open.peerId)
     this.publish()
   }
@@ -701,22 +751,44 @@ export class PeerSyncService {
       direction: 'in'
     })
     if (inserted) {
+      this.pendingAcks.push({ peerId: link.peerId, id: frame.id })
       this.options.onInbound?.({ peerId: link.peerId, id: frame.id, from: frame.from, body: frame.body, at: this.now() })
+    } else if (this.files.durability(link.peerId, frame.id) === 'durable') {
+      this.sendAck(link, frame.id)
     }
+    this.publish()
+  }
+
+  /** Ack only while the link is still open. A closed link leaves the sender to retry. */
+  private sendAck(link: Link, id: string): void {
+    if (link.ws.readyState !== WebSocket.OPEN) return
     try {
-      this.writeFrame(link, { v: 1, type: 'ack', id: frame.id })
+      this.writeFrame(link, { v: 1, type: 'ack', id })
+      this.maybeRehandshake(link)
     } catch {
       /* the sender keeps the outbox copy */
     }
-    this.publish()
+  }
+
+  private deliverPendingAcks(): void {
+    const batch = this.pendingAcks.splice(0)
+    for (const ack of batch) {
+      const link = this.links.get(ack.peerId)
+      if (!link) continue
+      this.sendAck(link, ack.id)
+    }
   }
 
   private pump(peerId: string): void {
     const link = this.links.get(peerId)
     if (!link || link.ws.readyState !== WebSocket.OPEN) return
-    this.pushControl(peerId)
+    const sentAccept = this.pushControl(peerId)
     if (link.send.needsRehandshake) {
-      this.maybeRehandshake(link)
+      // A `pair.accept` that itself crosses the ceiling stays on this open socket.
+      // Closing now drops the frame, and queueing another dial loops when the
+      // ceiling is 1. The next send takes the rehandshake path. A normal ceiling
+      // is 2^16 nonces higher, so this branch does not run for an ordinary accept.
+      if (!sentAccept) this.maybeRehandshake(link)
       return
     }
     if (!this.dmOpen(peerId)) return
@@ -762,14 +834,15 @@ export class PeerSyncService {
     this.timers.delete(timer)
   }
 
-  private pushControl(peerId: string): void {
-    if (!this.pendingAccept.has(peerId)) return
+  private pushControl(peerId: string): boolean {
+    if (!this.pendingAccept.has(peerId)) return false
     const link = this.links.get(peerId)
-    if (!link || link.ws.readyState !== WebSocket.OPEN) return
+    if (!link || link.ws.readyState !== WebSocket.OPEN) return false
     const buffered = this.options.bufferedAmount?.() ?? link.ws.bufferedAmount
-    if (!outboxMaySend(buffered, OUTBOX_BUFFER_CAP)) return
+    if (!outboxMaySend(buffered, OUTBOX_BUFFER_CAP)) return false
     this.writeFrame(link, { v: 1, type: 'pair.accept' })
     this.pendingAccept.delete(peerId)
+    return true
   }
 
   private writeFrame(link: Link, frame: PeerFrame): void {
@@ -834,6 +907,16 @@ export class PeerSyncService {
     this.pendingAccept.delete(peerId)
     this.clearBackpressure(peerId)
     this.files.dropPeer(peerId)
+  }
+
+  private holdHandshake(ws: WebSocket): () => void {
+    this.handshakes.add(ws)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.handshakes.delete(ws)
+    }
   }
 
   private stillRunning(generation: number): boolean {

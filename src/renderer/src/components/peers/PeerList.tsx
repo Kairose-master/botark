@@ -11,7 +11,11 @@ export function PeerList({ compact = false }: { compact?: boolean }) {
   const selectedPeerId = usePeerSelection((s) => s.selectedPeerId)
   const selectPeer = usePeerSelection((s) => s.selectPeer)
   const setPairingOpen = usePeerSelection((s) => s.setPairingOpen)
+  const settingsOpen = useBotStore((s) => s.settingsOpen)
+  const canvasOpen = useBotStore((s) => s.canvasOpen)
+  const peerDmActive = !settingsOpen && !canvasOpen
   const peers = (state?.peers ?? []).filter((peer) => peer.status !== 'revoked')
+  const highlighted = (peerId: string) => peerDmActive && selectedPeerId === peerId
   const openPeer = (peerId: string) => {
     useBotStore.setState({
       selectedBotId: null,
@@ -30,7 +34,7 @@ export function PeerList({ compact = false }: { compact?: boolean }) {
             type="button"
             className={cn(
               'no-drag press grid size-8 place-items-center rounded-full text-[11px] font-semibold',
-              selectedPeerId === peer.peerId ? 'bg-active text-ink' : 'text-ink-secondary hover:bg-hover'
+              highlighted(peer.peerId) ? 'bg-active text-ink' : 'text-ink-secondary hover:bg-hover'
             )}
             aria-label={peer.label || tr('Peer')}
             onClick={() => openPeer(peer.peerId)}
@@ -72,7 +76,7 @@ export function PeerList({ compact = false }: { compact?: boolean }) {
             onClick={() => openPeer(peer.peerId)}
             className={cn(
               'no-drag press flex h-8 items-center gap-2 rounded-xl px-2 text-left text-[13px]',
-              selectedPeerId === peer.peerId ? 'bg-active text-ink' : 'text-ink-secondary hover:bg-hover hover:text-ink'
+              highlighted(peer.peerId) ? 'bg-active text-ink' : 'text-ink-secondary hover:bg-hover hover:text-ink'
             )}
           >
             <span className={cn('size-1.5 rounded-full', peer.connected ? 'bg-accent-600' : 'bg-ink-muted/40')} />

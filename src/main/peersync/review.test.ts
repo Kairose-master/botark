@@ -1,8 +1,9 @@
 import { createServer, type Server } from 'node:http'
 import { connect as connectTcp } from 'node:net'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { WebSocket, WebSocketServer } from 'ws'
 import { afterEach, describe, expect, it } from 'vitest'
 import { decodeFrame, decodeHeader, encodeFrame } from './envelope'
 import { PeerFiles } from './files'
@@ -33,7 +34,13 @@ function box(): IdentitySecretBox {
   }
 }
 
-function boot(name: string, port: number, extra?: { bufferedAmount?: () => number; allowTestFrames?: boolean; connectTimeoutMs?: number }): {
+function boot(name: string, port: number, extra?: {
+  bufferedAmount?: () => number
+  allowTestFrames?: boolean
+  connectTimeoutMs?: number
+  flushDelayMs?: number
+  transportNonce?: { rehandshakeAt?: number }
+}): {
   service: PeerSyncService
   identity: PeerSyncIdentity
   dir: string
@@ -51,7 +58,9 @@ function boot(name: string, port: number, extra?: { bufferedAmount?: () => numbe
     resolveHost: async (host) => (host.endsWith('.local') ? ['127.0.0.1'] : ['8.8.8.8']),
     bufferedAmount: extra?.bufferedAmount,
     allowTestFrames: extra?.allowTestFrames,
-    connectTimeoutMs: extra?.connectTimeoutMs
+    connectTimeoutMs: extra?.connectTimeoutMs,
+    flushDelayMs: extra?.flushDelayMs,
+    transportNonce: extra?.transportNonce
   })
   running.push(service)
   return { service, identity, dir }
@@ -328,6 +337,177 @@ describe('envelope hardening', () => {
     expect(decodeHeader(new TextEncoder().encode(JSON.stringify({ v: 1, type: 'reconnect' })))).toBe('reconnect')
   })
 })
+
+describe('round-two review', () => {
+  it('acks an inbound DM only after the transcript and seen ids are flushed', async () => {
+    const alice = boot('a.local', 0, { flushDelayMs: 1500 })
+    const bob = boot('b.local', 0)
+    const bobId = await pairAndAccept(alice, bob)
+    const sent = bob.service.send(bob.service.getState().peers[0]!.peerId, 'keep me')
+    await waitFor(() => (alice.service.getState().transcripts[bobId] ?? []).some((message) => message.id === sent.id))
+    const seenPath = join(alice.dir, 'seen.json')
+    const transcriptPath = join(alice.dir, 'transcripts', `${bobId}.json`)
+    expect(existsSync(seenPath) && readFileSync(seenPath, 'utf8').includes(sent.id)).toBe(false)
+    expect(existsSync(transcriptPath) && readFileSync(transcriptPath, 'utf8').includes(sent.id)).toBe(false)
+    expect(JSON.parse(readFileSync(join(bob.dir, 'outbox.json'), 'utf8')).items).toEqual([
+      expect.objectContaining({ id: sent.id })
+    ])
+    await waitFor(() => {
+      try {
+        return readFileSync(seenPath, 'utf8').includes(sent.id) && readFileSync(transcriptPath, 'utf8').includes(sent.id)
+      } catch {
+        return false
+      }
+    })
+    await waitFor(() => {
+      const items = JSON.parse(readFileSync(join(bob.dir, 'outbox.json'), 'utf8')).items as Array<{ id: string }>
+      return !items.some((item) => item.id === sent.id)
+    })
+  })
+
+  it('does not persist seen ids ahead of a transcript when the process dies before flush', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'peersync-crash-'))
+    dirs.push(dir)
+    const peer = 'c'.repeat(43)
+    const entry = { id: 'crash-id-1', from: peer, body: 'lost if acked', at: 1, direction: 'in' as const }
+    const files = new PeerFiles(dir, { flushDelayMs: 60_000 })
+    expect(files.appendTranscript(peer, entry)).toBe(true)
+    expect(files.appendTranscript(peer, entry)).toBe(false)
+    expect(files.durability(peer, entry.id)).toBe('pending')
+    files.discardUnflushed()
+    expect(existsSync(join(dir, 'seen.json'))).toBe(false)
+    expect(existsSync(join(dir, 'transcripts', `${peer}.json`))).toBe(false)
+    const restarted = new PeerFiles(dir)
+    expect(restarted.transcript(peer)).toEqual([])
+    expect(restarted.appendTranscript(peer, entry)).toBe(true)
+    expect(restarted.durability(peer, entry.id)).toBe('pending')
+    restarted.flush()
+    expect(restarted.durability(peer, entry.id)).toBe('durable')
+    expect(restarted.appendTranscript(peer, entry)).toBe(false)
+    const seen = JSON.parse(readFileSync(join(dir, 'seen.json'), 'utf8')) as { peers: Record<string, string[]> }
+    const transcript = JSON.parse(readFileSync(join(dir, 'transcripts', `${peer}.json`), 'utf8')) as { messages: Array<{ id: string }> }
+    expect(seen.peers[peer]).toContain(entry.id)
+    expect(transcript.messages.map((message) => message.id)).toEqual([entry.id])
+  })
+
+  it('stops stalled handshakes quickly and does not let stop clobber a newer start', async () => {
+    const alice = boot('a.local', 0)
+    const bob = boot('b.local', 0)
+    await alice.service.start()
+    await bob.service.start()
+    const inbound = new WebSocket(`ws://127.0.0.1:${alice.service.getState().port}/peer-sync/v1`)
+    await new Promise<void>((resolve, reject) => {
+      inbound.once('open', () => resolve())
+      inbound.once('error', reject)
+    })
+    const stall = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    extras.push(stall as unknown as Server)
+    await new Promise<void>((resolve) => stall.once('listening', () => resolve()))
+    const address = stall.address()
+    if (!address || typeof address === 'string') throw new Error('stall server has no port')
+    const connected = new Promise<void>((resolve) => stall.once('connection', () => resolve()))
+    const invite = createInvite({
+      staticPublicKey: alice.identity.publicKey(),
+      signingPublicKey: alice.identity.signingPublicKey(),
+      endpoints: [`stall.local:${address.port}`]
+    })
+    const pairing = bob.service.pair(invite.token)
+    const rejected = pairing.then(() => false).catch(() => true)
+    await connected
+    const started = Date.now()
+    await Promise.all([alice.service.stop(), bob.service.stop()])
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(await rejected).toBe(true)
+    inbound.terminate()
+
+    const restart = boot('a.local', 0)
+    await restart.service.start()
+    const stopping = restart.service.stop()
+    const starting = restart.service.start()
+    await stopping
+    await starting
+    const state = restart.service.getState()
+    expect(state.running).toBe(true)
+    expect(state.port).toBeGreaterThan(0)
+    expect(state.hosts).toEqual(['127.0.0.1'])
+    expect(restart.service.rotateInvite().inviteToken).toBeTruthy()
+  })
+
+  it('rejects an outbound lone surrogate before it reaches the outbox', async () => {
+    const alice = boot('a.local', 0)
+    const bob = boot('b.local', 0)
+    const bobId = await pairAndAccept(alice, bob)
+    expect(() => alice.service.send(bobId, 'bad \ud800')).toThrow(/body is invalid/)
+    const outboxPath = join(alice.dir, 'outbox.json')
+    const items = existsSync(outboxPath)
+      ? (JSON.parse(readFileSync(outboxPath, 'utf8')) as { items: unknown[] }).items
+      : []
+    expect(items).toEqual([])
+    expect(alice.service.getState().transcripts[bobId] ?? []).toEqual([])
+  })
+
+  it('does not let outbound sends evict inbound replay ids', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'peersync-fifo-'))
+    dirs.push(dir)
+    const peer = 'd'.repeat(43)
+    const files = new PeerFiles(dir, { flushDelayMs: 60_000 })
+    const first = 'in00000000'
+    for (let index = 0; index < 4096; index += 1) {
+      files.appendTranscript(peer, {
+        id: `in${String(index).padStart(8, '0')}`,
+        from: peer,
+        body: 'in',
+        at: index,
+        direction: 'in'
+      })
+    }
+    files.flush()
+    expect(files.hasSeen(peer, first)).toBe(true)
+    for (let index = 0; index < 5000; index += 1) {
+      files.appendTranscript(peer, {
+        id: `out${String(index).padStart(8, '0')}`,
+        from: peer,
+        body: 'out',
+        at: 10_000 + index,
+        direction: 'out'
+      })
+    }
+    files.flush()
+    expect(files.hasSeen(peer, first)).toBe(true)
+    files.appendTranscript(peer, { id: 'in00004096', from: peer, body: 'in', at: 20_000, direction: 'in' })
+    expect(files.hasSeen(peer, first)).toBe(false)
+    expect(files.hasSeen(peer, 'in00000001')).toBe(true)
+    files.discardUnflushed()
+  })
+
+  it('still delivers pair.accept when the transport ceiling is the first frame', async () => {
+    const alice = boot('a.local', 0, { transportNonce: { rehandshakeAt: 1 } })
+    const bob = boot('b.local', 0, { transportNonce: { rehandshakeAt: 1 } })
+    const bobId = await pairAndAccept(alice, bob)
+    const aliceId = bob.service.getState().peers[0]!.peerId
+    expect(alice.service.getState().peers.find((peer) => peer.peerId === bobId)?.remoteAccepted).toBe(true)
+    expect(bob.service.getState().peers.find((peer) => peer.peerId === aliceId)?.remoteAccepted).toBe(true)
+  })
+})
+
+async function pairAndAccept(
+  alice: { service: PeerSyncService },
+  bob: { service: PeerSyncService }
+): Promise<string> {
+  await alice.service.start()
+  await bob.service.start()
+  await bob.service.pair(alice.service.rotateInvite().inviteToken!)
+  const bobId = alice.service.getState().peers[0]!.peerId
+  const aliceId = bob.service.getState().peers[0]!.peerId
+  alice.service.accept(bobId)
+  bob.service.accept(aliceId)
+  await waitFor(() => {
+    const left = alice.service.getState().peers.find((peer) => peer.peerId === bobId)
+    const right = bob.service.getState().peers.find((peer) => peer.peerId === aliceId)
+    return left?.remoteAccepted === true && right?.remoteAccepted === true && left.connected && right.connected
+  })
+  return bobId
+}
 
 describe('admission reset', () => {
   it('forgets idle addresses and ignores releases from the previous epoch', () => {
