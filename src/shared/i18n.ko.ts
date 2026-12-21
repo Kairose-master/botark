@@ -2766,4 +2766,5 @@ export const KO: Record<string, string> = {
   "Room member": "멤버",
   "The room admin was revoked": "방 관리자가 취소됐어요",
   "This room is no longer available": "이 방은 더 이상 사용할 수 없어요",
+  "Some members are not directly connected. They may stop receiving this room after you leave.": "직접 연결되지 않은 멤버가 있어요. 나가면 그 멤버는 이 방의 업데이트를 받지 못할 수 있어요.",
 }

@@ -60,7 +60,8 @@ const PEER_STRINGS = [
   'Room member',
   'The room admin was revoked',
   'This room is no longer available',
-  'Bots'
+  'Bots',
+  'Some members are not directly connected. They may stop receiving this room after you leave.'
 ]
 
 describe('PeerSync copy', () => {

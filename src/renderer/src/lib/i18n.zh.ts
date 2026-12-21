@@ -1147,4 +1147,5 @@ export const ZH: Record<string, string> = {
   "Room member": "房间成员",
   "The room admin was revoked": "房间管理员已被撤销",
   "This room is no longer available": "此房间已不可用",
+  "Some members are not directly connected. They may stop receiving this room after you leave.": "有些成员没有和你直接连接。你离开后，他们可能收不到这个房间的更新。",
 }

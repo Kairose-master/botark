@@ -2638,4 +2638,5 @@ export const ES: Record<string, string> = {
   "Room member": "Miembro",
   "The room admin was revoked": "El administrador de la sala fue revocado",
   "This room is no longer available": "Esta sala ya no está disponible",
+  "Some members are not directly connected. They may stop receiving this room after you leave.": "Algunos miembros no están conectados directamente. Puede que dejen de recibir esta sala cuando te vayas.",
 }

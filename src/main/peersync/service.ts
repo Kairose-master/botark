@@ -827,8 +827,16 @@ export class PeerSyncService {
     }
     if (frame.type === 'error') return
     if (frame.type === 'room.msg' || frame.type === 'room.roster' || frame.type === 'room.leave') {
-      const outcome = this.rooms.ingest(link.peerId, frame)
-      if (outcome.ack) this.sendAck(link, frame.id)
+      if (!this.dmOpen(link.peerId)) {
+        this.sendAck(link, frame.id)
+        return
+      }
+      try {
+        const outcome = this.rooms.ingest(link.peerId, frame)
+        if (outcome.disposition !== 'retry') this.sendAck(link, frame.id)
+      } catch {
+        /* A room frame must not take down the process. A retry stays in the sender outbox. */
+      }
       this.publish()
       return
     }

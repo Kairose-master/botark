@@ -42,6 +42,8 @@ export interface PeerRoomMemberView {
   role: 'admin' | 'member'
   joinedEpoch: number
   label: string | null
+  /** This desktop can deliver a room frame to that member on a paired session. */
+  linked: boolean
 }
 
 /** Schema-ready bot row. No account id, session id, or Hermes key. */

@@ -2764,4 +2764,5 @@ export const JA: Record<string, string> = {
   "Room member": "メンバー",
   "The room admin was revoked": "ルーム管理者が取り消されました",
   "This room is no longer available": "このルームはもう利用できません",
+  "Some members are not directly connected. They may stop receiving this room after you leave.": "直接つながっていないメンバーがいます。退出すると、そのメンバーはルームの更新を受け取れなくなることがあります。",
 }

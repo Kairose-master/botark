@@ -180,6 +180,9 @@ function RoomControls({ room }: { room: PeerRoom }) {
       <Button size="sm" onClick={() => void sync.setRoomArchived(room.roomId, !room.archived)}>
         {room.archived ? tr('Unarchive room') : tr('Archive room')}
       </Button>
+      {room.role === 'admin' && !room.left && room.members.some((member) => !member.linked) && (
+        <p className="basis-full text-[12px] text-ink-secondary">{tr('Some members are not directly connected. They may stop receiving this room after you leave.')}</p>
+      )}
       {!room.left && (
         <Button size="sm" variant="danger" onClick={() => void sync.leaveRoom(room.roomId)}>{tr('Leave room')}</Button>
       )}

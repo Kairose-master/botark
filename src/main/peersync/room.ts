@@ -10,6 +10,19 @@ import { bytesToBase64Url, decodeBase64Url } from './keys'
 
 export const ROOM_PARTICIPANT_CAP = 16
 export const ZERO_PREV_HASH = bytesToBase64Url(new Uint8Array(32))
+/** A room clock may jump at most this far ahead of the local value. */
+export const LAMPORT_SKEW = 1_000_000
+/** Leave room for a later `+ 1` that is still a safe integer. */
+export const LAMPORT_CEILING = Number.MAX_SAFE_INTEGER - 1
+
+/** Reject a lamport that would brick the room clock or skip far ahead of it. */
+export function lamportAllowed(current: number, incoming: number): boolean {
+  return Number.isSafeInteger(current)
+    && Number.isSafeInteger(incoming)
+    && incoming >= 1
+    && incoming <= LAMPORT_CEILING
+    && incoming <= current + LAMPORT_SKEW
+}
 
 const ROSTER_DOMAIN = 'botark/peer-sync/room-roster/v1\0'
 const MESSAGE_DOMAIN = 'botark/peer-sync/room-msg/v1\0'
