@@ -89,7 +89,7 @@ export class RelayClient {
       this.reconnectTimer = null
     }
     this.stopKeepalive()
-    this.dropSockets()
+    this.dropSockets(true)
     this.teardownSocket()
     this.setStatus('off', null)
   }
@@ -257,8 +257,8 @@ export class RelayClient {
     this.keepaliveTimer = null
   }
 
-  private dropSockets(): void {
-    for (const socket of this.sockets.values()) socket.fail(false)
+  private dropSockets(notifyRemote = false): void {
+    for (const socket of this.sockets.values()) socket.fail(notifyRemote)
     this.sockets.clear()
   }
 

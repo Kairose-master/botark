@@ -285,6 +285,14 @@ export class PeerFiles {
     return this.outbox.map((item) => ({ ...item }))
   }
 
+  hasInflight(peerId: string): boolean {
+    const prefix = `${peerId}\0`
+    for (const key of this.inflight) {
+      if (key.startsWith(prefix)) return true
+    }
+    return false
+  }
+
   setSas(peerId: string, sas: string): void {
     const note = this.sessions[peerId] ?? { remoteAccepted: false }
     note.sas = sas

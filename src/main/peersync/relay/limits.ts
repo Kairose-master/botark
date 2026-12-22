@@ -27,12 +27,12 @@ export const RELAY_IP_ATTEMPT_LIMIT = 20
 export const RELAY_IP_ATTEMPT_WINDOW_MS = 60_000
 export const RELAY_WINDOW_MS = 10_000
 /** Per-recipient rolling window. One noisy sender cannot fill a mailbox. */
-export const RELAY_RECIPIENT_FRAME_CAP = 60
+export const RELAY_RECIPIENT_FRAME_CAP = 192
 export const RELAY_RECIPIENT_BYTE_CAP = 512 * 1024
-export const RELAY_SENDER_FRAME_CAP = 60
-export const RELAY_IP_FRAME_CAP = 120
-/** One sender may use at most half of a recipient's frame budget. */
-export const RELAY_PAIR_FRAME_CAP = 30
+export const RELAY_SENDER_FRAME_CAP = 192
+export const RELAY_IP_FRAME_CAP = 256
+/** Sized above OUTBOX_MAX (32) plus handshake, ACK, and modest retry overhead. */
+export const RELAY_PAIR_FRAME_CAP = 96
 export const RELAY_SENDER_STRIKE_LIMIT = 3
 export const RELAY_MAP_CAP = 1024
 export const RELAY_URL_MAX_BYTES = 300

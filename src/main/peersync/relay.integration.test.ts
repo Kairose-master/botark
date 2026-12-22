@@ -45,6 +45,9 @@ async function boot(options: {
   identity?: PeerSyncIdentity
   port?: number
   advertise?: boolean
+  flushDelayMs?: number
+  allowTestFrames?: boolean
+  onRelaySend?: () => void
 }): Promise<Booted> {
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), 'peersync-relay-e2e-'))
   if (!options.dir) dirs.push(dir)
@@ -59,11 +62,80 @@ async function boot(options: {
     resolveHost: async (host) => (host === 'a.local' || host === 'b.local' ? ['127.0.0.1'] : ['8.8.8.8']),
     relayEnabled: Boolean(options.relayUrl),
     relayUrl: options.relayUrl,
-    connectTimeoutMs: 400
+    connectTimeoutMs: 400,
+    flushDelayMs: options.flushDelayMs,
+    allowTestFrames: options.allowTestFrames,
+    onRelaySend: options.onRelaySend
   })
   running.push(service)
   await service.start()
   return { service, identity, dir }
+}
+
+async function identitiesWhereAliceIsSmaller(): Promise<{ aliceDir: string; bobDir: string; alice: PeerSyncIdentity; bob: PeerSyncIdentity }> {
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const aliceDir = mkdtempSync(join(tmpdir(), 'peersync-relay-e2e-'))
+    const bobDir = mkdtempSync(join(tmpdir(), 'peersync-relay-e2e-'))
+    dirs.push(aliceDir, bobDir)
+    const alice = PeerSyncIdentity.open(aliceDir, memoryBox())
+    const bob = PeerSyncIdentity.open(bobDir, memoryBox())
+    if (alice.peerId < bob.peerId) return { aliceDir, bobDir, alice, bob }
+    alice.destroy()
+    bob.destroy()
+  }
+  throw new Error('could not mint alice.peerId < bob.peerId')
+}
+
+async function flushOfflineOutbox(flushDelayMs?: number): Promise<void> {
+  const relay = new OpaqueRelay({ host: '127.0.0.1', port: 0 })
+  relays.push(relay)
+  await relay.start()
+  const ids = await identitiesWhereAliceIsSmaller()
+  let sends = 0
+  const alice = await boot({
+    name: 'a.local',
+    relayUrl: relay.url!,
+    advertise: false,
+    dir: ids.aliceDir,
+    identity: ids.alice,
+    flushDelayMs
+  })
+  const bob = await boot({
+    name: 'b.local',
+    relayUrl: relay.url!,
+    advertise: false,
+    dir: ids.bobDir,
+    identity: ids.bob,
+    flushDelayMs,
+    onRelaySend: () => {
+      sends += 1
+    }
+  })
+  await waitFor(() => alice.service.getState().relay.status === 'registered' && bob.service.getState().relay.status === 'registered')
+  await bob.service.pair(alice.service.rotateInvite().inviteToken!)
+  const alicePeer = bob.service.getState().peers[0]!
+  const bobPeer = alice.service.getState().peers[0]!
+  bob.service.accept(alicePeer.peerId)
+  alice.service.accept(bobPeer.peerId)
+  await waitFor(() => alice.service.getState().peers[0]?.remoteAccepted === true && bob.service.getState().peers[0]?.remoteAccepted === true)
+  await alice.service.stop()
+  const queued: string[] = []
+  for (let i = 0; i < 32; i += 1) queued.push(bob.service.send(alicePeer.peerId, `offline-${i}`).id)
+  sends = 0
+  const restarted = await boot({
+    name: 'a.local',
+    relayUrl: relay.url!,
+    advertise: false,
+    dir: ids.aliceDir,
+    identity: ids.alice,
+    flushDelayMs
+  })
+  await waitFor(() => restarted.service.getState().relay.status === 'registered')
+  await waitFor(() => queued.every((id) => restarted.service.getState().transcripts[bobPeer.peerId]?.some((message) => message.id === id) === true), 15000)
+  expect(restarted.service.getState().transcripts[bobPeer.peerId]?.filter((message) => message.direction === 'in')).toHaveLength(32)
+  expect(relay.mailboxCount()).toBe(2)
+  expect(bob.service.getState().relay.status).toBe('registered')
+  expect(sends).toBeLessThan(96)
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
@@ -135,7 +207,7 @@ describe('PeerSync over the optional micro-relay', () => {
     expect(bob.service.getState().peers).toHaveLength(1)
   })
 
-  it('re-handshakes both sides after a one-bit relay tamper', { timeout: 15000 }, async () => {
+  it('re-handshakes both sides after a one-bit relay tamper', { timeout: 20000 }, async () => {
     const relay = new OpaqueRelay({ host: '127.0.0.1', port: 0 })
     relays.push(relay)
     await relay.start()
@@ -158,12 +230,47 @@ describe('PeerSync over the optional micro-relay', () => {
     }
     bob.service.send(alicePeer.peerId, 'tampered in flight')
     await waitFor(() => flipped)
-    await waitFor(() => alice.service.getState().peers[0]?.connected === true && bob.service.getState().peers[0]?.connected === true, 8000)
+    await waitFor(() => alice.service.getState().peers[0]?.connected === true && bob.service.getState().peers[0]?.connected === true, 12000)
     await waitFor(() => alice.service.getState().peers[0]?.remoteAccepted === true && bob.service.getState().peers[0]?.remoteAccepted === true, 8000)
     relay.tamperPayload = null
     const sent = bob.service.send(alicePeer.peerId, 'after rehandshake')
     await waitFor(() => alice.service.getState().transcripts[bobPeer.peerId]?.some((message) => message.id === sent.id) === true, 8000)
     expect(alice.service.getState().transcripts[bobPeer.peerId]?.some((message) => message.body === 'after rehandshake')).toBe(true)
+  })
+
+  it('recovers both sides after an injected relay close', { timeout: 15000 }, async () => {
+    const relay = new OpaqueRelay({ host: '127.0.0.1', port: 0 })
+    relays.push(relay)
+    await relay.start()
+    const alice = await boot({ name: 'a.local', relayUrl: relay.url!, advertise: false, allowTestFrames: true })
+    const bob = await boot({ name: 'b.local', relayUrl: relay.url!, advertise: false, allowTestFrames: true })
+    await waitFor(() => alice.service.getState().relay.status === 'registered' && bob.service.getState().relay.status === 'registered')
+    await bob.service.pair(alice.service.rotateInvite().inviteToken!)
+    const alicePeer = bob.service.getState().peers[0]!
+    const bobPeer = alice.service.getState().peers[0]!
+    bob.service.accept(alicePeer.peerId)
+    alice.service.accept(bobPeer.peerId)
+    await waitFor(() => alice.service.getState().peers[0]?.remoteAccepted === true && bob.service.getState().peers[0]?.remoteAccepted === true)
+    alice.service.injectRelayPeerClose(bob.identity.peerId)
+    await waitFor(() => alice.service.getState().peers[0]?.connected === true && bob.service.getState().peers[0]?.connected === true, 1500)
+    expect(alice.service.getState().peers[0]?.connected).toBe(true)
+    expect(bob.service.getState().peers[0]?.connected).toBe(true)
+    expect(alice.service.getState().relay.status).toBe('registered')
+    expect(bob.service.getState().relay.status).toBe('registered')
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    expect(alice.service.getState().peers[0]?.connected).toBe(true)
+    expect(bob.service.getState().peers[0]?.connected).toBe(true)
+    const sent = bob.service.send(alicePeer.peerId, 'after injected close')
+    await waitFor(() => alice.service.getState().transcripts[bobPeer.peerId]?.some((message) => message.id === sent.id) === true, 8000)
+    expect(alice.service.getState().transcripts[bobPeer.peerId]?.some((message) => message.body === 'after injected close')).toBe(true)
+  })
+
+  it('flushes a 32-DM offline outbox over the relay without disconnects', { timeout: 20000 }, async () => {
+    await flushOfflineOutbox()
+  })
+
+  it('flushes a 32-DM offline outbox over the relay with immediate acks', { timeout: 20000 }, async () => {
+    await flushOfflineOutbox(0)
   })
 
   it('rejects a tampered Noise frame after the relay would have forwarded it', () => {

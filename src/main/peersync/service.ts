@@ -10,7 +10,7 @@ import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import type { CipherState, CipherStateOptions } from '../crypto/noise/index'
 import type { PeerBotApprovalView, PeerInbound, PeerSyncStateView } from '@shared/peerSync'
 import { resolveDialTarget } from './dial'
-import { RelayClient } from './relay/client'
+import { RelayClient, RelayPeerSocket } from './relay/client'
 import { RelayConfigStore, type RelayStateView } from './relay-config'
 import { normalizeRelayUrl } from './relay/url'
 import { PEER_SOCKET_OPEN, type PeerSocket } from './socket'
@@ -88,6 +88,8 @@ export interface PeerSyncServiceOptions {
   connectTimeoutMs?: number
   /** Lets tests write an authenticated frame on an existing Noise link. */
   allowTestFrames?: boolean
+  /** Test hook. Production leaves this unset. */
+  onRelaySend?: () => void
   /** Debounce before an inbound DM is durable and acked. */
   flushDelayMs?: number
   /** Test override. Production loads `relay.json`. */
@@ -903,7 +905,7 @@ export class PeerSyncService {
           last = error
         }
       }
-      if (this.relayReady() || this.peerRelayHints.has(peerId)) {
+      if ((this.relayReady() || this.peerRelayHints.has(peerId)) && this.relayInitiator(peerId)) {
         try {
           await this.dialPeerViaRelay(peerId, staticKey, signPub)
           return
@@ -1284,6 +1286,7 @@ export class PeerSyncService {
       return
     }
     if (!this.dmOpen(peerId)) return
+    if (link.via === 'relay' && this.files.hasInflight(peerId)) return
     const buffered = this.options.bufferedAmount?.() ?? link.socket.bufferedAmount
     if (!outboxMaySend(buffered, OUTBOX_BUFFER_CAP)) {
       this.schedule(peerId)
@@ -1331,12 +1334,14 @@ export class PeerSyncService {
 
   /** A DM dropped before both sides are open, or a lost ack, has to leave the outbox. */
   private scheduleRetry(peerId: string, id: string): void {
+    const link = this.links.get(peerId)
+    const delay = link?.via === 'relay' ? 1000 : 200
     const timer = setTimeout(() => {
       this.timers.delete(timer)
       if (!this.files.listOutbox().some((item) => item.peerId === peerId && item.id === id)) return
       this.files.deferInflight(peerId, id)
       this.pump(peerId)
-    }, 200)
+    }, delay)
     this.timers.add(timer)
   }
 
@@ -1372,6 +1377,7 @@ export class PeerSyncService {
 
   private writeFrame(link: Link, frame: PeerFrame): void {
     sendBinary(link.socket, sealFrame(link.send, encodeFrame(frame)))
+    if (link.via === 'relay') this.options.onRelaySend?.()
   }
 
   private dmOpen(peerId: string): boolean {
@@ -1379,23 +1385,28 @@ export class PeerSyncService {
     return peer?.status === 'paired' && this.files.remoteAccepted(peerId)
   }
 
-  private dropLink(peerId: string, ws: PeerSocket): void {
+  private dropLink(peerId: string, ws: PeerSocket, silent = false): void {
     this.clearBackpressure(peerId)
     const link = this.links.get(peerId)
     if (link && link.socket === ws) {
       this.links.delete(peerId)
       this.files.clearInflight(peerId)
-      this.closeLink(link)
+      this.closeLink(link, silent)
     } else if (ws.readyState === PEER_SOCKET_OPEN) {
-      ws.close()
+      this.closeSocket(ws, silent)
     }
     this.publish()
   }
 
-  private closeLink(link: Link): void {
+  private closeLink(link: Link, silent = false): void {
     link.send.destroy()
     link.recv.destroy()
-    if (link.socket.readyState === PEER_SOCKET_OPEN) link.socket.close()
+    if (link.socket.readyState === PEER_SOCKET_OPEN) this.closeSocket(link.socket, silent)
+  }
+
+  private closeSocket(socket: PeerSocket, silent: boolean): void {
+    if (silent && socket instanceof RelayPeerSocket) socket.fail(false)
+    else socket.close()
   }
 
   private dropInvite(): void {
@@ -1501,15 +1512,26 @@ export class PeerSyncService {
     this.relayError = null
   }
 
-  private scheduleRedial(peerId: string): void {
+  private relayInitiator(peerId: string): boolean {
+    return this.options.identity.peerId < peerId
+  }
+
+  private scheduleRedial(peerId: string, attempt = 0): void {
     if (!this.running) return
+    const delay = Math.min(2000, 40 + attempt * 80) + Math.floor(Math.random() * 60)
     const timer = setTimeout(() => {
       this.timers.delete(timer)
       if (!this.running || this.links.has(peerId)) return
       const peer = this.store.getPeer(peerId)
       if (!peer || peer.status === 'revoked') return
-      void this.dialPeer(peerId).then(() => this.flush(peerId)).catch(() => undefined)
-    }, 40)
+      if (!this.relayInitiator(peerId) && this.relayReady() && peer.endpoints.length === 0) {
+        this.scheduleRedial(peerId, attempt + 1)
+        return
+      }
+      void this.dialPeer(peerId).then(() => this.flush(peerId)).catch(() => {
+        if (this.running && !this.links.has(peerId)) this.scheduleRedial(peerId, attempt + 1)
+      })
+    }, delay)
     this.timers.add(timer)
   }
 
@@ -1526,7 +1548,8 @@ export class PeerSyncService {
     const live = this.links.get(from)
     if (live?.via === 'direct') return
     if (live) return
-    if (this.relayInbound.has(from) || this.dialing.has(from)) return
+    if (this.relayInbound.has(from)) return
+    if (this.dialing.has(from) && this.relayInitiator(from)) return
     const socket = this.relay.openPeerSocket(from)
     this.relayInbound.set(from, socket)
     const frames = new FrameQueue(socket)
@@ -1540,13 +1563,22 @@ export class PeerSyncService {
     const inbound = this.relayInbound.get(from)
     if (inbound) {
       this.relayInbound.delete(from)
-      inbound.close()
+      this.closeSocket(inbound, true)
     }
     const live = this.links.get(from)
     if (live?.via === 'relay') {
-      this.dropLink(from, live.socket)
-      this.scheduleRedial(from)
+      this.dropLink(from, live.socket, true)
     }
+    // The responder never dials. If the initiator still thinks the link is up,
+    // one close wakes it so the elected dialer can reconnect.
+    if (!this.relayInitiator(from)) this.relay?.sendClose(from)
+    this.scheduleRedial(from)
+  }
+
+  /** Test-only: deliver a remote relay close as if the peer reset the virtual socket. */
+  injectRelayPeerClose(from: string): void {
+    if (!this.options.allowTestFrames) throw new PeerSyncError('handshake', 'Test frames are disabled')
+    this.relay?.remoteClose(from)
   }
 
   private maybeSendRelayHint(link: Link): void {
