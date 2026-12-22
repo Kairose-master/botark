@@ -29,6 +29,7 @@ import {
   type SchedulesStateView
 } from '@shared/schedules'
 import type { GeminiEvent } from '@shared/gemini'
+import type { QwenEvent } from '@shared/qwen'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
 import { WORKSPACE_CHANNEL } from '@shared/workspace'
@@ -41,6 +42,7 @@ import {
   DOT_CHANNELS,
   DS_BOT_CHANNELS,
   GEMINI_CHANNELS,
+  QWEN_CHANNELS,
   GEMINI_WEB_CHANNELS,
   GROK_CHANNELS,
   HARK_CHANNELS,
@@ -298,6 +300,26 @@ const bridge: BotHubBridge = {
       const handler = (_event: unknown, payload: GeminiEvent) => listener(payload)
       ipcRenderer.on(GEMINI_CHANNELS.event, handler)
       return () => ipcRenderer.removeListener(GEMINI_CHANNELS.event, handler)
+    }
+  },
+  qwen: {
+    config: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.config, ...args),
+    configure: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.configure, ...args),
+    verifyAndListModels: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.verifyAndListModels, ...args),
+    listAccounts: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.listAccounts, ...args),
+    clearAuth: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.clearAuth, ...args),
+    createSession: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.createSession, ...args),
+    listSessions: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.listSessions, ...args),
+    clearHistory: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.clearHistory, ...args),
+    getHistory: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.getHistory, ...args),
+    renameSession: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.renameSession, ...args),
+    deleteSession: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.deleteSession, ...args),
+    streamChat: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.streamChat, ...args),
+    cancelChat: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.cancelChat, ...args),
+    onEvent: (listener) => {
+      const handler = (_event: unknown, payload: QwenEvent) => listener(payload)
+      ipcRenderer.on(QWEN_CHANNELS.event, handler)
+      return () => ipcRenderer.removeListener(QWEN_CHANNELS.event, handler)
     }
   },
   dsBot: {

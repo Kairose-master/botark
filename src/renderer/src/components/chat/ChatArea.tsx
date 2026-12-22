@@ -53,6 +53,7 @@ const PLATFORM_LOGIN_LABELS: Record<PlatformId, string> = {
   hark: '使用 Hark 登录',
   dot: '使用 ChatGPT Dot 登录',
   gemini: '配置 Gemini API Key 连接',
+  qwen: '配置 Qwen API Key 连接',
   'gemini-web': '登录 Gemini 网页版',
   hermes: '配置 Hermes 连接',
   antigravity: '使用 Antigravity 登录',
@@ -284,6 +285,9 @@ export function ChatArea() {
         return onDotLogin(activeAccount.id)
       case 'gemini':
         useBotStore.getState().setSettingsOpen(true, 'gemini-accounts')
+        return
+      case 'qwen':
+        useBotStore.getState().setSettingsOpen(true, 'qwen-accounts')
         return
       case 'hermes':
         useBotStore.getState().setSettingsOpen(true, 'hermes-accounts')

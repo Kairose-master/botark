@@ -4,6 +4,7 @@ import museIcon from "@/assets/platforms/muse.svg"
 import harkIcon from "@/assets/platforms/hark.svg"
 import dotIcon from "@/assets/platforms/dot.svg"
 import geminiIcon from "@/assets/platforms/gemini.svg"
+import qwenIcon from "@/assets/platforms/qwen.svg"
 import hermesIcon from "@/assets/platforms/hermes.png"
 import antigravityIcon from "@/assets/platforms/antigravity.png"
 import cueIcon from "@/assets/platforms/cue.svg"
@@ -25,6 +26,7 @@ const ICONS: Partial<Record<PlatformId, string>> = {
   hark: harkIcon,
   dot: dotIcon,
   gemini: geminiIcon,
+  qwen: qwenIcon,
   "gemini-web": geminiIcon,
   hermes: hermesIcon,
   antigravity: antigravityIcon,

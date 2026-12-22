@@ -4,6 +4,7 @@ import { createGrokBotAdapter } from "./grokbot/GrokBotAdapter"
 import { createHarkAdapter } from "./hark/HarkAdapter"
 import { createDotAdapter } from "./dot/DotAdapter"
 import { GeminiAdapter } from "./gemini/adapter"
+import { QwenAdapter } from "./qwen/adapter"
 import { createGeminiWebAdapter } from "./gemini-web/GeminiWebAdapter"
 import { createHermesAdapter } from "./hermes/HermesAdapter"
 import { createAntigravityAdapter } from "./antigravity/AntigravityAdapter"
@@ -43,6 +44,7 @@ export function registerBuiltInAdapters(registry: AdapterRegistry = adapterRegis
   if (!registry.has("hark")) registry.register(createHarkAdapter())
   if (!registry.has("dot")) registry.register(createDotAdapter())
   if (!registry.has("gemini")) registry.register(new GeminiAdapter())
+  if (!registry.has("qwen")) registry.register(new QwenAdapter())
   if (!registry.has("gemini-web")) registry.register(createGeminiWebAdapter())
   if (!registry.has("hermes")) registry.register(createHermesAdapter())
   if (!registry.has("antigravity")) registry.register(createAntigravityAdapter())

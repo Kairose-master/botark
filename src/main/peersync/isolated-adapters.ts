@@ -10,8 +10,10 @@ import type { IsolatedModel } from './bot-runner'
 import { PeerSyncError } from './errors'
 
 export const DEFAULT_ISOLATED_PLATFORM: PlatformId = 'gemini'
+export const ISOLATED_PLATFORMS = ['gemini', 'qwen'] as const
+export type IsolatedPlatformId = typeof ISOLATED_PLATFORMS[number]
 
-const UNSUPPORTED_REASONS: Record<Exclude<PlatformId, 'gemini'>, string> = {
+const UNSUPPORTED_REASONS: Record<Exclude<PlatformId, IsolatedPlatformId>, string> = {
   antigravity: 'Antigravity runs a cloud agent with tools, capsules, and approvals.',
   cue: 'Cue is a Manus agent with tools, media, approvals, and unsolicited streams.',
   dot: 'Dot and native Codex sessions keep tools and persistent rooms or threads.',
@@ -54,10 +56,14 @@ export function isPlatformId(value: string): value is PlatformId {
   return PLATFORMS.some((platform) => platform.id === value)
 }
 
+export function isIsolatedPlatform(platformId: string): platformId is IsolatedPlatformId {
+  return (ISOLATED_PLATFORMS as readonly string[]).includes(platformId)
+}
+
 export function isolatedAdapterReason(platformId: string): string | null {
-  if (platformId === 'gemini') return null
+  if (isIsolatedPlatform(platformId)) return null
   if (!isPlatformId(platformId)) return 'That adapter is not registered for isolated PeerSync dispatch'
-  return UNSUPPORTED_REASONS[platformId as Exclude<PlatformId, 'gemini'>]
+  return UNSUPPORTED_REASONS[platformId as Exclude<PlatformId, IsolatedPlatformId>]
 }
 
 export function listIsolatedAdapterSupport(): IsolatedAdapterSupport[] {
@@ -72,14 +78,14 @@ export function listIsolatedAdapterSupport(): IsolatedAdapterSupport[] {
   })
 }
 
-export function assertIsolatedAdapter(platformId: string): asserts platformId is 'gemini' {
+export function assertIsolatedAdapter(platformId: string): asserts platformId is IsolatedPlatformId {
   const reason = isolatedAdapterReason(platformId)
   if (reason) throw new PeerSyncError('unsupported', reason)
 }
 
 /**
  * Build a one-shot IsolatedModel. Unsupported adapters throw. The factory
- * never opens a PlatformAdapter session and never falls back to Gemini.
+ * never opens a PlatformAdapter session and never falls back to another adapter.
  */
 export function createIsolatedModel(
   platformId: string,
@@ -90,13 +96,21 @@ export function createIsolatedModel(
   if (typeof accountId !== 'string' || !/^[\w-]{1,100}$/.test(accountId)) {
     throw new PeerSyncError('room-invalid', 'Isolated bot account id is invalid')
   }
+  if (platformId === 'qwen') {
+    return {
+      complete: (prompt) => import('../qwen/qwenClient').then((mod) => mod.isolatedQwenComplete(accountId, prompt, signal))
+    }
+  }
   return {
     complete: (prompt) => import('../gemini/geminiClient').then((mod) => mod.isolatedGeminiComplete(accountId, prompt, signal))
   }
 }
 
 export async function listIsolatedBotCatalog(
-  listGeminiAccounts: () => Promise<readonly string[]> = defaultGeminiAccounts
+  listAccounts: {
+    gemini?: () => Promise<readonly string[]>
+    qwen?: () => Promise<readonly string[]>
+  } = {}
 ): Promise<IsolatedBotCatalog> {
   const supported: IsolatedBotCatalog['supported'] = []
   const unsupported: IsolatedBotCatalog['unsupported'] = []
@@ -105,7 +119,10 @@ export async function listIsolatedBotCatalog(
       unsupported.push({ platformId: item.platformId, name: item.name, reason: item.reason ?? 'Unsupported' })
       continue
     }
-    const accounts = item.platformId === 'gemini' ? await listGeminiAccounts().catch(() => []) : []
+    const loader = item.platformId === 'qwen'
+      ? (listAccounts.qwen ?? defaultQwenAccounts)
+      : (listAccounts.gemini ?? defaultGeminiAccounts)
+    const accounts = await loader().catch(() => [])
     supported.push({
       platformId: item.platformId,
       name: item.name,
@@ -117,5 +134,10 @@ export async function listIsolatedBotCatalog(
 
 async function defaultGeminiAccounts(): Promise<readonly string[]> {
   const store = await import('../gemini/geminiStore')
+  return store.listAccounts()
+}
+
+async function defaultQwenAccounts(): Promise<readonly string[]> {
+  const store = await import('../qwen/qwenStore')
   return store.listAccounts()
 }

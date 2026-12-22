@@ -32,6 +32,7 @@ const LOGIN_CTA_LABEL: Record<PlatformId, string> = {
   hark: 'Sign in with Hark',
   dot: 'Sign in with ChatGPT Dot',
   gemini: 'Configure Gemini connection',
+  qwen: 'Configure Qwen connection',
   'gemini-web': 'Sign in to Gemini Web',
   hermes: 'Configure Hermes connection',
   antigravity: 'Sign in with Antigravity',
@@ -84,6 +85,9 @@ export function AccountList({ bot, accounts }: AccountListProps) {
         return void openDotLogin(account.id)
       case 'gemini':
         useBotStore.getState().setSettingsOpen(true, 'gemini-accounts')
+        return
+      case 'qwen':
+        useBotStore.getState().setSettingsOpen(true, 'qwen-accounts')
         return
       case 'hermes':
         useBotStore.getState().setSettingsOpen(true, 'hermes-accounts')

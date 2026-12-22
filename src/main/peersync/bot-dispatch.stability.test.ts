@@ -66,6 +66,7 @@ describe('isolated dispatch stability', () => {
     expect(() => service.attachBot(roomId, 'Helper', 'hermes-a', 'hermes')).toThrow(/Hermes/)
     expect(() => service.attachBot(roomId, 'Helper', 'web-a', 'gemini-web')).toThrow(/Gemini Web/)
     expect(service.getState().localBots).toEqual([])
+    expect(service.attachBot(roomId, 'Qwen helper', 'qwen-a', 'qwen').certId).toEqual(expect.any(String))
   })
 
   it('cancels an in-flight dispatch on stop and leaves no approval', async () => {

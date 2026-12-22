@@ -9,6 +9,7 @@ export const PROXY_POOL_PLATFORMS: ReadonlySet<PlatformId> = new Set([
   'dot',
   'hark',
   'gemini',
+  'qwen',
   'gemini-web',
   'antigravity',
   'cue',

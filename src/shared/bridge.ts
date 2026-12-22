@@ -381,6 +381,7 @@ export interface VaultBridge {
 
 export interface BotHubBridge {
   readonly gemini?: import('./gemini').GeminiBridge
+  readonly qwen?: import('./qwen').QwenBridge
   /** Node-style platform string, e.g. "darwin", "win32", "linux". */
   readonly platform: string
   readonly setDisplayLocale?: (locale: import('./displayLocale').DisplayLocale) => void

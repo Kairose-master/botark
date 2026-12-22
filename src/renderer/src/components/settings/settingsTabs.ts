@@ -13,6 +13,7 @@ export const PLATFORM_SETTINGS_ENTRIES = [
   { id: 'grok', tab: 'grok-accounts', desc: 'Sand PKCE' },
   { id: 'hark', tab: 'hark-accounts', desc: 'Project workspace' },
   { id: 'gemini', tab: 'gemini-accounts', desc: 'Gemini API Key' },
+  { id: 'qwen', tab: 'qwen-accounts', desc: 'Qwen API Key' },
   { id: 'gemini-web', tab: 'gemini-web-accounts', desc: 'Gemini Web · Gems' },
   { id: 'hermes', tab: 'hermes-accounts', desc: 'Local gateway' },
   { id: 'antigravity', tab: 'antigravity-accounts', desc: 'Google Cloud' },

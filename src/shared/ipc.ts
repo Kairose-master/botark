@@ -1556,7 +1556,7 @@ export interface SecurityStoreAudit {
 
 export interface SecurityAccountAudit {
   accountId: string
-  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'orca' | 'today'
+  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'qwen' | 'orca' | 'today'
   partition: string
   transportProtocol: string
   credentialIsolation: string
@@ -1583,7 +1583,7 @@ export interface SecurityVaultStatus {
 
 export interface VaultStatusRequest {
   accountId?: string
-  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'orca' | 'today'
+  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'qwen' | 'orca' | 'today'
 }
 
 export const CUE_CHANNELS = {
@@ -2243,6 +2243,23 @@ export const GEMINI_CHANNELS = {
   streamChat: 'bothub:gemini:streamChat',
   cancelChat: 'bothub:gemini:cancelChat',
   event: 'bothub:gemini:event'
+} as const
+
+export const QWEN_CHANNELS = {
+  config: 'bothub:qwen:config',
+  configure: 'bothub:qwen:configure',
+  verifyAndListModels: 'bothub:qwen:verifyAndListModels',
+  listAccounts: 'bothub:qwen:listAccounts',
+  clearAuth: 'bothub:qwen:clearAuth',
+  createSession: 'bothub:qwen:createSession',
+  listSessions: 'bothub:qwen:listSessions',
+  clearHistory: 'bothub:qwen:clearHistory',
+  getHistory: 'bothub:qwen:getHistory',
+  renameSession: 'bothub:qwen:renameSession',
+  deleteSession: 'bothub:qwen:deleteSession',
+  streamChat: 'bothub:qwen:streamChat',
+  cancelChat: 'bothub:qwen:cancelChat',
+  event: 'bothub:qwen:event'
 } as const
 
 export const GEMINI_WEB_CHANNELS = {

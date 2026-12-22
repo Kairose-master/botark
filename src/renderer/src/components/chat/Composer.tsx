@@ -102,6 +102,7 @@ function ConnectionNotice({
                 : isDot
                   ? desktopCopy("登录 ChatGPT Dot 或在右侧导入 AT / RT 后即可发消息", "Sign in to ChatGPT Dot or import credentials to send messages.")
                   : account.platformId === 'gemini' ? t('Connect a Gemini API key to send messages')
+                  : account.platformId === 'qwen' ? t('Connect a Qwen API key to send messages')
                   : isGeminiWeb
                     ? desktopCopy("登录 Gemini 网页版（gemini.google.com）后即可发消息，支持 Gems 与已关联服务", "Sign in to Gemini Web (gemini.google.com) to send messages with Gems and linked services.")
                   : isHermes
@@ -117,6 +118,10 @@ function ConnectionNotice({
       {account.platformId === 'gemini' ? (
         <Button size="sm" onClick={() => useBotStore.getState().setSettingsOpen(true, 'gemini-accounts')}>
           {t('Configure Gemini connection')}
+        </Button>
+      ) : account.platformId === 'qwen' ? (
+        <Button size="sm" onClick={() => useBotStore.getState().setSettingsOpen(true, 'qwen-accounts')}>
+          {t('Configure Qwen connection')}
         </Button>
       ) : isGeminiWeb && !isError ? (
         <>

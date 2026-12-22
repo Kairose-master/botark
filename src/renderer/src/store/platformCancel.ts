@@ -47,6 +47,8 @@ export async function cancelPlatformTurn(bot: Bot): Promise<void> {
       .catch(() => undefined)
   } else if (bot.platformId === 'gemini') {
     await bridge?.gemini?.cancelChat(bot.activeAccountId, { conversationId: bot.id, sessionId: bot.activeSessionId })
+  } else if (bot.platformId === 'qwen') {
+    await bridge?.qwen?.cancelChat(bot.activeAccountId, { conversationId: bot.id, sessionId: bot.activeSessionId })
   } else if (bot.platformId === 'hermes' && bridge?.hermes?.rpc) {
     const res = await bridge.hermes.rpc({
       accountId: bot.activeAccountId,

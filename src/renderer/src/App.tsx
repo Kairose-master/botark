@@ -95,6 +95,7 @@ export default function App() {
         account.platformId === 'hark' ||
         account.platformId === 'dot' ||
         account.platformId === 'gemini' ||
+        account.platformId === 'qwen' ||
         account.platformId === 'gemini-web' ||
         account.platformId === 'hermes' ||
         account.platformId === 'antigravity' ||

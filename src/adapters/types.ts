@@ -22,6 +22,7 @@ export type PlatformId =
   | 'ds-bot'
   | 'gemini'
   | 'gemini-web'
+  | 'qwen'
   | 'orca'
   | 'today'
 

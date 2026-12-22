@@ -42,7 +42,7 @@ export function WebSessionPane({ bot, account }: WebSessionPaneProps) {
   // While the user interacts or logs in inside WebSessionPane, periodically probe account status
   // when offline/error so the header capsule & sidebar status dot immediately update to online.
   useEffect(() => {
-    if (state.status !== 'ready' || bot.platformId === 'gemini') return
+    if (state.status !== 'ready' || bot.platformId === 'gemini' || bot.platformId === 'qwen') return
     if (account.status !== 'offline' && account.status !== 'error') return
     void connectAccount(account.id)
     const timer = setInterval(() => {

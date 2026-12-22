@@ -1,5 +1,6 @@
 import { desktopCopy, desktopNotice, desktopPair, useDesktopLocale } from '@/lib/desktopCopy'
 import { GeminiConnectForm } from '@/components/gemini/GeminiConnectForm'
+import { QwenConnectForm } from '@/components/qwen/QwenConnectForm'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react'
 import { getPlatform } from '@adapters/platforms'
 import { adapterRegistry } from '@adapters/registry'
@@ -72,6 +73,7 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
   const [grokAccountChoiceOpen, setGrokAccountChoiceOpen] = useState(false)
   const [grokSyncError, setGrokSyncError] = useState<string>()
   const [geminiOpen, setGeminiOpen] = useState(false)
+  const [qwenOpen, setQwenOpen] = useState(false)
   const [hermesConnectOpen, setHermesConnectOpen] = useState(false)
   const [hermesReady, setHermesReady] = useState<{ handle: string; displayName: string } | null>(null)
   const [dsBotConnectOpen, setDsBotConnectOpen] = useState(false)
@@ -79,6 +81,8 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
   const [orcaReady, setOrcaReady] = useState<{ handle: string; displayName: string } | null>(null)
   const activeGeminiAccount = useRef<string | null>(null)
   activeGeminiAccount.current = geminiOpen ? login.accountId : null
+  const activeQwenAccount = useRef<string | null>(null)
+  activeQwenAccount.current = qwenOpen ? login.accountId : null
   const { phase } = login
   const t = useT()
   const locale = usePrefsStore((s) => s.locale)
@@ -104,6 +108,10 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
     }
     if (platformId === 'gemini') {
       setGeminiOpen(true)
+      return
+    }
+    if (platformId === 'qwen') {
+      setQwenOpen(true)
       return
     }
     if (platformId === 'hermes') {
@@ -220,6 +228,7 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
   const title = batch
     ? t('Batch import Muse accounts')
     : geminiOpen ? t('Configure Gemini connection')
+    : qwenOpen ? t('Configure Qwen connection')
     : hermesReady || orcaReady
       ? t('Set up your bot')
       : hermesConnectOpen && phase.kind === 'idle'
@@ -256,6 +265,10 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
           </IconButton>
         ) : geminiOpen ? (
           <IconButton label={t('Back')} size="sm" onClick={() => { login.discard(); setGeminiOpen(false) }}>
+            <ChevronLeft />
+          </IconButton>
+        ) : qwenOpen ? (
+          <IconButton label={t('Back')} size="sm" onClick={() => { login.discard(); setQwenOpen(false) }}>
             <ChevronLeft />
           </IconButton>
         ) : hermesConnectOpen && !hermesReady && phase.kind === 'idle' ? (
@@ -364,6 +377,14 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
             }
             finish('gemini', freshName('Google Gemini', bots.map((b) => b.name)), undefined)
           }} />}
+          {qwenOpen && <QwenConnectForm accountId={login.accountId} onSaved={async () => {
+            if (!isCurrentWizard() ||
+                activeQwenAccount.current !== login.accountId) {
+              await getBridge()?.qwen?.clearAuth(login.accountId)
+              return
+            }
+            finish('qwen', freshName('Qwen', bots.map((b) => b.name)), undefined)
+          }} />}
           {!batch && phase.kind === 'idle' && hermesConnectOpen && !hermesReady && (
             <HermesConnectStep
               key="hermes-connect"
@@ -433,7 +454,7 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
               onDone={(name, avatar) => finish('orca', name, avatar)}
             />
           )}
-          {!batch && phase.kind === 'idle' && !grokAccountChoiceOpen && !geminiOpen && !hermesConnectOpen && !hermesReady && !dsBotConnectOpen && !orcaConnectOpen && !orcaReady && (
+          {!batch && phase.kind === 'idle' && !grokAccountChoiceOpen && !geminiOpen && !qwenOpen && !hermesConnectOpen && !hermesReady && !dsBotConnectOpen && !orcaConnectOpen && !orcaReady && (
             <PlatformStep
               key="platform"
               listRef={listRef}

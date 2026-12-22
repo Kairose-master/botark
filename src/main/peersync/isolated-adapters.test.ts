@@ -8,13 +8,17 @@ import {
   listIsolatedBotCatalog
 } from './isolated-adapters'
 
-const EXCLUDED = PLATFORMS.map((platform) => platform.id).filter((id) => id !== 'gemini')
+const SUPPORTED = ['gemini', 'qwen'] as const
+const EXCLUDED = PLATFORMS.map((platform) => platform.id).filter((id) => id !== 'gemini' && id !== 'qwen')
 
 describe('PeerSync isolated adapters', () => {
-  it('opts in only Gemini and rejects every other adapter with a reason', () => {
+  it('opts in Gemini and Qwen and rejects every other adapter with a reason', () => {
     const support = listIsolatedAdapterSupport()
     expect(support.map((item) => item.platformId).sort()).toEqual([...PLATFORMS.map((item) => item.id)].sort())
-    expect(support.find((item) => item.platformId === 'gemini')).toMatchObject({ supported: true, reason: null })
+    for (const platformId of SUPPORTED) {
+      expect(support.find((item) => item.platformId === platformId)).toMatchObject({ supported: true, reason: null })
+      expect(isolatedAdapterReason(platformId)).toBeNull()
+    }
     for (const platformId of EXCLUDED) {
       const reason = isolatedAdapterReason(platformId)
       expect(reason, platformId).toEqual(expect.any(String))
@@ -25,20 +29,32 @@ describe('PeerSync isolated adapters', () => {
     expect(() => createIsolatedModel('not-a-platform', 'acct-1')).toThrow(/not registered/)
   })
 
-  it('never falls back from an unsupported adapter onto Gemini', () => {
+  it('never falls back from an unsupported adapter onto Gemini or Qwen', () => {
     expect(() => createIsolatedModel('hermes', 'acct-1')).toThrow(/Hermes/)
     expect(() => createIsolatedModel('gemini-web', 'acct-1')).toThrow(/Gemini Web/)
     expect(isolatedAdapterReason('gemini')).toBeNull()
+    expect(isolatedAdapterReason('qwen')).toBeNull()
   })
 
-  it('lists Gemini accounts for attach and keeps unsupported adapters visible', async () => {
-    const catalog = await listIsolatedBotCatalog(async () => ['gemini-a'])
-    expect(catalog.supported).toEqual([{
-      platformId: 'gemini',
-      name: expect.any(String),
-      accounts: [{ id: 'gemini-a', label: 'gemini-a' }]
-    }])
+  it('lists Gemini and Qwen accounts for attach and keeps unsupported adapters visible', async () => {
+    const catalog = await listIsolatedBotCatalog({
+      gemini: async () => ['gemini-a'],
+      qwen: async () => ['qwen-a']
+    })
+    expect(catalog.supported).toEqual([
+      {
+        platformId: 'gemini',
+        name: expect.any(String),
+        accounts: [{ id: 'gemini-a', label: 'gemini-a' }]
+      },
+      {
+        platformId: 'qwen',
+        name: expect.any(String),
+        accounts: [{ id: 'qwen-a', label: 'qwen-a' }]
+      }
+    ])
     expect(catalog.unsupported.map((item) => item.platformId).sort()).toEqual([...EXCLUDED].sort())
     expect(catalog.unsupported.every((item) => item.reason.length > 0)).toBe(true)
+    expect(catalog.unsupported).toHaveLength(11)
   })
 })
