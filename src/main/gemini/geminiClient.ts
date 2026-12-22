@@ -156,18 +156,18 @@ function userContent(req: GeminiChatRequest): Content {
   return { role: 'user', parts }
 }
 
-export async function isolatedGeminiComplete(accountId: string, text: string): Promise<string> {
+export async function isolatedGeminiComplete(accountId: string, text: string, signal?: AbortSignal): Promise<string> {
   const result = await streamChat({
     accountId,
     conversationId: randomUUID(),
     requestId: randomUUID(),
     text,
     isolatedRun: true
-  }, () => undefined)
+  }, () => undefined, signal)
   return result.message.text
 }
 
-export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEvent) => void): Promise<GeminiChatResult> {
+export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEvent) => void, externalSignal?: AbortSignal): Promise<GeminiChatResult> {
   if (req.isolatedRun && req.sessionId) throw new Error('Isolated Gemini run cannot reuse a session')
   if (req.isolatedRun && req.attachments?.length) throw new Error('Isolated Gemini run cannot read attachments')
   if (!req.requestId || !req.conversationId || runs.has(req.requestId)) throw new Error('Invalid Gemini run ID')
@@ -183,7 +183,13 @@ export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEve
   const connectTimeout = new AbortController()
   const totalTimeout = new AbortController()
   const idle = new AbortController()
-  const signal = AbortSignal.any([controller.signal, connectTimeout.signal, totalTimeout.signal, idle.signal])
+  const signal = AbortSignal.any([
+    controller.signal,
+    connectTimeout.signal,
+    totalTimeout.signal,
+    idle.signal,
+    ...(externalSignal ? [externalSignal] : [])
+  ])
   const connectTimer = setTimeout(() => connectTimeout.abort(), GEMINI_CONNECT_TIMEOUT_MS)
   const totalTimer = setTimeout(() => totalTimeout.abort(), GEMINI_TOTAL_TIMEOUT_MS)
   let idleTimer: ReturnType<typeof setTimeout> | undefined

@@ -199,6 +199,65 @@ describe('PeerSync over the optional micro-relay', () => {
     expect(restarted.service.getState().transcripts[bobPeer.peerId]?.some((message) => message.body === 'after fallback')).toBe(true)
   })
 
+  it('clears relay state on stop and registers again after start', { timeout: 15000 }, async () => {
+    const relay = new OpaqueRelay({ host: '127.0.0.1', port: 0 })
+    relays.push(relay)
+    await relay.start()
+    const alice = await boot({ name: 'a.local', relayUrl: relay.url! })
+    await waitFor(() => alice.service.getState().relay.status === 'registered')
+    await alice.service.stop()
+    expect(alice.service.getState().relay.status).toBe('off')
+    expect(alice.service.getState().running).toBe(false)
+    await alice.service.start()
+    await waitFor(() => alice.service.getState().relay.status === 'registered')
+    expect(alice.service.getState().relay.error).toBeNull()
+  })
+
+  it('upgrades a relay fallback back to a direct socket when the peer is reachable again', { timeout: 20000 }, async () => {
+    const relay = new OpaqueRelay({ host: '127.0.0.1', port: 0 })
+    relays.push(relay)
+    await relay.start()
+    let relaySends = 0
+    const alice = await boot({ name: 'a.local', relayUrl: relay.url! })
+    const bob = await boot({
+      name: 'b.local',
+      relayUrl: relay.url!,
+      onRelaySend: () => {
+        relaySends += 1
+      }
+    })
+    await bob.service.pair(alice.service.rotateInvite().inviteToken!)
+    const bobPeer = alice.service.getState().peers[0]!
+    const alicePeer = bob.service.getState().peers[0]!
+    alice.service.accept(bobPeer.peerId)
+    bob.service.accept(alicePeer.peerId)
+    await waitFor(() => alice.service.getState().peers[0]?.remoteAccepted === true && bob.service.getState().peers[0]?.connected === true)
+    await alice.service.stop()
+    const restarted = await boot({
+      name: 'a.local',
+      relayUrl: relay.url!,
+      dir: alice.dir,
+      identity: alice.identity,
+      port: 0
+    })
+    await waitFor(() => restarted.service.getState().relay.status === 'registered')
+    await waitFor(() => bob.service.getState().peers[0]?.connected === true && restarted.service.getState().peers[0]?.connected === true, 8000)
+    await waitFor(() => {
+      const endpoint = bob.service.getState().peers[0]?.endpoints[0] ?? ''
+      return endpoint.endsWith(`:${restarted.service.getState().port}`)
+    }, 8000)
+    let direct = false
+    const deadline = Date.now() + 8000
+    while (!direct && Date.now() < deadline) {
+      relaySends = 0
+      const sent = bob.service.send(alicePeer.peerId, `back on lan ${Date.now()}`)
+      await waitFor(() => restarted.service.getState().transcripts[bobPeer.peerId]?.some((message) => message.id === sent.id) === true, 2000)
+      if (relaySends === 0) direct = true
+      else await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    expect(direct).toBe(true)
+  })
+
   it('stays compatible with a peer that has no relay URL', async () => {
     const alice = await boot({ name: 'a.local' })
     const bob = await boot({ name: 'b.local' })

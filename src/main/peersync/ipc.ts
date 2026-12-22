@@ -210,12 +210,19 @@ export function registerPeerSyncIpc(): void {
     return (await openService()).setRoomArchived(roomId, archived)
   })
 
-  ipcMain.handle(PEER_SYNC_CHANNELS.attachBot, async (event, roomId: unknown, displayName: unknown, accountId: unknown) => {
+  ipcMain.handle(PEER_SYNC_CHANNELS.attachBot, async (event, roomId: unknown, displayName: unknown, accountId: unknown, platformId: unknown) => {
     assertPeerSyncDesktopWindow(event)
     if (typeof roomId !== 'string') throw new TypeError('roomId must be a string')
     if (typeof displayName !== 'string') throw new TypeError('displayName must be a string')
     if (typeof accountId !== 'string') throw new TypeError('accountId must be a string')
-    return (await openService()).attachBot(roomId, displayName, accountId)
+    if (platformId !== undefined && typeof platformId !== 'string') throw new TypeError('platformId must be a string')
+    return (await openService()).attachBot(roomId, displayName, accountId, platformId)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.listIsolatedBots, async (event) => {
+    assertPeerSyncDesktopWindow(event)
+    const { listIsolatedBotCatalog } = await import('./isolated-adapters')
+    return listIsolatedBotCatalog()
   })
 
   ipcMain.handle(PEER_SYNC_CHANNELS.admitBot, async (event, roomId: unknown, certId: unknown) => {

@@ -7,6 +7,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomic } from '../jsonFile'
 import { PeerSyncError } from './errors'
+import { quarantineCorruptFile } from './quarantine'
 import {
   hashRoster,
   verifyRosterSignature,
@@ -185,10 +186,17 @@ export class RoomStore {
   }
 
   private loadSeen(): void {
-    const raw = readJson(this.seenPath)
+    let raw: unknown
+    try {
+      raw = readJson(this.seenPath)
+    } catch {
+      quarantineCorruptFile(this.seenPath)
+      return
+    }
     if (raw === null) return
     if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.ids) || raw.ids.some((id) => typeof id !== 'string')) {
-      throw new PeerSyncError('store-corrupt', 'PeerSync room seen-id file is invalid')
+      quarantineCorruptFile(this.seenPath)
+      return
     }
     this.seenOrder = [...raw.ids]
     this.seen = new Set(this.seenOrder)
@@ -206,7 +214,14 @@ export class RoomStore {
       if (name === 'seen.json' || !name.endsWith('.json')) continue
       const roomId = name.slice(0, -'.json'.length)
       if (!/^[A-Za-z0-9_-]{8,64}$/.test(roomId)) continue
-      const room = readRoom(join(this.dir, name), roomId)
+      const path = join(this.dir, name)
+      let room: StoredRoom
+      try {
+        room = readRoom(path, roomId)
+      } catch {
+        quarantineCorruptFile(path)
+        continue
+      }
       if (!room.rosterAck) room.rosterAck = {}
       this.rooms.set(roomId, room)
       for (const message of room.messages) {

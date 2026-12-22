@@ -1,7 +1,7 @@
 /**
  * Local BotCert records under `userData/peer-sync/`.
- * The bot signing seed and the Gemini account id stay in this file.
- * Neither is copied onto a PeerSync frame.
+ * The bot signing seed, platform id, and account id stay in this file.
+ * None of them is copied onto a PeerSync frame.
  */
 import { randomBytes, type KeyObject } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -15,7 +15,9 @@ import {
   type BotCert
 } from './bot-cert'
 import { PeerSyncError } from './errors'
+import { DEFAULT_ISOLATED_PLATFORM, isolatedAdapterReason } from './isolated-adapters'
 import { bytesToBase64Url, decodeBase64Url, ed25519KeyObjectFromSeed, ed25519PublicKeyFromSeed } from './keys'
+import { quarantineCorruptFile } from './quarantine'
 import { normalizeRoomTitle } from './room'
 
 const FILE_NAME = 'bot-certs.json'
@@ -29,6 +31,7 @@ export interface IssuedBot {
   sig: string
   botRef: string
   accountId: string
+  platformId: string
 }
 
 export interface PublicBotCert {
@@ -41,6 +44,7 @@ interface LocalRecord {
   sig: string
   botRef: string
   accountId: string
+  platformId: string
   seed: string
 }
 
@@ -67,9 +71,13 @@ export class BotCertStore {
     ownerKey: KeyObject
     displayName: string
     accountId: string
+    platformId?: string
     now: number
   }): IssuedBot {
-    if (!isAccountId(input.accountId)) throw new PeerSyncError('room-invalid', 'Gemini account id is invalid')
+    const platformId = input.platformId ?? DEFAULT_ISOLATED_PLATFORM
+    const unsupported = isolatedAdapterReason(platformId)
+    if (unsupported) throw new PeerSyncError('unsupported', unsupported)
+    if (!isAccountId(input.accountId)) throw new PeerSyncError('room-invalid', 'Isolated bot account id is invalid')
     const displayName = normalizeRoomTitle(input.displayName)
     const seed = randomBytes(32)
     const botPubKey = bytesToBase64Url(ed25519PublicKeyFromSeed(seed))
@@ -89,7 +97,8 @@ export class BotCertStore {
       cert,
       sig,
       botRef: randomBytes(16).toString('base64url'),
-      accountId: input.accountId
+      accountId: input.accountId,
+      platformId
     }
     this.local.push({ ...issued, seed: bytesToBase64Url(seed) })
     this.persist()
@@ -99,7 +108,13 @@ export class BotCertStore {
   getLocal(certId: string): IssuedBot | null {
     const found = this.local.find((item) => item.cert.certId === certId)
     if (!found) return null
-    return { cert: found.cert, sig: found.sig, botRef: found.botRef, accountId: found.accountId }
+    return {
+      cert: found.cert,
+      sig: found.sig,
+      botRef: found.botRef,
+      accountId: found.accountId,
+      platformId: found.platformId
+    }
   }
 
   signingKey(certId: string): KeyObject | null {
@@ -157,7 +172,8 @@ export class BotCertStore {
       cert: item.cert,
       sig: item.sig,
       botRef: item.botRef,
-      accountId: item.accountId
+      accountId: item.accountId,
+      platformId: item.platformId
     }))
   }
 
@@ -178,13 +194,21 @@ export class BotCertStore {
       raw = JSON.parse(readFileSync(this.path, 'utf8')) as unknown
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-      throw new PeerSyncError('store-corrupt', 'Bot certificate store is unreadable', { cause: error })
+      quarantineCorruptFile(this.path)
+      return
     }
     if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.local) || !Array.isArray(raw.remote)) {
-      throw new PeerSyncError('store-corrupt', 'Bot certificate store is invalid')
+      quarantineCorruptFile(this.path)
+      return
     }
-    this.local = raw.local.map((item) => parseLocal(item))
-    this.remote = raw.remote.map((item) => parsePublic(item))
+    try {
+      this.local = raw.local.map((item) => parseLocal(item))
+      this.remote = raw.remote.map((item) => parsePublic(item))
+    } catch {
+      this.local = []
+      this.remote = []
+      quarantineCorruptFile(this.path)
+    }
   }
 
   private evictOne(from: readonly PublicBotCert[], keep: (certId: string) => boolean): void {
@@ -219,6 +243,7 @@ export class BotCertStore {
         sig: item.sig,
         botRef: item.botRef,
         accountId: item.accountId,
+        platformId: item.platformId,
         seed: item.seed
       })),
       remote: this.remote.map((item) => ({ cert: item.cert, sig: item.sig }))
@@ -235,7 +260,11 @@ function parseLocal(raw: unknown): LocalRecord {
   if (!decodeBase64Url(raw.seed, 32) || !isAccountId(raw.accountId)) {
     throw new PeerSyncError('store-corrupt', 'Bot certificate store is invalid')
   }
-  return { ...publicCert, botRef: raw.botRef, accountId: raw.accountId, seed: raw.seed }
+  const platformId = raw.platformId === undefined ? DEFAULT_ISOLATED_PLATFORM : raw.platformId
+  if (typeof platformId !== 'string' || platformId.length === 0 || platformId.length > 32) {
+    throw new PeerSyncError('store-corrupt', 'Bot certificate store is invalid')
+  }
+  return { ...publicCert, botRef: raw.botRef, accountId: raw.accountId, platformId, seed: raw.seed }
 }
 
 function parsePublic(raw: unknown): PublicBotCert {
@@ -247,7 +276,7 @@ function parsePublic(raw: unknown): PublicBotCert {
 }
 
 function parseCert(raw: Record<string, unknown>): BotCert {
-  const forbidden = ['botId', 'accountId', 'sessionId', 'hermesSessionKey', 'seed']
+  const forbidden = ['botId', 'accountId', 'platformId', 'sessionId', 'hermesSessionKey', 'seed']
   if (forbidden.some((key) => Object.hasOwn(raw, key))) {
     throw new PeerSyncError('store-corrupt', 'Bot certificate carries a forbidden field')
   }

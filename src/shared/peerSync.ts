@@ -22,6 +22,7 @@ export const PEER_SYNC_CHANNELS = {
   denyBot: 'bothub:peer-sync:deny-bot',
   recallBot: 'bothub:peer-sync:recall-bot',
   revokeBotCert: 'bothub:peer-sync:revoke-bot-cert',
+  listIsolatedBots: 'bothub:peer-sync:list-isolated-bots',
   setRelay: 'bothub:peer-sync:set-relay',
   clearRelay: 'bothub:peer-sync:clear-relay',
   stateChanged: 'bothub:peer-sync:state-changed',
@@ -150,6 +151,19 @@ export interface PeerInbound {
   at: number
 }
 
+export interface PeerIsolatedBotCatalog {
+  supported: ReadonlyArray<{
+    platformId: string
+    name: string
+    accounts: ReadonlyArray<{ id: string; label: string }>
+  }>
+  unsupported: ReadonlyArray<{
+    platformId: string
+    name: string
+    reason: string
+  }>
+}
+
 export interface PeerSyncBridge {
   getState(): Promise<PeerSyncStateView>
   start(): Promise<PeerSyncStateView>
@@ -167,7 +181,8 @@ export interface PeerSyncBridge {
   sendRoom(roomId: string, body: string): Promise<{ id: string }>
   setRoomMuted(roomId: string, muted: boolean): Promise<PeerSyncStateView>
   setRoomArchived(roomId: string, archived: boolean): Promise<PeerSyncStateView>
-  attachBot(roomId: string, displayName: string, accountId: string): Promise<{ certId: string; botRef: string; admitted: boolean }>
+  attachBot(roomId: string, displayName: string, accountId: string, platformId?: string): Promise<{ certId: string; botRef: string; admitted: boolean }>
+  listIsolatedBots(): Promise<PeerIsolatedBotCatalog>
   admitBot(roomId: string, certId: string): Promise<PeerSyncStateView>
   dispatchBot(roomId: string, certId: string): Promise<{ approvalId: string }>
   approveBot(approvalId: string, nonce: string, roomId: string, rosterEpoch: number, certId: string, body: string): Promise<{ id: string }>

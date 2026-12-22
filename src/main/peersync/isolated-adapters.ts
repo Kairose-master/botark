@@ -1,0 +1,121 @@
+/**
+ * PeerSync isolated dispatch is opt-in per adapter.
+ * A platform is eligible only when it can run one history-free, tool-free,
+ * file-free, ephemeral completion. Every other adapter is rejected with a
+ * reason. There is no fallback onto a stateful or tool-enabled session.
+ */
+import { PLATFORMS } from '../../adapters/platforms'
+import type { PlatformId } from '../../adapters/types'
+import type { IsolatedModel } from './bot-runner'
+import { PeerSyncError } from './errors'
+
+export const DEFAULT_ISOLATED_PLATFORM: PlatformId = 'gemini'
+
+const UNSUPPORTED_REASONS: Record<Exclude<PlatformId, 'gemini'>, string> = {
+  antigravity: 'Antigravity runs a cloud agent with tools, capsules, and approvals.',
+  cue: 'Cue is a Manus agent with tools, media, approvals, and unsolicited streams.',
+  dot: 'Dot and native Codex sessions keep tools and persistent rooms or threads.',
+  'ds-bot': 'DS Bot is a multi-protocol agent with tools, approvals, and a live feed.',
+  'gemini-web': 'Gemini Web reuses Google account threads and web tools. It has no history-free isolated call.',
+  grok: 'Grok Bot is a remote agent harness with tools, approvals, and a background transcript watch.',
+  hark: 'Hark reuses a project conversation and returns tool calls.',
+  hermes: 'Hermes is a gateway agent with sessions, tools, and command approvals.',
+  'meta-muse': 'Meta Muse keeps web sessions, workspace files, connectors, and egress approvals.',
+  orca: 'Orca drives a local CLI agent with a persistent chat session and host execution.',
+  today: 'Today keeps a sticky personal thread and polls for unsolicited assistant messages.'
+}
+
+export interface IsolatedAdapterAccount {
+  id: string
+  label: string
+}
+
+export interface IsolatedAdapterSupport {
+  platformId: PlatformId
+  name: string
+  supported: boolean
+  reason: string | null
+}
+
+export interface IsolatedBotCatalog {
+  supported: Array<{
+    platformId: PlatformId
+    name: string
+    accounts: IsolatedAdapterAccount[]
+  }>
+  unsupported: Array<{
+    platformId: PlatformId
+    name: string
+    reason: string
+  }>
+}
+
+export function isPlatformId(value: string): value is PlatformId {
+  return PLATFORMS.some((platform) => platform.id === value)
+}
+
+export function isolatedAdapterReason(platformId: string): string | null {
+  if (platformId === 'gemini') return null
+  if (!isPlatformId(platformId)) return 'That adapter is not registered for isolated PeerSync dispatch'
+  return UNSUPPORTED_REASONS[platformId as Exclude<PlatformId, 'gemini'>]
+}
+
+export function listIsolatedAdapterSupport(): IsolatedAdapterSupport[] {
+  return PLATFORMS.map((platform) => {
+    const reason = isolatedAdapterReason(platform.id)
+    return {
+      platformId: platform.id,
+      name: platform.name,
+      supported: reason === null,
+      reason
+    }
+  })
+}
+
+export function assertIsolatedAdapter(platformId: string): asserts platformId is 'gemini' {
+  const reason = isolatedAdapterReason(platformId)
+  if (reason) throw new PeerSyncError('unsupported', reason)
+}
+
+/**
+ * Build a one-shot IsolatedModel. Unsupported adapters throw. The factory
+ * never opens a PlatformAdapter session and never falls back to Gemini.
+ */
+export function createIsolatedModel(
+  platformId: string,
+  accountId: string,
+  signal?: AbortSignal
+): IsolatedModel {
+  assertIsolatedAdapter(platformId)
+  if (typeof accountId !== 'string' || !/^[\w-]{1,100}$/.test(accountId)) {
+    throw new PeerSyncError('room-invalid', 'Isolated bot account id is invalid')
+  }
+  return {
+    complete: (prompt) => import('../gemini/geminiClient').then((mod) => mod.isolatedGeminiComplete(accountId, prompt, signal))
+  }
+}
+
+export async function listIsolatedBotCatalog(
+  listGeminiAccounts: () => Promise<readonly string[]> = defaultGeminiAccounts
+): Promise<IsolatedBotCatalog> {
+  const supported: IsolatedBotCatalog['supported'] = []
+  const unsupported: IsolatedBotCatalog['unsupported'] = []
+  for (const item of listIsolatedAdapterSupport()) {
+    if (!item.supported) {
+      unsupported.push({ platformId: item.platformId, name: item.name, reason: item.reason ?? 'Unsupported' })
+      continue
+    }
+    const accounts = item.platformId === 'gemini' ? await listGeminiAccounts().catch(() => []) : []
+    supported.push({
+      platformId: item.platformId,
+      name: item.name,
+      accounts: accounts.map((id) => ({ id, label: id }))
+    })
+  }
+  return { supported, unsupported }
+}
+
+async function defaultGeminiAccounts(): Promise<readonly string[]> {
+  const store = await import('../gemini/geminiStore')
+  return store.listAccounts()
+}

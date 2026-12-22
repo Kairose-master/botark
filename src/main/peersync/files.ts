@@ -7,6 +7,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomic } from '../jsonFile'
 import { PeerSyncError } from './errors'
+import { quarantineCorruptFile } from './quarantine'
 import { ROSTER_OUTBOX_PER_PEER } from './limits'
 import type { PeerTranscriptEntry } from '@shared/peerSync'
 
@@ -358,21 +359,33 @@ export class PeerFiles {
   }
 
   private loadSeen(): void {
-    const raw = readJson(this.seenPath)
-    if (raw === null) return
-    if (!isRecord(raw)) throw new PeerSyncError('store-corrupt', 'PeerSync seen-id file is invalid')
-    if (raw.version === 1 && Array.isArray(raw.ids) && raw.ids.every((item) => typeof item === 'string')) {
-      this.legacySeen = [...raw.ids]
+    let raw: unknown
+    try {
+      raw = readJson(this.seenPath)
+    } catch {
+      quarantineCorruptFile(this.seenPath)
       return
     }
-    if (raw.version !== 2 || !isRecord(raw.peers)) {
-      throw new PeerSyncError('store-corrupt', 'PeerSync seen-id file is invalid')
-    }
-    for (const [peerId, ids] of Object.entries(raw.peers)) {
-      if (!Array.isArray(ids) || ids.some((item) => typeof item !== 'string')) {
+    if (raw === null) return
+    try {
+      if (!isRecord(raw)) throw new PeerSyncError('store-corrupt', 'PeerSync seen-id file is invalid')
+      if (raw.version === 1 && Array.isArray(raw.ids) && raw.ids.every((item) => typeof item === 'string')) {
+        this.legacySeen = [...raw.ids]
+        return
+      }
+      if (raw.version !== 2 || !isRecord(raw.peers)) {
         throw new PeerSyncError('store-corrupt', 'PeerSync seen-id file is invalid')
       }
-      this.seenByPeer.set(peerId, [...ids])
+      for (const [peerId, ids] of Object.entries(raw.peers)) {
+        if (!Array.isArray(ids) || ids.some((item) => typeof item !== 'string')) {
+          throw new PeerSyncError('store-corrupt', 'PeerSync seen-id file is invalid')
+        }
+        this.seenByPeer.set(peerId, [...ids])
+      }
+    } catch {
+      this.seenByPeer = new Map()
+      this.legacySeen = []
+      quarantineCorruptFile(this.seenPath)
     }
   }
 
@@ -388,7 +401,14 @@ export class PeerFiles {
       if (!name.endsWith('.json')) continue
       const peerId = name.slice(0, -'.json'.length)
       if (!/^[A-Za-z0-9_-]{43}$/.test(peerId)) continue
-      const messages = readTranscript(join(this.transcriptDir, name), peerId)
+      const path = join(this.transcriptDir, name)
+      let messages: PeerTranscriptEntry[]
+      try {
+        messages = readTranscript(path, peerId)
+      } catch {
+        quarantineCorruptFile(path)
+        continue
+      }
       this.transcripts.set(peerId, messages)
       for (const message of messages) {
         if (message.direction !== 'in') continue
@@ -405,6 +425,7 @@ export class PeerFiles {
       this.transcriptTimer = null
       this.flush()
     }, this.flushDelayMs)
+    this.transcriptTimer.unref?.()
   }
 
   private writeTranscript(peerId: string): void {
@@ -438,53 +459,65 @@ function readJson(path: string): unknown {
 }
 
 function readOutbox(path: string): OutboxItem[] {
-  const raw = readJson(path)
-  if (raw === null) return []
-  if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.items)) {
-    throw new PeerSyncError('store-corrupt', 'PeerSync outbox file is invalid')
+  try {
+    const raw = readJson(path)
+    if (raw === null) return []
+    if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.items)) {
+      throw new PeerSyncError('store-corrupt', 'PeerSync outbox file is invalid')
+    }
+    return raw.items.map((item) => {
+      if (!isRecord(item) || typeof item.id !== 'string' || typeof item.peerId !== 'string' || typeof item.body !== 'string' || typeof item.createdAt !== 'number') {
+        throw new PeerSyncError('store-corrupt', 'PeerSync outbox file is invalid')
+      }
+      const channel = item.channel === 'room' || item.channel === 'room-roster' ? item.channel : undefined
+      if (item.channel !== undefined && channel === undefined) {
+        throw new PeerSyncError('store-corrupt', 'PeerSync outbox file is invalid')
+      }
+      return {
+        id: item.id,
+        peerId: item.peerId,
+        body: item.body,
+        createdAt: item.createdAt,
+        ...(channel ? { channel } : {})
+      }
+    })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    quarantineCorruptFile(path)
+    return []
   }
-  return raw.items.map((item) => {
-    if (!isRecord(item) || typeof item.id !== 'string' || typeof item.peerId !== 'string' || typeof item.body !== 'string' || typeof item.createdAt !== 'number') {
-      throw new PeerSyncError('store-corrupt', 'PeerSync outbox file is invalid')
-    }
-    const channel = item.channel === 'room' || item.channel === 'room-roster' ? item.channel : undefined
-    if (item.channel !== undefined && channel === undefined) {
-      throw new PeerSyncError('store-corrupt', 'PeerSync outbox file is invalid')
-    }
-    return {
-      id: item.id,
-      peerId: item.peerId,
-      body: item.body,
-      createdAt: item.createdAt,
-      ...(channel ? { channel } : {})
-    }
-  })
 }
 
 function readSessions(path: string): Record<string, SessionNote> {
-  const raw = readJson(path)
-  if (raw === null) return {}
-  if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.peers)) {
-    throw new PeerSyncError('store-corrupt', 'PeerSync session file is invalid')
-  }
-  const peers: Record<string, SessionNote> = {}
-  for (const [peerId, note] of Object.entries(raw.peers)) {
-    if (!isRecord(note) || typeof note.remoteAccepted !== 'boolean') {
+  try {
+    const raw = readJson(path)
+    if (raw === null) return {}
+    if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.peers)) {
       throw new PeerSyncError('store-corrupt', 'PeerSync session file is invalid')
     }
-    const caps = Array.isArray(note.caps) && note.caps.every((cap) => typeof cap === 'string' && cap.length > 0 && cap.length <= 32)
-      ? [...note.caps]
-      : undefined
-    if (note.caps !== undefined && !caps) {
-      throw new PeerSyncError('store-corrupt', 'PeerSync session file is invalid')
+    const peers: Record<string, SessionNote> = {}
+    for (const [peerId, note] of Object.entries(raw.peers)) {
+      if (!isRecord(note) || typeof note.remoteAccepted !== 'boolean') {
+        throw new PeerSyncError('store-corrupt', 'PeerSync session file is invalid')
+      }
+      const caps = Array.isArray(note.caps) && note.caps.every((cap) => typeof cap === 'string' && cap.length > 0 && cap.length <= 32)
+        ? [...note.caps]
+        : undefined
+      if (note.caps !== undefined && !caps) {
+        throw new PeerSyncError('store-corrupt', 'PeerSync session file is invalid')
+      }
+      peers[peerId] = {
+        remoteAccepted: note.remoteAccepted,
+        ...(typeof note.sas === 'string' ? { sas: note.sas } : {}),
+        ...(caps ? { caps } : {})
+      }
     }
-    peers[peerId] = {
-      remoteAccepted: note.remoteAccepted,
-      ...(typeof note.sas === 'string' ? { sas: note.sas } : {}),
-      ...(caps ? { caps } : {})
-    }
+    return peers
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    quarantineCorruptFile(path)
+    return {}
   }
-  return peers
 }
 
 function readTranscript(path: string, peerId: string): PeerTranscriptEntry[] {

@@ -106,7 +106,7 @@ Not a `CollabRoom`. Do not call `addMemberToRoom`, `submitBrief`, or `memberRepl
 { "roomId": "…", "botRef": "…", "scopes": ["room.reply"], "exp": 0 }
 ```
 
-`room.reply` only. `exp` ≤ 30 days. Recall lists that `certId` on the next roster. The run uses `freshRoomSession` (`src/renderer/src/rooms/model.ts`), not the sidebar `activeSessionId`. Default summon is the owner. A remote message does not start a run. Hop count, replies per hour, and a byte budget apply. One revoke drops the peer; one recall drops that bot.
+`room.reply` only. `exp` ≤ 30 days. Recall lists that `certId` on the next roster. Dispatch calls `createIsolatedModel` in `src/main/peersync/isolated-adapters.ts`. Only an adapter that can guarantee one history-free, tool-free, file-free completion is eligible. Today that is the Gemini API Key path (`isolatedRun`). Every other adapter is rejected with a reason and never falls back onto a stateful session. Default summon is the owner. A remote message does not start a run. Hop count, replies per hour, and a byte budget apply. One revoke drops the peer; one recall drops that bot.
 
 **UI.** `Sidebar.tsx`: Workspace, pinned rooms, `BotList`, `RoomList`, footer → Settings `mobile-sync`. Add Peers between `BotList` and `RoomList`. Add settings tab `peer-sync` beside `mobile-sync` (`botStore.ts`, `SettingsView.tsx`). QR via the existing `qrcode` package (`MobileSyncSettingsPanel`). Do not reuse `selectedBotId` (`App.tsx` routes that to `RoomView` or `ChatArea`). `PeerSyncBridge` on `BotHubBridge` and `src/preload/index.ts`. New files: `src/main/peerSync/peerSyncIpc.ts`, `src/renderer/src/services/peerSyncBridge.ts`, `PeerList.tsx`, `PeerPairingDialog.tsx`, `PeerDmView.tsx`. Room controls sit beside `RoomInspectorPanel`, not on `useRoomDropTarget`.
 
@@ -147,6 +147,6 @@ Self-hosting notes are in [`relay.md`](relay.md).
 
 Decided above: IKpsk2 (not plaintext token, not XX), domain-separated keys, `signPub` bound to `handshakeHash`, fail-closed vault, injected static key, `destroy()` plus re-handshake, 2a-i / 2a-ii, strike rule, `hello` intersection, no `zod`, both-accept before DM, tombstones, author signatures.
 
-1. **First dispatch target.** Which adapter should PR 3b call first — one whose account-wide memory can be turned off?
+1. **First dispatch target.** Gemini API Key with `isolatedRun` is the first eligible adapter. Other adapters stay excluded until they can prove the same zero-leak isolated call.
 2. **Port.** Which listen port, other than mobile sync’s `19472`?
 3. **Roster cap.** Is 16 participants, including bots, right for PR 3a?

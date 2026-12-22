@@ -163,6 +163,7 @@ describe('PR 3b bot gates', () => {
       const json = JSON.stringify(frame.frame)
       expect(json).not.toContain('"botId"')
       expect(json).not.toContain('"accountId"')
+      expect(json).not.toContain('"platformId"')
       expect(json).not.toContain('"sessionId"')
       expect(json).not.toContain('"hermesSessionKey"')
     }

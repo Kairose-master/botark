@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomic } from '../jsonFile'
 import { PeerSyncError } from './errors'
+import { quarantineCorruptFile } from './quarantine'
 
 export const BOT_HOP_LIMIT = 3
 export const BOT_REPLIES_PER_HOUR = 10
@@ -152,27 +153,34 @@ export class BotGuardrails {
       raw = JSON.parse(readFileSync(this.path, 'utf8')) as unknown
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-      throw new PeerSyncError('store-corrupt', 'Bot guardrail store is unreadable', { cause: error })
-    }
-    if (!isRecord(raw)) throw new PeerSyncError('store-corrupt', 'Bot guardrail store is invalid')
-    if (raw.version === 2) {
-      if (typeof raw.lastSeenAt !== 'number' || !Array.isArray(raw.entries)) {
-        throw new PeerSyncError('store-corrupt', 'Bot guardrail store is invalid')
-      }
-      this.lastSeenAt = raw.lastSeenAt
-      for (const item of raw.entries) this.remember(parseEntry(item))
+      quarantineCorruptFile(this.path)
       return
     }
-    if (raw.version !== 1 || !Array.isArray(raw.buckets)) {
-      throw new PeerSyncError('store-corrupt', 'Bot guardrail store is invalid')
-    }
-    for (const item of raw.buckets) {
-      const bucket = parseLegacy(item)
-      const at = bucket.hour * HOUR_MS
-      for (let index = 0; index < bucket.replies; index += 1) {
-        this.remember({ roomId: bucket.roomId, certId: bucket.certId, at, bytes: index === 0 ? bucket.bytes : 0 })
+    try {
+      if (!isRecord(raw)) throw new PeerSyncError('store-corrupt', 'Bot guardrail store is invalid')
+      if (raw.version === 2) {
+        if (typeof raw.lastSeenAt !== 'number' || !Array.isArray(raw.entries)) {
+          throw new PeerSyncError('store-corrupt', 'Bot guardrail store is invalid')
+        }
+        this.lastSeenAt = raw.lastSeenAt
+        for (const item of raw.entries) this.remember(parseEntry(item))
+        return
       }
-      if (at > this.lastSeenAt) this.lastSeenAt = at
+      if (raw.version !== 1 || !Array.isArray(raw.buckets)) {
+        throw new PeerSyncError('store-corrupt', 'Bot guardrail store is invalid')
+      }
+      for (const item of raw.buckets) {
+        const bucket = parseLegacy(item)
+        const at = bucket.hour * HOUR_MS
+        for (let index = 0; index < bucket.replies; index += 1) {
+          this.remember({ roomId: bucket.roomId, certId: bucket.certId, at, bytes: index === 0 ? bucket.bytes : 0 })
+        }
+        if (at > this.lastSeenAt) this.lastSeenAt = at
+      }
+    } catch {
+      this.buckets = []
+      this.lastSeenAt = 0
+      quarantineCorruptFile(this.path)
     }
   }
 

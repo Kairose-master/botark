@@ -79,6 +79,7 @@ export class RelayClient {
 
   async start(): Promise<void> {
     this.closed = false
+    if (this.ready) return
     await this.connect()
   }
 
@@ -236,6 +237,7 @@ export class RelayClient {
       this.reconnectTimer = null
       void this.connect().catch(() => undefined)
     }, delay)
+    this.reconnectTimer.unref?.()
   }
 
   private startKeepalive(): void {
@@ -249,6 +251,7 @@ export class RelayClient {
         /* drop handler will reconnect */
       }
     }, interval)
+    this.keepaliveTimer.unref?.()
   }
 
   private stopKeepalive(): void {

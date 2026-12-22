@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { PeerRoomView as PeerRoom } from '@shared/peerSync'
+import type { PeerIsolatedBotCatalog, PeerRoomView as PeerRoom } from '@shared/peerSync'
 import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
 import { useT } from '@/lib/i18n'
@@ -361,28 +361,32 @@ function AttachBot({ roomId }: { roomId: string }) {
   const tr = useT()
   const sync = getBridge()?.peerSync
   const [name, setName] = useState('')
+  const [platformId, setPlatformId] = useState('')
   const [accountId, setAccountId] = useState('')
-  const [accounts, setAccounts] = useState<string[]>([])
+  const [catalog, setCatalog] = useState<PeerIsolatedBotCatalog | null>(null)
   const [error, setError] = useState<string>()
   useEffect(() => {
-    const gemini = getBridge()?.gemini
-    if (!gemini) return
+    if (!sync?.listIsolatedBots) return
     let alive = true
-    void gemini.listAccounts().then((list) => {
+    void sync.listIsolatedBots().then((next) => {
       if (!alive) return
-      setAccounts(list)
-      setAccountId((current) => current || list[0] || '')
+      setCatalog(next)
+      const first = next.supported[0]
+      setPlatformId((current) => current || first?.platformId || '')
+      setAccountId((current) => current || first?.accounts[0]?.id || '')
     }).catch(() => undefined)
     return () => { alive = false }
-  }, [])
+  }, [sync])
   if (!sync) return null
+  const selected = catalog?.supported.find((item) => item.platformId === platformId) ?? catalog?.supported[0]
+  const accounts = selected?.accounts ?? []
   return (
     <form
       className="mt-3 space-y-2"
       onSubmit={(event) => {
         event.preventDefault()
-        if (name.trim() === '' || accountId === '') return
-        void sync.attachBot(roomId, name.trim(), accountId).then(() => {
+        if (name.trim() === '' || accountId === '' || !selected) return
+        void sync.attachBot(roomId, name.trim(), accountId, selected.platformId).then(() => {
           setName('')
           setError(undefined)
         }).catch((err: unknown) => {
@@ -391,8 +395,9 @@ function AttachBot({ roomId }: { roomId: string }) {
       }}
     >
       <label className="block text-[11px] font-semibold uppercase tracking-wide text-ink-muted" htmlFor={`bot-name-${roomId}`}>
-        {tr('Attach Gemini bot')}
+        {tr('Attach bot')}
       </label>
+      <p className="text-[11px] text-ink-muted">{tr('Isolated PeerSync bots send one stateless reply. Adapters that keep history, tools, or files stay unavailable.')}</p>
       <input
         id={`bot-name-${roomId}`}
         value={name}
@@ -401,25 +406,49 @@ function AttachBot({ roomId }: { roomId: string }) {
         maxLength={80}
         className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
       />
+      {(catalog?.supported.length ?? 0) > 1 && (
+        <select
+          value={selected?.platformId ?? ''}
+          onChange={(event) => {
+            const next = catalog?.supported.find((item) => item.platformId === event.target.value)
+            setPlatformId(event.target.value)
+            setAccountId(next?.accounts[0]?.id ?? '')
+          }}
+          aria-label={tr('Bot platform')}
+          className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
+        >
+          {catalog?.supported.map((item) => <option key={item.platformId} value={item.platformId}>{item.name}</option>)}
+        </select>
+      )}
       {accounts.length > 0 ? (
         <select
           value={accountId}
           onChange={(event) => setAccountId(event.target.value)}
-          aria-label={tr('Gemini account')}
+          aria-label={tr('Bot account')}
           className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
         >
-          {accounts.map((account) => <option key={account} value={account}>{account}</option>)}
+          {accounts.map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
         </select>
       ) : (
         <input
           value={accountId}
           onChange={(event) => setAccountId(event.target.value)}
-          placeholder={tr('Gemini account')}
+          placeholder={tr('Bot account')}
           className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
         />
       )}
-      <Button size="sm" type="submit" variant="primary" disabled={name.trim() === '' || accountId === ''}>{tr('Attach Gemini bot')}</Button>
-      {accounts.length === 0 && <p className="text-[11px] text-ink-muted">{tr('No Gemini account is connected')}</p>}
+      <Button size="sm" type="submit" variant="primary" disabled={name.trim() === '' || accountId === '' || !selected}>{tr('Attach bot')}</Button>
+      {accounts.length === 0 && <p className="text-[11px] text-ink-muted">{tr('No isolated bot account is connected')}</p>}
+      {(catalog?.unsupported.length ?? 0) > 0 && (
+        <details className="text-[11px] text-ink-muted">
+          <summary>{tr('Unsupported adapters')}</summary>
+          <ul className="mt-1 space-y-1">
+            {catalog?.unsupported.map((item) => (
+              <li key={item.platformId}>{item.name}: {item.reason}</li>
+            ))}
+          </ul>
+        </details>
+      )}
       {error && <p className="text-[12px] text-status-error">{error}</p>}
     </form>
   )

@@ -4,10 +4,10 @@
  * A corrupt file is moved aside and treated as relay-off so direct PeerSync
  * stays available.
  */
-import { renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 import { PeerSyncError } from './errors'
+import { quarantineCorruptFile } from './quarantine'
 import { normalizeRelayUrl } from './relay/url'
 
 export const RELAY_CONFIG_FILE_NAME = 'relay.json'
@@ -72,7 +72,7 @@ export class RelayConfigStore {
       const url = typeof record.url === 'string' && record.url !== '' ? normalizeRelayUrl(record.url).href : null
       this.config = { enabled: record.enabled === true && url !== null, url }
     } catch {
-      quarantine(this.path)
+      quarantineCorruptFile(this.path)
       this.config = { ...DEFAULT_CONFIG }
     }
   }
@@ -85,10 +85,3 @@ function isRelayDocument(raw: unknown): boolean {
   return record.url === null || typeof record.url === 'string'
 }
 
-function quarantine(path: string): void {
-  try {
-    renameSync(path, `${path}.corrupt-${Date.now()}`)
-  } catch {
-    /* best effort */
-  }
-}
