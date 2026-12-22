@@ -51,6 +51,7 @@ export const PLATFORM_LABELS: Record<PlatformId, string> = {
   hark: 'Hark Pro',
   gemini: 'Google Gemini (API Key)',
   qwen: 'Qwen (API Key)',
+  doubao: 'Doubao (API Key)',
   'gemini-web': 'Gemini Web',
   hermes: 'Hermes',
   antigravity: 'Antigravity',

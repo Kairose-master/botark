@@ -73,6 +73,9 @@ async function switchBotToRunSession(bot: Bot, sessionId: string): Promise<void>
     case 'qwen':
       await store.switchQwenSession(bot.id, sessionId)
       break
+    case 'doubao':
+      await store.switchDoubaoSession(bot.id, sessionId)
+      break
     case 'gemini-web':
       await store.switchGeminiWebSession(bot.id, sessionId)
       break

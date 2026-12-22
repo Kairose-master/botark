@@ -66,7 +66,7 @@ const AUDITED_STORES: ReadonlyArray<{ id: string; label: string; fileName: strin
 ]
 
 const PLATFORM_SECURITY_SPECS: Record<
-  'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'qwen' | 'orca' | 'today',
+  'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'qwen' | 'doubao' | 'orca' | 'today',
   { transportProtocol: string; credentialIsolation: string }
 > = {
   'meta-muse': {
@@ -91,6 +91,10 @@ const PLATFORM_SECURITY_SPECS: Record<
   },
   qwen: {
     transportProtocol: 'DashScope compatible-mode HTTPS · 主进程代理转发',
+    credentialIsolation: '系统钥匙串加密 API Key（渲染层零密钥暴露）'
+  },
+  doubao: {
+    transportProtocol: 'Volcengine Ark HTTPS · 主进程代理转发',
     credentialIsolation: '系统钥匙串加密 API Key（渲染层零密钥暴露）'
   },
   'gemini-web': {

@@ -179,6 +179,7 @@ export interface BotHubState {
     | 'hark-accounts'
     | 'gemini-accounts'
     | 'qwen-accounts'
+    | 'doubao-accounts'
     | 'gemini-web-accounts'
     | 'hermes-accounts'
     | 'antigravity-accounts'
@@ -244,6 +245,7 @@ export interface BotHubState {
       | 'hark-accounts'
       | 'gemini-accounts'
       | 'qwen-accounts'
+      | 'doubao-accounts'
       | 'gemini-web-accounts'
       | 'hermes-accounts'
       | 'antigravity-accounts'
@@ -313,6 +315,9 @@ export interface BotHubState {
   switchQwenSession: (botId: string, sessionId: string) => Promise<void>
   startNewQwenSession: (botId: string) => Promise<void>
   deleteQwenSession: (botId: string, sessionId: string) => Promise<void>
+  switchDoubaoSession: (botId: string, sessionId: string) => Promise<void>
+  startNewDoubaoSession: (botId: string) => Promise<void>
+  deleteDoubaoSession: (botId: string, sessionId: string) => Promise<void>
   switchHermesSession: (botId: string, sessionId: string) => Promise<void>
   startNewHermesSession: (botId: string) => Promise<boolean>
   switchAntigravitySession: (botId: string, sessionId: string) => Promise<void>
@@ -731,6 +736,7 @@ export const useBotStore = create<BotHubState>()(
               : platformId === 'hark' ? bridge?.hark
               : platformId === 'gemini' ? bridge?.gemini
               : platformId === 'qwen' ? bridge?.qwen
+              : platformId === 'doubao' ? bridge?.doubao
               : platformId === 'hermes' ? bridge?.hermes
               : platformId === 'antigravity' ? bridge?.antigravity
               : platformId === 'gemini-web' ? bridge?.geminiWeb
@@ -995,6 +1001,17 @@ export const useBotStore = create<BotHubState>()(
           case 'qwen': {
             if (!bot.activeSessionId || !bridge.qwen?.getHistory) return
             const history = await bridge.qwen.getHistory(accountId, bot.activeSessionId)
+            applyHydrated(history.map((message) => ({
+              ...message,
+              botId: bot.id,
+              accountId,
+              delivery: message.role === 'user' ? 'sent' as const : undefined
+            })))
+            return
+          }
+          case 'doubao': {
+            if (!bot.activeSessionId || !bridge.doubao?.getHistory) return
+            const history = await bridge.doubao.getHistory(accountId, bot.activeSessionId)
             applyHydrated(history.map((message) => ({
               ...message,
               botId: bot.id,
@@ -1763,6 +1780,9 @@ export const useBotStore = create<BotHubState>()(
       if (bot.platformId === 'qwen') {
         await Promise.all(orphaned.map((id) => electronBridge()?.qwen?.clearHistory(id)))
       }
+      if (bot.platformId === 'doubao') {
+        await Promise.all(orphaned.map((id) => electronBridge()?.doubao?.clearHistory(id)))
+      }
     },
 
     sendMessage: async (botId, text, attachments) => {
@@ -2394,6 +2414,49 @@ export const useBotStore = create<BotHubState>()(
       }
     },
 
+    switchDoubaoSession: async (botId, sessionId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.doubao
+      if (!bot || bot.platformId !== 'doubao' || !api) return
+      const selection = markSessionSelection(botId)
+      const history = await api.getHistory(bot.activeAccountId, sessionId)
+      if (!isCurrentSession(bot, selection)) return
+      const transition = beginHistorySelection(bot, sessionId)
+      const messages = history.map((message) => ({
+        ...message, botId, accountId: bot.activeAccountId,
+        delivery: message.role === 'user' ? 'sent' as const : undefined
+      }))
+      if (bot.activeSessionId === sessionId) {
+        commitHistory(transition.target, transition.selection, transition.before, messages)
+      } else {
+        transcriptTransitions.delete(botId)
+        historyRefreshCoordinator.markHydrated({ ...bot, activeSessionId: sessionId })
+        set((state) => ({ messages: { ...state.messages, [botId]: messages } }))
+      }
+    },
+
+    startNewDoubaoSession: async (botId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.doubao
+      if (!bot || bot.platformId !== 'doubao' || !api) return
+      const selection = markSessionSelection(botId)
+      const session = await api.createSession(bot.activeAccountId)
+      if (isCurrentSession(bot, selection)) setFreshSession(bot, session.id)
+      else await api.deleteSession(bot.activeAccountId, session.id)
+    },
+
+    deleteDoubaoSession: async (botId, sessionId) => {
+      const bot = get().bots.find((b) => b.id === botId)
+      const api = electronBridge()?.doubao
+      if (!bot || bot.platformId !== 'doubao' || !api) return
+      await api.deleteSession(bot.activeAccountId, sessionId)
+      const current = get().bots.find((b) => b.id === botId)
+      if (current?.activeAccountId === bot.activeAccountId && current.activeSessionId === sessionId) {
+        markSessionSelection(botId)
+        setFreshSession(current, undefined)
+      }
+    },
+
     switchHermesSession: async (botId, sessionId) => {
       const bot = get().bots.find((b) => b.id === botId)
       if (!bot || bot.platformId !== 'hermes') return
@@ -2544,7 +2607,7 @@ export const useBotStore = create<BotHubState>()(
         const turn = changed ? clearedSession(state, bot) : undefined
         const accounts = turn?.accounts ?? state.accounts
         const account = accounts[accountId]
-        const resetSession = changed && (bot.platformId === 'gemini' || bot.platformId === 'qwen' || bot.platformId === 'gemini-web' || bot.platformId === 'hark' || bot.platformId === 'cue')
+        const resetSession = changed && (bot.platformId === 'gemini' || bot.platformId === 'qwen' || bot.platformId === 'doubao' || bot.platformId === 'gemini-web' || bot.platformId === 'hark' || bot.platformId === 'cue')
         return {
           ...turn,
           ...(resetSession ? { messages: { ...state.messages, [botId]: [] } } : {}),
@@ -2652,6 +2715,7 @@ export const useBotStore = create<BotHubState>()(
       await cleanup
       if (account.platformId === 'gemini') await electronBridge()?.gemini?.clearHistory(accountId)
       if (account.platformId === 'qwen') await electronBridge()?.qwen?.clearHistory(accountId)
+      if (account.platformId === 'doubao') await electronBridge()?.doubao?.clearHistory(accountId)
     },
 
     setAccountStatus: (accountId, status, detail) => patchAccount(accountId, { status, statusDetail: detail }),
@@ -2697,6 +2761,10 @@ export const useBotStore = create<BotHubState>()(
         } else if (account.platformId === 'qwen' && isLive) {
           const owners = get().bots.filter((bot) => bot.activeAccountId === accountId && bot.activeSessionId)
           await Promise.all(owners.map((bot) => get().switchQwenSession(bot.id, bot.activeSessionId!)
+            .catch((error) => { if (isCurrent()) setChatActionError(bot.id, errorMessage(error)) })))
+        } else if (account.platformId === 'doubao' && isLive) {
+          const owners = get().bots.filter((bot) => bot.activeAccountId === accountId && bot.activeSessionId)
+          await Promise.all(owners.map((bot) => get().switchDoubaoSession(bot.id, bot.activeSessionId!)
             .catch((error) => { if (isCurrent()) setChatActionError(bot.id, errorMessage(error)) })))
         } else if (account.platformId === 'antigravity' && isLive) {
           const bridge = electronBridge()

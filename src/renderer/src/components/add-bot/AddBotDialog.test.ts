@@ -259,6 +259,7 @@ vi.mock('@/hooks/useMorphHeight', () => ({
 }))
 vi.mock('@/components/gemini/GeminiConnectForm', () => ({ GeminiConnectForm: () => null }))
 vi.mock('@/components/qwen/QwenConnectForm', () => ({ QwenConnectForm: () => null }))
+vi.mock('@/components/doubao/DoubaoConnectForm', () => ({ DoubaoConnectForm: () => null }))
 vi.mock('@/components/dsbot/DsBotConnectForm', () => ({ DsBotConnectForm: () => null }))
 vi.mock('@/components/orca/OrcaConnectForm', () => ({ OrcaConnectForm: () => null }))
 vi.mock('./MuseBatchImport', () => ({ MuseBatchImport: () => null }))

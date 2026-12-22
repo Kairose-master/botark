@@ -30,6 +30,7 @@ import {
 } from '@shared/schedules'
 import type { GeminiEvent } from '@shared/gemini'
 import type { QwenEvent } from '@shared/qwen'
+import type { DoubaoEvent } from '@shared/doubao'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
 import { WORKSPACE_CHANNEL } from '@shared/workspace'
@@ -43,6 +44,7 @@ import {
   DS_BOT_CHANNELS,
   GEMINI_CHANNELS,
   QWEN_CHANNELS,
+  DOUBAO_CHANNELS,
   GEMINI_WEB_CHANNELS,
   GROK_CHANNELS,
   HARK_CHANNELS,
@@ -320,6 +322,26 @@ const bridge: BotHubBridge = {
       const handler = (_event: unknown, payload: QwenEvent) => listener(payload)
       ipcRenderer.on(QWEN_CHANNELS.event, handler)
       return () => ipcRenderer.removeListener(QWEN_CHANNELS.event, handler)
+    }
+  },
+  doubao: {
+    config: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.config, ...args),
+    configure: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.configure, ...args),
+    verifyAndListModels: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.verifyAndListModels, ...args),
+    listAccounts: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.listAccounts, ...args),
+    clearAuth: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.clearAuth, ...args),
+    createSession: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.createSession, ...args),
+    listSessions: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.listSessions, ...args),
+    clearHistory: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.clearHistory, ...args),
+    getHistory: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.getHistory, ...args),
+    renameSession: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.renameSession, ...args),
+    deleteSession: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.deleteSession, ...args),
+    streamChat: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.streamChat, ...args),
+    cancelChat: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.cancelChat, ...args),
+    onEvent: (listener) => {
+      const handler = (_event: unknown, payload: DoubaoEvent) => listener(payload)
+      ipcRenderer.on(DOUBAO_CHANNELS.event, handler)
+      return () => ipcRenderer.removeListener(DOUBAO_CHANNELS.event, handler)
     }
   },
   dsBot: {

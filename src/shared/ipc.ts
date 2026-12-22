@@ -1556,7 +1556,7 @@ export interface SecurityStoreAudit {
 
 export interface SecurityAccountAudit {
   accountId: string
-  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'qwen' | 'orca' | 'today'
+  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'qwen' | 'doubao' | 'orca' | 'today'
   partition: string
   transportProtocol: string
   credentialIsolation: string
@@ -1583,7 +1583,7 @@ export interface SecurityVaultStatus {
 
 export interface VaultStatusRequest {
   accountId?: string
-  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'qwen' | 'orca' | 'today'
+  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'qwen' | 'doubao' | 'orca' | 'today'
 }
 
 export const CUE_CHANNELS = {
@@ -2260,6 +2260,23 @@ export const QWEN_CHANNELS = {
   streamChat: 'bothub:qwen:streamChat',
   cancelChat: 'bothub:qwen:cancelChat',
   event: 'bothub:qwen:event'
+} as const
+
+export const DOUBAO_CHANNELS = {
+  config: 'bothub:doubao:config',
+  configure: 'bothub:doubao:configure',
+  verifyAndListModels: 'bothub:doubao:verifyAndListModels',
+  listAccounts: 'bothub:doubao:listAccounts',
+  clearAuth: 'bothub:doubao:clearAuth',
+  createSession: 'bothub:doubao:createSession',
+  listSessions: 'bothub:doubao:listSessions',
+  clearHistory: 'bothub:doubao:clearHistory',
+  getHistory: 'bothub:doubao:getHistory',
+  renameSession: 'bothub:doubao:renameSession',
+  deleteSession: 'bothub:doubao:deleteSession',
+  streamChat: 'bothub:doubao:streamChat',
+  cancelChat: 'bothub:doubao:cancelChat',
+  event: 'bothub:doubao:event'
 } as const
 
 export const GEMINI_WEB_CHANNELS = {

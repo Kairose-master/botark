@@ -10,7 +10,7 @@ import type { IsolatedModel } from './bot-runner'
 import { PeerSyncError } from './errors'
 
 export const DEFAULT_ISOLATED_PLATFORM: PlatformId = 'gemini'
-export const ISOLATED_PLATFORMS = ['gemini', 'qwen'] as const
+export const ISOLATED_PLATFORMS = ['gemini', 'qwen', 'doubao'] as const
 export type IsolatedPlatformId = typeof ISOLATED_PLATFORMS[number]
 
 const UNSUPPORTED_REASONS: Record<Exclude<PlatformId, IsolatedPlatformId>, string> = {
@@ -100,6 +100,11 @@ export function createIsolatedModel(
       complete: (prompt, signal) => import('../qwen/qwenClient').then((mod) => mod.isolatedQwenComplete(accountId, prompt, signal))
     }
   }
+  if (platformId === 'doubao') {
+    return {
+      complete: (prompt, signal) => import('../doubao/doubaoClient').then((mod) => mod.isolatedDoubaoComplete(accountId, prompt, signal))
+    }
+  }
   return {
     complete: (prompt, signal) => import('../gemini/geminiClient').then((mod) => mod.isolatedGeminiComplete(accountId, prompt, signal))
   }
@@ -109,6 +114,7 @@ export async function listIsolatedBotCatalog(
   listAccounts: {
     gemini?: () => Promise<readonly string[]>
     qwen?: () => Promise<readonly string[]>
+    doubao?: () => Promise<readonly string[]>
   } = {}
 ): Promise<IsolatedBotCatalog> {
   const supported: IsolatedBotCatalog['supported'] = []
@@ -120,7 +126,9 @@ export async function listIsolatedBotCatalog(
     }
     const loader = item.platformId === 'qwen'
       ? (listAccounts.qwen ?? defaultQwenAccounts)
-      : (listAccounts.gemini ?? defaultGeminiAccounts)
+      : item.platformId === 'doubao'
+        ? (listAccounts.doubao ?? defaultDoubaoAccounts)
+        : (listAccounts.gemini ?? defaultGeminiAccounts)
     const accounts = await loader().catch(() => [])
     supported.push({
       platformId: item.platformId,
@@ -138,5 +146,10 @@ async function defaultGeminiAccounts(): Promise<readonly string[]> {
 
 async function defaultQwenAccounts(): Promise<readonly string[]> {
   const store = await import('../qwen/qwenStore')
+  return store.listAccounts()
+}
+
+async function defaultDoubaoAccounts(): Promise<readonly string[]> {
+  const store = await import('../doubao/doubaoStore')
   return store.listAccounts()
 }

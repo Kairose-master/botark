@@ -27,6 +27,7 @@ import { findCueCallbackArg, handleCueDesktopCallbackUrl } from './cue/cueDeskto
 import { stopCueAccountWatch } from './cue/cueWatchManager'
 import { registerGeminiIpc, disposeGeminiIpc } from './gemini/geminiIpc'
 import { registerQwenIpc, disposeQwenIpc } from './qwen/qwenIpc'
+import { registerDoubaoIpc, disposeDoubaoIpc } from './doubao/doubaoIpc'
 import { registerGeminiWebIpc } from './gemini-web/geminiWebIpc'
 import { cancelAllGeminiWebRuns } from './gemini-web/geminiWebClient'
 import { registerDsBotIpc } from './dsbot/dsBotIpc'
@@ -293,6 +294,7 @@ app.on('before-quit', (event) => {
   cancelAllAntigravityRuns('*')
   disposeGeminiIpc()
   disposeQwenIpc()
+  disposeDoubaoIpc()
   cancelAllGeminiWebRuns('*')
   cancelAllDsBotRuns('*')
   cancelAllOrcaRuns('*')
@@ -334,6 +336,7 @@ app.whenReady().then(async () => {
   registerCueIpc()
   registerGeminiIpc(() => mainWindow)
   registerQwenIpc(() => mainWindow)
+  registerDoubaoIpc(() => mainWindow)
   registerGeminiWebIpc()
   registerDsBotIpc()
   registerOrcaIpc(() => mainWindow)

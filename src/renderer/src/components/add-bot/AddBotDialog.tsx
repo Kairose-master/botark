@@ -1,6 +1,7 @@
 import { desktopCopy, desktopNotice, desktopPair, useDesktopLocale } from '@/lib/desktopCopy'
 import { GeminiConnectForm } from '@/components/gemini/GeminiConnectForm'
 import { QwenConnectForm } from '@/components/qwen/QwenConnectForm'
+import { DoubaoConnectForm } from '@/components/doubao/DoubaoConnectForm'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react'
 import { getPlatform } from '@adapters/platforms'
 import { adapterRegistry } from '@adapters/registry'
@@ -74,6 +75,7 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
   const [grokSyncError, setGrokSyncError] = useState<string>()
   const [geminiOpen, setGeminiOpen] = useState(false)
   const [qwenOpen, setQwenOpen] = useState(false)
+  const [doubaoOpen, setDoubaoOpen] = useState(false)
   const [hermesConnectOpen, setHermesConnectOpen] = useState(false)
   const [hermesReady, setHermesReady] = useState<{ handle: string; displayName: string } | null>(null)
   const [dsBotConnectOpen, setDsBotConnectOpen] = useState(false)
@@ -83,6 +85,8 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
   activeGeminiAccount.current = geminiOpen ? login.accountId : null
   const activeQwenAccount = useRef<string | null>(null)
   activeQwenAccount.current = qwenOpen ? login.accountId : null
+  const activeDoubaoAccount = useRef<string | null>(null)
+  activeDoubaoAccount.current = doubaoOpen ? login.accountId : null
   const { phase } = login
   const t = useT()
   const locale = usePrefsStore((s) => s.locale)
@@ -112,6 +116,10 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
     }
     if (platformId === 'qwen') {
       setQwenOpen(true)
+      return
+    }
+    if (platformId === 'doubao') {
+      setDoubaoOpen(true)
       return
     }
     if (platformId === 'hermes') {
@@ -229,6 +237,7 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
     ? t('Batch import Muse accounts')
     : geminiOpen ? t('Configure Gemini connection')
     : qwenOpen ? t('Configure Qwen connection')
+    : doubaoOpen ? t('Configure Doubao connection')
     : hermesReady || orcaReady
       ? t('Set up your bot')
       : hermesConnectOpen && phase.kind === 'idle'
@@ -269,6 +278,10 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
           </IconButton>
         ) : qwenOpen ? (
           <IconButton label={t('Back')} size="sm" onClick={() => { login.discard(); setQwenOpen(false) }}>
+            <ChevronLeft />
+          </IconButton>
+        ) : doubaoOpen ? (
+          <IconButton label={t('Back')} size="sm" onClick={() => { login.discard(); setDoubaoOpen(false) }}>
             <ChevronLeft />
           </IconButton>
         ) : hermesConnectOpen && !hermesReady && phase.kind === 'idle' ? (
@@ -385,6 +398,14 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
             }
             finish('qwen', freshName('Qwen', bots.map((b) => b.name)), undefined)
           }} />}
+          {doubaoOpen && <DoubaoConnectForm accountId={login.accountId} onSaved={async () => {
+            if (!isCurrentWizard() ||
+                activeDoubaoAccount.current !== login.accountId) {
+              await getBridge()?.doubao?.clearAuth(login.accountId)
+              return
+            }
+            finish('doubao', freshName('Doubao', bots.map((b) => b.name)), undefined)
+          }} />}
           {!batch && phase.kind === 'idle' && hermesConnectOpen && !hermesReady && (
             <HermesConnectStep
               key="hermes-connect"
@@ -454,7 +475,7 @@ function AddBotFlow({ open, wizardId }: { open: boolean; wizardId: number }) {
               onDone={(name, avatar) => finish('orca', name, avatar)}
             />
           )}
-          {!batch && phase.kind === 'idle' && !grokAccountChoiceOpen && !geminiOpen && !qwenOpen && !hermesConnectOpen && !hermesReady && !dsBotConnectOpen && !orcaConnectOpen && !orcaReady && (
+          {!batch && phase.kind === 'idle' && !grokAccountChoiceOpen && !geminiOpen && !qwenOpen && !doubaoOpen && !hermesConnectOpen && !hermesReady && !dsBotConnectOpen && !orcaConnectOpen && !orcaReady && (
             <PlatformStep
               key="platform"
               listRef={listRef}

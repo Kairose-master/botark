@@ -69,6 +69,15 @@ export const PLATFORMS: readonly PlatformDescriptor[] = [
     loginUrl: 'https://dashscope.console.aliyun.com/apiKey'
   },
   {
+    id: 'doubao',
+    name: 'Doubao (API Key)',
+    description: '火山方舟豆包 API Key · 流式对话与本地会话历史',
+    availability: 'available',
+    monogram: 'Db',
+    homeUrl: 'https://ark.volcengine.com',
+    loginUrl: 'https://ark.volcengine.com/region:cn-beijing/apikey'
+  },
+  {
     id: 'gemini-web',
     name: 'Gemini Web (网页版)',
     description: 'Gemini 网页版 · Google 账号登录、Gems 自定义应用、关联服务与云端会话',

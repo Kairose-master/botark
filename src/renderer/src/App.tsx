@@ -100,6 +100,7 @@ export default function App() {
         account.platformId === 'dot' ||
         account.platformId === 'gemini' ||
         account.platformId === 'qwen' ||
+        account.platformId === 'doubao' ||
         account.platformId === 'gemini-web' ||
         account.platformId === 'hermes' ||
         account.platformId === 'antigravity' ||
