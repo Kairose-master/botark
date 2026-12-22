@@ -2810,6 +2810,7 @@ export const KO: Record<string, string> = {
   "Expires in {seconds}s": "{seconds}초 후 만료",
   "No Gemini account is connected": "연결된 Gemini 계정이 없어요",
   "Admit bot": "봇 수락",
+  "Human messages and bots": "사람 메시지와 봇",
   "On": "켜짐",
   "Public tunnel & Cloudflare Access": "공개 터널 및 Cloudflare Access",
   "Choose how external AI apps reach BotArk: local-only, a temporary trycloudflare.com URL, or your own domain via a named Cloudflare Tunnel.": "외부 AI 앱이 BotArk에 연결할 방식을 선택해요: 로컬 전용, 임시 trycloudflare.com URL 또는 내 도메인의 Cloudflare 네임드 터널을 사용할 수 있어요.",

@@ -332,6 +332,7 @@ export class PeerSyncService {
       // Links are still open, so a clean shutdown can ack what this flush just made durable.
       this.rooms.flush()
       this.guardrails.flush()
+      this.certs.flush()
       this.files.flush()
     } finally {
       for (const link of this.links.values()) this.closeLink(link)
@@ -510,24 +511,23 @@ export class PeerSyncService {
     const view = this.rooms.snapshot().rooms.find((room) => room.roomId === roomId)
     if (!view || view.left || view.conflict) throw new PeerSyncError('room-forbidden', 'That room cannot dispatch')
     if (!view.bots.some((bot) => bot.certId === certId)) throw new PeerSyncError('room-forbidden', 'Bot is not on the roster')
-    const hop = this.rooms.nextBotHop(roomId)
-    this.guardrails.assert(roomId, certId, hop, 0)
+    const started = this.rooms.botDispatchState(roomId, certId)
+    this.guardrails.assert(roomId, certId, started.hop, 0)
     const text = await runIsolatedDispatch({
       roomId,
       messages: this.rooms.promptMessages(roomId),
       model: { complete: (prompt) => this.completeIsolated(local.accountId, prompt) }
     })
+    const ready = this.rooms.botDispatchState(roomId, certId)
     const bytes = Buffer.byteLength(text, 'utf8')
-    this.guardrails.assert(roomId, certId, hop, bytes)
-    const epoch = this.rooms.snapshot().rooms.find((room) => room.roomId === roomId)?.epoch
-    if (epoch === undefined) throw new PeerSyncError('room-invalid', 'Room was not found')
+    this.guardrails.assert(roomId, certId, ready.hop, bytes)
     const approval = this.approvals.create({
       roomId,
-      rosterEpoch: epoch,
+      rosterEpoch: ready.epoch,
       certId,
       displayName: local.cert.displayName,
       body: text,
-      hop
+      hop: ready.hop
     })
     try {
       this.options.onBotApproval?.(approval)

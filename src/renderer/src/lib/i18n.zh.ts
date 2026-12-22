@@ -1191,6 +1191,7 @@ export const ZH: Record<string, string> = {
   "Expires in {seconds}s": "{seconds} 秒后过期",
   "No Gemini account is connected": "尚未连接 Gemini 账号",
   "Admit bot": "允许 Bot 加入",
+  "Human messages and bots": "人类消息与 Bot",
   "On": "开启",
   "Public tunnel & Cloudflare Access": "公网隧道与 Cloudflare Access",
   "Choose how external AI apps reach BotArk: local-only, a temporary trycloudflare.com URL, or your own domain via a named Cloudflare Tunnel.": "选择外部 AI 应用连接 BotArk 的方式：仅本机回环、临时 trycloudflare.com 地址，或通过 Cloudflare 命名隧道使用你自己的域名。",

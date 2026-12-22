@@ -5,6 +5,7 @@
 import { join } from 'node:path'
 import { app, BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { PEER_SYNC_CHANNELS, type PeerInbound, type PeerSyncStateView } from '@shared/peerSync'
+import { nativeDisplayCopy } from '../nativeDisplayCopy'
 import { isPeerSyncError } from './errors'
 import { PeerSyncIdentity, safeStorageIdentityBox } from './identity'
 import { PeerSyncService } from './service'
@@ -80,7 +81,7 @@ async function openService(): Promise<PeerSyncService> {
             key: `approval:${approval.approvalId}`,
             category: 'approvals',
             kind: 'approval',
-            title: 'Decision inbox',
+            title: nativeDisplayCopy('决策收件箱', 'Decision inbox'),
             body: `${approval.displayName}: ${approval.body}`.slice(0, 180),
             roomId: approval.roomId,
             decisionId: approval.approvalId

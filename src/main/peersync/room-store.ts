@@ -57,6 +57,8 @@ export interface StoredRoom {
   anchorEpoch: number
   joinedEpoch: number
   lamport: number
+  /** Highest bot hop seen. Survives transcript eviction. Absent on older files. */
+  botHop?: number
   muted: boolean
   archived: boolean
   left: boolean
@@ -256,6 +258,7 @@ function parseRoom(raw: Record<string, unknown>, roomId: string): StoredRoom {
     anchorEpoch: raw.anchorEpoch,
     joinedEpoch: raw.joinedEpoch,
     lamport: raw.lamport,
+    botHop: parseBotHop(raw.botHop, messages),
     muted: raw.muted,
     archived: raw.archived,
     left: raw.left,
@@ -395,6 +398,17 @@ function parseMessage(raw: unknown, roomId: string): StoredRoomMessage {
     ...(typeof raw.hop === 'number' ? { hop: raw.hop } : {}),
     ...(typeof raw.botName === 'string' ? { botName: raw.botName } : {})
   }
+}
+
+function parseBotHop(raw: unknown, messages: StoredRoomMessage[]): number {
+  if (raw !== undefined && (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0)) {
+    throw new PeerSyncError('store-corrupt', 'PeerSync room bot hop is invalid')
+  }
+  let hop = typeof raw === 'number' ? raw : 0
+  for (const message of messages) {
+    if (message.hop !== undefined && message.hop > hop) hop = message.hop
+  }
+  return hop
 }
 
 function parseRevokedIds(raw: unknown): string[] {

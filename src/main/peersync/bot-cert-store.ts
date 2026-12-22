@@ -19,6 +19,9 @@ import { normalizeRoomTitle } from './room'
 
 const FILE_NAME = 'bot-certs.json'
 export const CERT_TTL_MS = 30 * 24 * 60 * 60 * 1000
+export const MAX_REMOTE_CERTS_PER_ROOM = 16
+export const MAX_REMOTE_CERTS_PER_OWNER = 4
+const FLUSH_MS = 50
 
 export interface IssuedBot {
   cert: BotCert
@@ -42,12 +45,19 @@ interface LocalRecord {
 
 export class BotCertStore {
   private readonly path: string
+  private readonly flushDelayMs: number
+  private readonly now: () => number
   private local: LocalRecord[] = []
   private remote: PublicBotCert[] = []
+  private dirty = false
+  private timer: ReturnType<typeof setTimeout> | null = null
 
-  constructor(directory: string) {
+  constructor(directory: string, options?: { flushDelayMs?: number; now?: () => number }) {
     this.path = join(directory, FILE_NAME)
+    this.flushDelayMs = options?.flushDelayMs ?? FLUSH_MS
+    this.now = options?.now ?? Date.now
     this.load()
+    this.evictExpired()
   }
 
   issue(input: {
@@ -103,11 +113,33 @@ export class BotCertStore {
     if (!verifyBotCert(ownerSignPub, cert, sig)) {
       throw new PeerSyncError('room-signature', 'Bot certificate signature is invalid')
     }
+    this.evictExpired()
+    if (cert.exp <= this.now()) throw new PeerSyncError('room-forbidden', 'Bot certificate is expired')
     const next = { cert, sig }
     const index = this.remote.findIndex((item) => item.cert.certId === cert.certId)
-    if (index >= 0) this.remote[index] = next
-    else this.remote.push(next)
+    if (index >= 0) {
+      this.remote[index] = next
+    } else {
+      const inRoom = this.remote.filter((item) => item.cert.roomId === cert.roomId).length
+      const byOwner = this.remote.filter((item) => item.cert.roomId === cert.roomId && item.cert.ownerPeerId === cert.ownerPeerId).length
+      if (inRoom >= MAX_REMOTE_CERTS_PER_ROOM || byOwner >= MAX_REMOTE_CERTS_PER_OWNER) {
+        throw new PeerSyncError('room-full', 'Bot certificate store is full')
+      }
+      this.remote.push(next)
+    }
+    this.dirty = true
+    if (this.flushDelayMs === 0) this.flush()
+    else this.schedule()
+  }
+
+  flush(): void {
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
+    if (!this.dirty) return
     this.persist()
+    this.dirty = false
   }
 
   getPublic(certId: string): PublicBotCert | null {
@@ -149,6 +181,24 @@ export class BotCertStore {
     }
     this.local = raw.local.map((item) => parseLocal(item))
     this.remote = raw.remote.map((item) => parsePublic(item))
+  }
+
+  private evictExpired(): void {
+    const now = this.now()
+    const kept = this.remote.filter((item) => item.cert.exp > now)
+    if (kept.length !== this.remote.length) {
+      this.remote = kept
+      this.dirty = true
+    }
+  }
+
+  private schedule(): void {
+    if (this.timer) return
+    this.timer = setTimeout(() => {
+      this.timer = null
+      this.flush()
+    }, this.flushDelayMs)
+    this.timer.unref?.()
   }
 
   private persist(): void {

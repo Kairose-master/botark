@@ -9,6 +9,7 @@ import { getBridge } from '@/lib/bridge'
 import { t } from '@/lib/i18n'
 import { stripFinalPrefix } from '@/rooms/model'
 import { useRooms } from '@/rooms/roomStore'
+import { usePeerSelection } from '@/services/peerSelection'
 import { useBotStore } from '@/store/botStore'
 import type { Bot } from '@/types'
 import {
@@ -242,6 +243,10 @@ function notifyRoomChanges(state: RoomsSnapshot, prev: RoomsSnapshot): void {
 function routeNotificationClick(payload: DesktopNotificationClick): void {
   const store = useBotStore.getState()
   if (payload.kind === 'approval') {
+    if (payload.roomId) {
+      usePeerSelection.getState().selectRoom(payload.roomId)
+      return
+    }
     store.openCanvas()
     return
   }

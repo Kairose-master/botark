@@ -4,7 +4,7 @@
  * author proof: `directTo` frames still have to verify `sig` against `from`.
  */
 import { createHash, createPublicKey, sign, verify, type KeyObject } from 'node:crypto'
-import type { RoomBotWire, RoomMemberWire, RoomRosterWire } from './envelope'
+import { MAX_REVOKED_CERT_IDS, type RoomBotWire, type RoomMemberWire, type RoomRosterWire } from './envelope'
 import { PeerSyncError } from './errors'
 import { bytesToBase64Url, decodeBase64Url } from './keys'
 
@@ -212,6 +212,9 @@ export function assertRosterShape(roster: RoomRoster): void {
     throw new PeerSyncError('room-full', 'Room roster is over the participant cap')
   }
   const rawRevoked = roster.revokedCertIds ?? []
+  if (rawRevoked.length > MAX_REVOKED_CERT_IDS) {
+    throw new PeerSyncError('room-invalid', 'Room revoked certs are over the limit')
+  }
   if (new Set(rawRevoked).size !== rawRevoked.length) {
     throw new PeerSyncError('room-invalid', 'Room revoked cert is duplicated')
   }

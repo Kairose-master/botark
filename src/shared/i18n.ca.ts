@@ -2809,6 +2809,7 @@ export const CA: Record<string, string> = {
   "Expires in {seconds}s": "Caduca d'aquí a {seconds} s",
   "No Gemini account is connected": "No hi ha cap compte de Gemini connectat",
   "Admit bot": "Admet el bot",
+  "Human messages and bots": "Missatges humans i bots",
   "On": "Activat",
   "Public tunnel & Cloudflare Access": "Túnel públic i Cloudflare Access",
   "Choose how external AI apps reach BotArk: local-only, a temporary trycloudflare.com URL, or your own domain via a named Cloudflare Tunnel.": "Tria com les apps d’IA externes es connecten a BotArk: només local, un URL temporal de trycloudflare.com o el teu propi domini mitjançant un túnel amb nom de Cloudflare Tunnel.",

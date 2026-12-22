@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DesktopNotificationClick, NotificationState, NotificationsRequest, NotificationsView } from '@shared/notifications'
 import type { DispatchMcpBridge, DispatchMcpStateView } from '@shared/dispatchMcp'
 import { useRooms } from '@/rooms/roomStore'
+import { usePeerSelection } from '@/services/peerSelection'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot } from '@/types'
@@ -229,6 +230,10 @@ describe('desktop notification service', () => {
     expect(useBotStore.getState().selectedBotId).toBe('bot-1')
     for (const listener of clickListeners) listener({ kind: 'approval' })
     expect(useBotStore.getState().canvasOpen).toBe(true)
+    useBotStore.setState({ canvasOpen: false })
+    for (const listener of clickListeners) listener({ kind: 'approval', roomId: 'peer-room-1' })
+    expect(usePeerSelection.getState().selectedRoomId).toBe('peer-room-1')
+    expect(useBotStore.getState().canvasOpen).toBe(false)
   })
 
   it('retries rate-limited sends and only consumes renderer dedupe keys after shown or foreground-suppressed', async () => {

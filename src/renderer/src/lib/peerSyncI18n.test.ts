@@ -74,7 +74,8 @@ const PEER_STRINGS = [
   'Gemini account',
   'Expires in {seconds}s',
   'No Gemini account is connected',
-  'Admit bot'
+  'Admit bot',
+  'Human messages and bots'
 ]
 
 describe('PeerSync copy', () => {

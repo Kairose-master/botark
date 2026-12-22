@@ -65,6 +65,9 @@ export function verifyBotCert(signPub: string, cert: BotCert, signature: string)
   return verifyText(signPub, domainBytes(canonicalBotCert(cert)), signature)
 }
 
+/** A receiver this far behind the issuer retries instead of dropping the certificate. */
+export const CERT_IAT_SKEW_MS = 5 * 60 * 1000
+
 /** True while `now` is inside `[iat, exp)`. The expiry instant itself is closed. */
 export function certUsable(cert: BotCert, now: number): boolean {
   try {
@@ -73,6 +76,21 @@ export function certUsable(cert: BotCert, now: number): boolean {
     return false
   }
   return Number.isSafeInteger(now) && now >= cert.iat && now < cert.exp
+}
+
+/**
+ * `exp` stays fail-closed. A small future `iat` is retryable so a receiver a
+ * few seconds behind the issuer does not ACK and drop the certificate.
+ */
+export function certArrival(cert: BotCert, now: number): 'ok' | 'retry' | 'reject' {
+  try {
+    assertCertShape(cert)
+  } catch {
+    return 'reject'
+  }
+  if (!Number.isSafeInteger(now) || now >= cert.exp) return 'reject'
+  if (now < cert.iat) return cert.iat - now <= CERT_IAT_SKEW_MS ? 'retry' : 'reject'
+  return 'ok'
 }
 
 export function assertCertShape(cert: BotCert): void {

@@ -18,6 +18,8 @@ export interface Hello {
 
 /** Capabilities this build can speak. Unknown names are ignored, never applied. */
 export const KNOWN_CAPS = ['dm.v1', 'room.v1', 'bot.v1'] as const
+/** Shared by the wire decoder and roster validation. A longer list is rejected before it is sealed. */
+export const MAX_REVOKED_CERT_IDS = 1024
 
 export const LOCAL_HELLO: Hello = { caps: ['dm.v1', 'room.v1', 'bot.v1'], minVersion: 1, maxVersion: 1 }
 
@@ -564,7 +566,7 @@ function requireHash(value: unknown): string {
 }
 
 function parseRevoked(value: unknown): string[] {
-  if (!Array.isArray(value) || value.length > 64) throw new PeerSyncError('room-invalid', 'Room revoked certs are invalid')
+  if (!Array.isArray(value) || value.length > MAX_REVOKED_CERT_IDS) throw new PeerSyncError('room-invalid', 'Room revoked certs are invalid')
   const ids: string[] = []
   const seen = new Set<string>()
   for (const item of value) {

@@ -7,12 +7,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes, type KeyObject } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
-import { acceptInboundBot, certUsable, signBotCert, verifyBotCert, type BotCert } from './bot-cert'
-import { BotCertStore } from './bot-cert-store'
+import { acceptInboundBot, certArrival, certUsable, signBotCert, verifyBotCert, type BotCert } from './bot-cert'
+import { BotCertStore, MAX_REMOTE_CERTS_PER_OWNER, MAX_REMOTE_CERTS_PER_ROOM } from './bot-cert-store'
 import { BOT_HOP_LIMIT, BotGuardrails } from './bot-guardrails'
 import { acceptRemoteTrigger, quoteRoomTranscript, runIsolatedDispatch } from './bot-runner'
-import { decodeFrame, type PeerFrame } from './envelope'
-import { PeerSyncIdentity } from './identity'
+import { decodeFrame, MAX_REVOKED_CERT_IDS, type PeerFrame } from './envelope'
+import { PeerSyncIdentity, type IdentitySecretBox } from './identity'
+import { PeerSyncService } from './service'
 import { bytesToBase64Url, ed25519KeyObjectFromSeed, ed25519PublicKeyFromSeed } from './keys'
 import { OutboundApprovalGate, releaseApprovedReply } from './outbound-approval'
 import { RoomHub, type RoomIo } from './room-hub'
@@ -22,6 +23,7 @@ import {
   canonicalRoster,
   signBotRoomMessage,
   signRoomMessage,
+  assertRosterShape,
   signRoster,
   verifyBotRoomMessage,
   verifyRoomLeave,
@@ -354,6 +356,324 @@ describe('PR 3b bot gates', () => {
     expect(net.hub('bob').ingest(net.id('alice'), owned).disposition).toBe('permanent')
     expect(net.hub('bob').snapshot().transcripts[roomId] ?? []).toEqual([])
   })
+
+  it('rejects a reanchor checkpoint that drops a revoked cert id', () => {
+    const net = network(['alice', 'bob'])
+    net.link('alice', 'bob')
+    const roomId = net.hub('alice').create('Ops')
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.pump()
+    const issued = net.store('alice').issue({
+      roomId,
+      ownerPeerId: net.id('alice'),
+      ownerKey: net.key('alice'),
+      displayName: 'Helper',
+      accountId: 'gemini-a',
+      now: NOW
+    })
+    net.hub('alice').publishCert(issued.cert, issued.sig)
+    net.hub('alice').admitBot(roomId, issued.botRef, issued.cert.certId)
+    net.pump()
+    net.hub('alice').revokeBotCert(roomId, issued.cert.certId)
+    net.pump()
+    expect(loadRoster(net.dir('bob'), roomId).revokedCertIds).toContain(issued.cert.certId)
+    net.hub('bob').leave(roomId)
+    net.pump()
+    expect(net.hub('bob').snapshot().rooms[0]?.left).toBe(true)
+    while (net.hub('alice').snapshot().rooms[0]!.epoch < 7) {
+      net.hub('alice').rename(roomId, `Step ${net.hub('alice').snapshot().rooms[0]!.epoch}`)
+    }
+    const parent = loadRoster(net.dir('alice'), roomId)
+    const checkpoint: RoomRoster = {
+      roomId,
+      title: parent.title,
+      epoch: 7,
+      prevHash: loadPrev(net.dir('alice'), roomId),
+      members: [
+        parent.members.find((member) => member.peerId === net.id('alice'))!,
+        { peerId: net.id('bob'), role: 'member', joinedEpoch: 7, signPub: net.signPub('bob') }
+      ],
+      bots: [{
+        botRef: issued.botRef,
+        ownerPeerId: net.id('alice'),
+        displayName: 'Helper',
+        certId: issued.cert.certId
+      }]
+    }
+    const before = net.hub('bob').snapshot().rooms[0]!
+    const outcome = net.hub('bob').ingest(net.id('alice'), {
+      v: 1,
+      type: 'room.roster',
+      id: 'reanchor1',
+      ...checkpoint,
+      sig: signRoster(net.key('alice'), checkpoint)
+    })
+    expect(outcome.disposition).not.toBe('applied')
+    const after = net.hub('bob').snapshot().rooms[0]!
+    expect(after.epoch).toBe(before.epoch)
+    expect(after.left).toBe(true)
+    expect(loadRoster(net.dir('bob'), roomId).revokedCertIds).toContain(issued.cert.certId)
+    expect(after.bots).toEqual([])
+  })
+
+  it('drops a departing owner bot when a member leaves and when the admin hands off', () => {
+    const net = network(['alice', 'bob'])
+    net.link('alice', 'bob')
+    const roomId = net.hub('alice').create('Ops')
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.pump()
+    const memberBot = net.store('bob').issue({
+      roomId,
+      ownerPeerId: net.id('bob'),
+      ownerKey: net.key('bob'),
+      displayName: 'Bobot',
+      accountId: 'gemini-b',
+      now: NOW
+    })
+    net.hub('bob').publishCert(memberBot.cert, memberBot.sig)
+    net.pump()
+    net.hub('alice').admitBot(roomId, memberBot.botRef, memberBot.cert.certId)
+    net.pump()
+    expect(net.hub('alice').snapshot().rooms[0]?.bots).toHaveLength(1)
+    expect(() => net.hub('bob').leave(roomId)).not.toThrow()
+    net.pump()
+    expect(net.hub('alice').snapshot().rooms[0]?.members.map((member) => member.peerId)).toEqual([net.id('alice')])
+    expect(net.hub('alice').snapshot().rooms[0]?.bots).toEqual([])
+
+    const adminBot = net.store('alice').issue({
+      roomId,
+      ownerPeerId: net.id('alice'),
+      ownerKey: net.key('alice'),
+      displayName: 'Helper',
+      accountId: 'gemini-a',
+      now: NOW
+    })
+    net.hub('alice').publishCert(adminBot.cert, adminBot.sig)
+    net.hub('alice').admitBot(roomId, adminBot.botRef, adminBot.cert.certId)
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.pump()
+    expect(() => net.hub('alice').leave(roomId)).not.toThrow()
+    net.pump()
+    const handed = net.hub('bob').snapshot().rooms[0]!
+    expect(handed.role).toBe('admin')
+    expect(handed.bots).toEqual([])
+  })
+
+  it('shares one revoked-cert cap between the wire decoder and roster sealing', () => {
+    const ids = Array.from({ length: MAX_REVOKED_CERT_IDS }, (_, index) => `cert${String(index).padStart(4, '0')}`)
+    const owner = track(PeerSyncIdentity.generate())
+    const roster: RoomRoster = {
+      roomId: 'roomid001',
+      title: 'Ops',
+      epoch: 1,
+      prevHash: ZERO_PREV_HASH,
+      members: [{ peerId: owner.peerId, role: 'admin', joinedEpoch: 1, signPub: signPub(owner) }],
+      bots: [],
+      revokedCertIds: ids
+    }
+    expect(() => assertRosterShape(roster)).not.toThrow()
+    expect(() => assertRosterShape({ ...roster, revokedCertIds: [...ids, 'cert9999'] })).toThrow(/limit/)
+    const frame = {
+      v: 1,
+      type: 'room.roster',
+      id: 'rosterid1',
+      ...roster,
+      sig: signRoster(owner.signingKeyObject(), roster)
+    }
+    expect(decodeFrame(Buffer.from(JSON.stringify(frame))).type).toBe('room.roster')
+    expect(() => decodeFrame(Buffer.from(JSON.stringify({ ...frame, revokedCertIds: [...ids, 'cert9999'] })))).toThrow(/invalid/)
+
+    const net = network(['alice'])
+    const roomId = net.hub('alice').create('Ops')
+    for (let index = 0; index < MAX_REVOKED_CERT_IDS; index += 1) {
+      net.hub('alice').revokeBotCert(roomId, `cert${String(index).padStart(4, '0')}`)
+    }
+    const epoch = net.hub('alice').snapshot().rooms[0]!.epoch
+    expect(() => net.hub('alice').revokeBotCert(roomId, 'cert9999')).toThrow(/limit/)
+    expect(net.hub('alice').snapshot().rooms[0]!.epoch).toBe(epoch)
+  }, 60_000)
+
+  it('rejects unsolicited, left, and quarantined certificates and caps remote storage', () => {
+    const net = network(['alice', 'bob'])
+    net.link('alice', 'bob')
+    const roomId = net.hub('alice').create('Ops')
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.pump()
+    const issued = net.store('alice').issue({
+      roomId,
+      ownerPeerId: net.id('alice'),
+      ownerKey: net.key('alice'),
+      displayName: 'Helper',
+      accountId: 'gemini-a',
+      now: NOW
+    })
+    const frame: PeerFrame = {
+      v: 1,
+      type: 'bot.cert',
+      id: 'certfrm1',
+      certId: issued.cert.certId,
+      roomId: issued.cert.roomId,
+      ownerPeerId: issued.cert.ownerPeerId,
+      botPubKey: issued.cert.botPubKey,
+      displayName: issued.cert.displayName,
+      label: issued.cert.label,
+      iat: issued.cert.iat,
+      exp: issued.cert.exp,
+      sig: issued.sig
+    }
+    expect(net.hub('bob').ingest(net.id('alice'), { ...frame, roomId: 'unknown1', id: 'certfrm2' }).disposition).toBe('permanent')
+    expect(net.store('bob').listRemote()).toEqual([])
+
+    const kept = loadRoster(net.dir('bob'), roomId)
+    const rival: RoomRoster = { ...kept, title: 'Other' }
+    expect(net.hub('bob').ingest(net.id('alice'), {
+      v: 1,
+      type: 'room.roster',
+      id: 'rivalrst1',
+      ...rival,
+      sig: signRoster(net.key('alice'), rival)
+    }).disposition).toBe('applied')
+    expect(net.hub('bob').snapshot().rooms[0]?.conflict).not.toBeNull()
+    expect(net.hub('bob').ingest(net.id('alice'), frame).disposition).toBe('permanent')
+    expect(net.store('bob').listRemote()).toEqual([])
+
+    const fresh = network(['alice', 'bob'])
+    fresh.link('alice', 'bob')
+    const freshRoom = fresh.hub('alice').create('Ops')
+    fresh.hub('alice').addMember(freshRoom, fresh.id('bob'))
+    fresh.pump()
+    const freshCert = fresh.store('alice').issue({
+      roomId: freshRoom,
+      ownerPeerId: fresh.id('alice'),
+      ownerKey: fresh.key('alice'),
+      displayName: 'Helper',
+      accountId: 'gemini-a',
+      now: NOW
+    })
+    fresh.hub('bob').leave(freshRoom)
+    fresh.pump()
+    expect(fresh.hub('bob').ingest(fresh.id('alice'), {
+      v: 1,
+      type: 'bot.cert',
+      id: 'certfrm3',
+      certId: freshCert.cert.certId,
+      roomId: freshCert.cert.roomId,
+      ownerPeerId: freshCert.cert.ownerPeerId,
+      botPubKey: freshCert.cert.botPubKey,
+      displayName: freshCert.cert.displayName,
+      label: freshCert.cert.label,
+      iat: freshCert.cert.iat,
+      exp: freshCert.cert.exp,
+      sig: freshCert.sig
+    }).disposition).toBe('permanent')
+    expect(fresh.store('bob').listRemote()).toEqual([])
+
+    const store = new BotCertStore(net.dir('bob'), { flushDelayMs: 0, now: () => NOW })
+    const ownerPub = net.signPub('alice')
+    for (let index = 0; index < MAX_REMOTE_CERTS_PER_OWNER; index += 1) {
+      const cert = { ...issued.cert, certId: `ownercrt${index}` }
+      store.saveRemote(cert, signBotCert(net.key('alice'), cert), ownerPub)
+    }
+    const extra = { ...issued.cert, certId: 'ownercrt9' }
+    expect(() => store.saveRemote(extra, signBotCert(net.key('alice'), extra), ownerPub)).toThrow(/full/)
+    expect(store.listRemote()).toHaveLength(MAX_REMOTE_CERTS_PER_OWNER)
+    expect(MAX_REMOTE_CERTS_PER_ROOM).toBeGreaterThanOrEqual(MAX_REMOTE_CERTS_PER_OWNER)
+  })
+
+  it('keeps botHop after transcript eviction and drops a mid-run revocation', async () => {
+    const net = network(['alice'])
+    const roomId = net.hub('alice').create('Ops')
+    const issued = net.store('alice').issue({
+      roomId,
+      ownerPeerId: net.id('alice'),
+      ownerKey: net.key('alice'),
+      displayName: 'Helper',
+      accountId: 'gemini-a',
+      now: NOW
+    })
+    net.hub('alice').publishCert(issued.cert, issued.sig)
+    net.hub('alice').admitBot(roomId, issued.botRef, issued.cert.certId)
+    net.hub('alice').publishBotReply({
+      roomId,
+      body: 'first',
+      hop: 1,
+      cert: issued.cert,
+      certSig: issued.sig,
+      botKey: net.store('alice').signingKey(issued.cert.certId)!,
+      approvalEpoch: net.hub('alice').snapshot().rooms[0]!.epoch
+    })
+    for (let index = 0; index < 2000; index += 1) net.hub('alice').send(roomId, `m${index}`)
+    net.hub('alice').flush()
+    expect(net.hub('alice').nextBotHop(roomId)).toBe(2)
+
+    const dir = mkdtempSync(join(tmpdir(), 'peersync-dispatch-'))
+    scratch.push(() => rmSync(dir, { recursive: true, force: true }))
+    const box: IdentitySecretBox = {
+      encrypt: (plaintext) => new Uint8Array(Buffer.concat([Buffer.from([7]), plaintext])),
+      decrypt: (ciphertext) => new Uint8Array(ciphertext.subarray(1))
+    }
+    let release: ((text: string) => void) | undefined
+    const pending = new Promise<string>((resolve) => { release = resolve })
+    const service = new PeerSyncService({
+      directory: dir,
+      identity: PeerSyncIdentity.open(dir, box),
+      completeIsolated: async () => pending
+    })
+    scratch.push(() => { void service.stop() })
+    const localRoom = service.createRoom('Solo').roomId
+    service.attachBot(localRoom, 'Helper', 'gemini-a')
+    const certId = service.getState().localBots[0]!.certId
+    const dispatch = service.dispatchBot(localRoom, certId)
+    service.revokeBotCert(localRoom, certId)
+    release!('late reply')
+    await expect(dispatch).rejects.toThrow(/revoked|roster|expired/)
+    expect(service.getState().botApprovals).toEqual([])
+  })
+
+  it('uses a rolling hour and does not reopen a spent budget after the clock rolls back', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'peersync-roll-'))
+    scratch.push(() => rmSync(dir, { recursive: true, force: true }))
+    let now = Date.UTC(2026, 0, 1, 10, 59, 59)
+    const guard = new BotGuardrails(dir, { flushDelayMs: 0, now: () => now, repliesPerHour: 2, replyBytes: 100, hourlyBytes: 1000 })
+    guard.commit('roomid001', 'certid001', 1)
+    guard.commit('roomid001', 'certid001', 1)
+    now = Date.UTC(2026, 0, 1, 11, 0, 0)
+    expect(() => guard.assert('roomid001', 'certid001', 1, 1)).toThrow(/rate/)
+    now = Date.UTC(2026, 0, 1, 10, 0, 0)
+    expect(() => guard.assert('roomid001', 'certid001', 1, 1)).toThrow(/rate/)
+  })
+
+  it('retries a certificate whose iat is two seconds ahead', () => {
+    const owner = track(PeerSyncIdentity.generate())
+    const bot = botKey()
+    const cert = sampleCert(owner.peerId, bot.pub, NOW + 2000)
+    expect(certArrival(cert, NOW)).toBe('retry')
+    expect(certArrival({ ...cert, iat: NOW + 6 * 60 * 1000, exp: NOW + 7 * 60 * 1000 }, NOW)).toBe('reject')
+    expect(certUsable({ ...cert, iat: NOW - 10, exp: NOW }, NOW)).toBe(false)
+
+    const net = network(['alice', 'bob'])
+    net.link('alice', 'bob')
+    const roomId = net.hub('alice').create('Ops')
+    net.hub('alice').addMember(roomId, net.id('bob'))
+    net.pump()
+    const early: BotCert = {
+      certId: 'earlycrt1',
+      roomId,
+      ownerPeerId: net.id('alice'),
+      botPubKey: bot.pub,
+      displayName: 'Helper',
+      label: 'Helper',
+      iat: NOW + 2000,
+      exp: NOW + 86_400_000
+    }
+    expect(net.hub('bob').ingest(net.id('alice'), {
+      v: 1,
+      type: 'bot.cert',
+      id: 'earlyfrm1',
+      ...early,
+      sig: signBotCert(net.key('alice'), early)
+    }).disposition).toBe('retry')
+  })
 })
 
 function sampleCert(ownerPeerId: string, botPubKey: string, now: number): BotCert {
@@ -388,6 +708,7 @@ interface Net {
   id: (name: string) => string
   dir: (name: string) => string
   key: (name: string) => KeyObject
+  signPub: (name: string) => string
   store: (name: string) => BotCertStore
   link: (left: string, right: string) => void
   noBots: (name: string, peerId: string) => void
@@ -412,7 +733,7 @@ function network(names: string[]): Net {
     const dir = mkdtempSync(join(tmpdir(), 'peersync-bot-'))
     scratch.push(() => rmSync(dir, { recursive: true, force: true }))
     dirs.set(name, dir)
-    stores.set(name, new BotCertStore(dir))
+    stores.set(name, new BotCertStore(dir, { now: () => NOW }))
     pins.set(name, new Set())
     links.set(name, new Set())
     revoked.set(name, new Set())
@@ -458,6 +779,7 @@ function network(names: string[]): Net {
     id: (name) => identities.get(name)!.peerId,
     dir: (name) => dirs.get(name)!,
     key: (name) => identities.get(name)!.signingKeyObject(),
+    signPub: (name) => pubs.get(identities.get(name)!.peerId)!,
     store: (name) => stores.get(name)!,
     link: (left, right) => {
       allow(left, identities.get(right)!.peerId, pubs.get(identities.get(right)!.peerId)!)

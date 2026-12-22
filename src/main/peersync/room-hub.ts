@@ -5,9 +5,9 @@
  * Nothing in this module calls collaboration-room code.
  */
 import { randomBytes, type KeyObject } from 'node:crypto'
-import { acceptInboundBot, certUsable, verifyBotCert, type BotCert } from './bot-cert'
+import { acceptInboundBot, certArrival, certUsable, verifyBotCert, type BotCert } from './bot-cert'
 import { BOT_HOP_LIMIT } from './bot-guardrails'
-import { hasLoneSurrogate, isBotFrame, type PeerFrame } from './envelope'
+import { hasLoneSurrogate, isBotFrame, MAX_REVOKED_CERT_IDS, type PeerFrame } from './envelope'
 import type { PeerRoomMessageView, PeerRoomView } from '@shared/peerSync'
 import { PeerSyncError } from './errors'
 import { VIEW_MAX, RoomStore, type StoredEpoch, type StoredRoom } from './room-store'
@@ -27,6 +27,7 @@ import {
   signBotRoomMessage,
   signRoomLeave,
   signRoomMessage,
+  revokedList,
   signRoster,
   unionRevoked,
   verifyRoomLeave,
@@ -171,6 +172,7 @@ export class RoomHub {
       anchorEpoch: 1,
       joinedEpoch: 1,
       lamport: 0,
+      botHop: 0,
       muted: false,
       archived: false,
       left: false,
@@ -257,7 +259,8 @@ export class RoomHub {
     const successor = chooseSuccessor(remaining, (peerId) => this.canDeliver(peerId))
     const next = this.succeed(current, {
       ...current,
-      members: remaining.map((member) => member.peerId === successor.peerId ? { ...member, role: 'admin' } : member)
+      members: remaining.map((member) => member.peerId === successor.peerId ? { ...member, role: 'admin' } : member),
+      bots: current.bots.filter((bot) => bot.ownerPeerId !== this.io.selfId)
     })
     // Set only after the handoff roster is sealed, so a failed succession leaves the room as it was.
     room.left = true
@@ -365,7 +368,7 @@ export class RoomHub {
     if (roster.epoch === current.epoch) return this.equivocate(room, linkPeerId, frame, roster, current)
     if (roster.epoch > 1 && roster.prevHash === ZERO_PREV_HASH) return PERMANENT
     if (roster.epoch > current.epoch + 1) {
-      if (room.left && this.reanchorOk(linkPeerId, roster, frame.sig)) return this.reanchor(room, frame, roster)
+      if (room.left && this.reanchorOk(room, linkPeerId, roster, frame.sig)) return this.reanchor(room, frame, roster)
       const admin = oneAdmin(current.roster)
       if (!admin || linkPeerId !== admin.peerId) return PERMANENT
       if (!verifyRosterSignature(admin.signPub, roster, frame.sig)) return PERMANENT
@@ -403,6 +406,7 @@ export class RoomHub {
       anchorEpoch: roster.epoch,
       joinedEpoch: self.joinedEpoch,
       lamport: 0,
+      botHop: 0,
       muted: false,
       archived: false,
       left: false,
@@ -485,7 +489,7 @@ export class RoomHub {
     return APPLIED
   }
 
-  private reanchorOk(linkPeerId: string, roster: RoomRoster, signature: string): boolean {
+  private reanchorOk(room: StoredRoom, linkPeerId: string, roster: RoomRoster, signature: string): boolean {
     const admin = oneAdmin(roster)
     const self = roster.members.find((member) => member.peerId === this.io.selfId)
     if (!admin || !self || linkPeerId !== admin.peerId) return false
@@ -494,6 +498,10 @@ export class RoomHub {
     const pinned = this.io.pinnedSignPub(admin.peerId)
     if (!pinned || pinned !== admin.signPub) return false
     if (!verifyRosterSignature(admin.signPub, roster, signature)) return false
+    const known = currentEpoch(room).roster.revokedCertIds
+    const offered = revokedList(roster.revokedCertIds)
+    const kept = unionRevoked(known, roster.revokedCertIds)
+    if (kept.length !== offered.length || kept.some((certId, index) => certId !== offered[index])) return false
     return pinsMatch(roster, this.io.pinnedSignPub) && rosterShapeOk(roster) && participantCount(roster) <= ROOM_PARTICIPANT_CAP
   }
 
@@ -611,6 +619,7 @@ export class RoomHub {
       ...(bot ? { botName: bot.displayName } : {})
     })
     if (frame.lamport > room.lamport) room.lamport = frame.lamport
+    if (frame.hop > (room.botHop ?? 0)) room.botHop = frame.hop
     this.store.noteMessage(room, frame.id)
     if (admin.peerId === this.io.selfId && frame.directTo === undefined && frame.from !== this.io.selfId) {
       this.fanoutForward(frame)
@@ -630,25 +639,33 @@ export class RoomHub {
       iat: frame.iat,
       exp: frame.exp
     }
-    if (!certUsable(cert, this.io.now())) return PERMANENT
+    const arrival = certArrival(cert, this.io.now())
+    if (arrival === 'reject') return PERMANENT
+    if (arrival === 'retry') return RETRY
     const room = this.store.get(cert.roomId)
+    if (!room || room.conflict || room.left) return PERMANENT
     const ownerSignPub = this.ownerSignPub(frame.ownerPeerId, room)
     if (!ownerSignPub) return RETRY
     if (!verifyBotCert(ownerSignPub, cert, frame.sig)) return PERMANENT
     if (frame.directTo !== undefined) {
-      if (frame.directTo !== this.io.selfId || !room) return PERMANENT
+      if (frame.directTo !== this.io.selfId) return PERMANENT
       const admin = oneAdmin(currentEpoch(room).roster)
       if (!admin || linkPeerId !== admin.peerId || this.io.isRevoked(admin.peerId)) return PERMANENT
     } else if (linkPeerId !== frame.ownerPeerId) {
       return PERMANENT
+    }
+    const roster = currentEpoch(room).roster
+    if (!roster.members.some((member) => member.peerId === frame.ownerPeerId)) {
+      // The roster that admits this owner may still be in flight. Do not store the cert yet.
+      return RETRY
     }
     try {
       this.io.saveCert(cert, frame.sig, ownerSignPub)
     } catch {
       return PERMANENT
     }
-    if (room && frame.directTo === undefined && frame.ownerPeerId !== this.io.selfId) {
-      const admin = oneAdmin(currentEpoch(room).roster)
+    if (frame.directTo === undefined && frame.ownerPeerId !== this.io.selfId) {
+      const admin = oneAdmin(roster)
       if (admin?.peerId === this.io.selfId) this.fanoutCert(cert, frame.sig)
     }
     return APPLIED
@@ -672,7 +689,8 @@ export class RoomHub {
     if (!self || self.role !== 'admin') return APPLIED
     const next = this.succeed(current.roster, {
       ...current.roster,
-      members: current.roster.members.filter((member) => member.peerId !== frame.from)
+      members: current.roster.members.filter((member) => member.peerId !== frame.from),
+      bots: current.roster.bots.filter((bot) => bot.ownerPeerId !== frame.from)
     })
     this.fanoutRoster(next, [frame.from])
     return APPLIED
@@ -910,22 +928,40 @@ export class RoomHub {
     const room = this.requireAdmin(roomId)
     if (!/^[A-Za-z0-9_-]{8,64}$/.test(certId)) throw new PeerSyncError('room-invalid', 'Room cert id is invalid')
     const current = currentEpoch(room).roster
+    const revokedCertIds = unionRevoked(current.revokedCertIds, [certId])
+    if (revokedCertIds.length > MAX_REVOKED_CERT_IDS) {
+      throw new PeerSyncError('room-invalid', 'Room revoked certs are over the limit')
+    }
     const next = this.succeed(current, {
       ...current,
       bots: current.bots.filter((bot) => bot.certId !== certId),
-      revokedCertIds: unionRevoked(current.revokedCertIds, [certId])
+      revokedCertIds
     })
     this.fanoutRoster(next)
   }
 
-  /** Highest bot hop in this room, plus one. Remote text does not call this. */
+  /** Highest bot hop in this room, plus one. Survives transcript eviction. Remote text does not call this. */
   nextBotHop(roomId: string): number {
     const room = this.requireRoom(roomId)
-    let hop = 0
-    for (const message of room.messages) {
-      if (message.hop !== undefined && message.hop > hop) hop = message.hop
+    return (room.botHop ?? 0) + 1
+  }
+
+  /** Re-check dispatch eligibility after the isolated model call returns. */
+  botDispatchState(roomId: string, certId: string): { epoch: number; hop: number } {
+    const room = this.requireRoom(roomId)
+    this.requireMutable(room)
+    if (room.left) throw new PeerSyncError('room-forbidden', 'You left this room')
+    const current = currentEpoch(room)
+    if ((current.roster.revokedCertIds ?? []).includes(certId)) {
+      throw new PeerSyncError('room-forbidden', 'Bot certificate is revoked')
     }
-    return hop + 1
+    const listed = current.roster.bots.find((bot) => bot.certId === certId && bot.ownerPeerId === this.io.selfId)
+    if (!listed) throw new PeerSyncError('room-forbidden', 'Bot is not on the roster')
+    const known = this.io.lookupCert(certId)
+    if (!known || !certUsable(known.cert, this.io.now())) {
+      throw new PeerSyncError('room-forbidden', 'Bot certificate is expired')
+    }
+    return { epoch: current.epoch, hop: (room.botHop ?? 0) + 1 }
   }
 
   /** Visible messages for this room only. */
@@ -991,6 +1027,7 @@ export class RoomHub {
     }
     const sig = signBotRoomMessage(input.botKey, message)
     room.lamport = lamport
+    if (input.hop > (room.botHop ?? 0)) room.botHop = input.hop
     room.messages.push({
       id,
       roomId: input.roomId,

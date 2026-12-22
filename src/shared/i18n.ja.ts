@@ -2808,6 +2808,7 @@ export const JA: Record<string, string> = {
   "Expires in {seconds}s": "{seconds} 秒で期限切れ",
   "No Gemini account is connected": "Gemini アカウントが接続されていません",
   "Admit bot": "ボットを承認",
+  "Human messages and bots": "人間のメッセージとボット",
   "On": "オン",
   "Public tunnel & Cloudflare Access": "公開トンネルと Cloudflare Access",
   "Choose how external AI apps reach BotArk: local-only, a temporary trycloudflare.com URL, or your own domain via a named Cloudflare Tunnel.": "外部 AI アプリから BotArk への接続方法を選択します：ローカルのみ、一時的な trycloudflare.com URL、または独自ドメインの Cloudflare 名前付きトンネル。",

@@ -67,7 +67,7 @@ function RoomConversation({ room }: { room: PeerRoom }) {
         <div className="min-w-0">
           <h1 className="truncate text-[15px] font-semibold text-ink">{room.title}</h1>
           <p className="text-[12px] text-ink-secondary">
-            {tr('Human messages only')}
+            {tr(room.bots.length > 0 ? 'Human messages and bots' : 'Human messages only')}
             {room.muted ? ` · ${tr('Muted')}` : ''}
             {room.archived ? ` · ${tr('Archived')}` : ''}
           </p>
@@ -244,6 +244,8 @@ function DecisionInbox({ roomId }: { roomId: string }) {
   const state = usePeerSyncState()
   const approvals = (state?.botApprovals ?? []).filter((item) => item.roomId === roomId)
   const [now, setNow] = useState(() => Date.now())
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string>()
   useEffect(() => {
     if (approvals.length === 0) return
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -265,12 +267,37 @@ function DecisionInbox({ roomId }: { roomId: string }) {
               <Button
                 size="sm"
                 variant="primary"
-                onClick={() => void sync?.approveBot(approval.approvalId, approval.nonce, approval.roomId, approval.rosterEpoch, approval.certId, approval.body)}
+                disabled={busy !== null}
+                onClick={() => {
+                  if (!sync || busy) return
+                  setBusy(approval.approvalId)
+                  void sync.approveBot(approval.approvalId, approval.nonce, approval.roomId, approval.rosterEpoch, approval.certId, approval.body).then(() => {
+                    setError(undefined)
+                  }).catch((err: unknown) => {
+                    setError(err instanceof Error ? err.message : String(err))
+                  }).finally(() => setBusy(null))
+                }}
               >
                 {tr('Approve reply')}
               </Button>
-              <Button size="sm" variant="danger" onClick={() => void sync?.denyBot(approval.approvalId)}>{tr('Deny reply')}</Button>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={busy !== null}
+                onClick={() => {
+                  if (!sync || busy) return
+                  setBusy(approval.approvalId)
+                  void sync.denyBot(approval.approvalId).then(() => {
+                    setError(undefined)
+                  }).catch((err: unknown) => {
+                    setError(err instanceof Error ? err.message : String(err))
+                  }).finally(() => setBusy(null))
+                }}
+              >
+                {tr('Deny reply')}
+              </Button>
             </div>
+            {error && <p className="mt-2 text-[12px] text-status-error">{error}</p>}
           </article>
         )
       })}
@@ -285,6 +312,17 @@ function BotDesk({ room }: { room: PeerRoom }) {
   const open = !room.left && !room.conflict
   const local = (state?.localBots ?? []).filter((bot) => bot.roomId === room.roomId)
   const pending = (state?.pendingBots ?? []).filter((bot) => bot.roomId === room.roomId)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string>()
+  const run = (key: string, action: () => Promise<unknown>) => {
+    if (!sync || busy) return
+    setBusy(key)
+    void action().then(() => {
+      setError(undefined)
+    }).catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : String(err))
+    }).finally(() => setBusy(null))
+  }
   if (!sync) return null
   return (
     <div className="mt-4">
@@ -296,12 +334,12 @@ function BotDesk({ room }: { room: PeerRoom }) {
             <li key={bot.botRef} className="text-[12px] text-ink">
               <p className="truncate">{bot.displayName}</p>
               {open && owned && (
-                <Button size="sm" className="mt-1" onClick={() => void sync.dispatchBot(room.roomId, bot.certId)}>{tr('Dispatch bot')}</Button>
+                <Button size="sm" className="mt-1" disabled={busy !== null} onClick={() => run(`dispatch:${bot.certId}`, () => sync.dispatchBot(room.roomId, bot.certId))}>{tr('Dispatch bot')}</Button>
               )}
               {open && room.role === 'admin' && (
                 <div className="mt-1 flex flex-wrap gap-1">
-                  <Button size="sm" onClick={() => void sync.recallBot(room.roomId, bot.certId)}>{tr('Recall bot')}</Button>
-                  <Button size="sm" variant="danger" onClick={() => void sync.revokeBotCert(room.roomId, bot.certId)}>{tr('Revoke certificate')}</Button>
+                  <Button size="sm" disabled={busy !== null} onClick={() => run(`recall:${bot.certId}`, () => sync.recallBot(room.roomId, bot.certId))}>{tr('Recall bot')}</Button>
+                  <Button size="sm" variant="danger" disabled={busy !== null} onClick={() => run(`revoke:${bot.certId}`, () => sync.revokeBotCert(room.roomId, bot.certId))}>{tr('Revoke certificate')}</Button>
                 </div>
               )}
             </li>
@@ -309,10 +347,11 @@ function BotDesk({ room }: { room: PeerRoom }) {
         })}
       </ul>
       {open && room.role === 'admin' && pending.map((bot) => (
-        <Button key={bot.certId} size="sm" className="mt-2" onClick={() => void sync.admitBot(room.roomId, bot.certId)}>
+        <Button key={bot.certId} size="sm" className="mt-2" disabled={busy !== null} onClick={() => run(`admit:${bot.certId}`, () => sync.admitBot(room.roomId, bot.certId))}>
           {tr('Admit bot')} · {bot.displayName}
         </Button>
       ))}
+      {error && <p className="mt-2 text-[12px] text-status-error">{error}</p>}
       {open && <AttachBot roomId={room.roomId} />}
     </div>
   )
