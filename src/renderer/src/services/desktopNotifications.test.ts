@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DesktopNotificationClick, NotificationState, NotificationsRequest, NotificationsView } from '@shared/notifications'
 import type { DispatchMcpBridge, DispatchMcpStateView } from '@shared/dispatchMcp'
+import type { PeerRoomView as PeerSyncRoom, PeerSyncStateView } from '@shared/peerSync'
 import { useRooms } from '@/rooms/roomStore'
 import { usePeerSelection } from '@/services/peerSelection'
+import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot } from '@/types'
@@ -38,6 +40,38 @@ function notificationView(request: NotificationsRequest): NotificationsView {
   }
 }
 
+function makePeerSyncState(roomIds: readonly string[]): PeerSyncStateView {
+  const rooms: PeerSyncRoom[] = roomIds.map((roomId) => ({
+    roomId,
+    title: roomId,
+    epoch: 1,
+    joinedEpoch: 1,
+    role: 'admin',
+    muted: false,
+    archived: false,
+    left: false,
+    adminRevoked: false,
+    conflict: null,
+    members: [],
+    bots: []
+  }))
+  return {
+    running: true,
+    disabledReason: null,
+    port: 1,
+    hosts: [],
+    inviteToken: null,
+    inviteExpiresAt: null,
+    peers: [],
+    transcripts: {},
+    rooms,
+    roomTranscripts: {},
+    localBots: [],
+    pendingBots: [],
+    botApprovals: []
+  }
+}
+
 describe('desktop notification service', () => {
   const notificationRequests: NotificationsRequest[] = []
   const clickListeners = new Set<(payload: DesktopNotificationClick) => void>()
@@ -57,6 +91,8 @@ describe('desktop notification service', () => {
     focusState = { visibilityState: 'hidden', focused: false }
     usePrefsStore.setState({ locale: 'en' })
     useRooms.setState({ rooms: [], errors: {} })
+    usePeerSelection.getState().clear()
+    usePeerSyncState.setState({ state: null })
     useBotStore.setState({
       bots: [],
       accounts: {},
@@ -144,6 +180,8 @@ describe('desktop notification service', () => {
     unsubscribe?.()
     unsubscribe = undefined
     useRooms.setState({ rooms: originalRooms.rooms, errors: originalRooms.errors })
+    usePeerSelection.getState().clear()
+    usePeerSyncState.setState({ state: null })
     useBotStore.setState({
       bots: originalBots,
       accounts: originalAccounts,
@@ -230,10 +268,61 @@ describe('desktop notification service', () => {
     expect(useBotStore.getState().selectedBotId).toBe('bot-1')
     for (const listener of clickListeners) listener({ kind: 'approval' })
     expect(useBotStore.getState().canvasOpen).toBe(true)
-    useBotStore.setState({ canvasOpen: false })
-    for (const listener of clickListeners) listener({ kind: 'approval', roomId: 'peer-room-1' })
+    usePeerSyncState.setState({ state: makePeerSyncState(['peer-room-1']) })
+    for (const listener of clickListeners) {
+      listener({ kind: 'approval', roomId: 'peer-room-1', decisionId: 'peersync:approval-1' })
+    }
     expect(usePeerSelection.getState().selectedRoomId).toBe('peer-room-1')
     expect(useBotStore.getState().canvasOpen).toBe(false)
+  })
+
+  it('routes local credential approvals in a collaboration room to the Decision Inbox', () => {
+    useRooms.setState({
+      rooms: [
+        { id: 'collab-room-1', title: 'Launch room', members: [], messages: [], mode: 'auto', limit: 8, brief: '' }
+      ],
+      errors: {}
+    })
+    unsubscribe = startDesktopNotifications()
+
+    for (const listener of clickListeners) {
+      listener({ kind: 'approval', roomId: 'collab-room-1', decisionId: 'credential:cred-1' })
+    }
+    expect(useBotStore.getState().canvasOpen).toBe(true)
+    expect(usePeerSelection.getState().selectedRoomId).toBeNull()
+
+    useBotStore.setState({ canvasOpen: false })
+    usePeerSyncState.setState({ state: makePeerSyncState(['peer-room-1']) })
+    for (const listener of clickListeners) {
+      listener({ kind: 'approval', roomId: 'left-peer-room', decisionId: 'peersync:stale' })
+    }
+    expect(useBotStore.getState().canvasOpen).toBe(true)
+    expect(usePeerSelection.getState().selectedRoomId).toBeNull()
+  })
+
+  it('routes non-approval room clicks to local collaboration rooms or known PeerSync rooms', () => {
+    useRooms.setState({
+      rooms: [
+        { id: 'collab-room-1', title: 'Launch room', members: [], messages: [], mode: 'auto', limit: 8, brief: '' }
+      ],
+      errors: {}
+    })
+    usePeerSyncState.setState({ state: makePeerSyncState(['peer-room-1']) })
+    unsubscribe = startDesktopNotifications()
+
+    for (const listener of clickListeners) listener({ kind: 'room-final', roomId: 'collab-room-1' })
+    expect(useBotStore.getState().selectedBotId).toBe('collab-room-1')
+    expect(usePeerSelection.getState().selectedRoomId).toBeNull()
+
+    useBotStore.setState({ canvasOpen: true })
+    for (const listener of clickListeners) listener({ kind: 'reply', roomId: 'peer-room-1' })
+    expect(usePeerSelection.getState().selectedRoomId).toBe('peer-room-1')
+    expect(useBotStore.getState().selectedBotId).toBeNull()
+    expect(useBotStore.getState().canvasOpen).toBe(false)
+
+    for (const listener of clickListeners) listener({ kind: 'reply', roomId: 'missing-room' })
+    expect(usePeerSelection.getState().selectedRoomId).toBe('peer-room-1')
+    expect(useBotStore.getState().selectedBotId).toBeNull()
   })
 
   it('retries rate-limited sends and only consumes renderer dedupe keys after shown or foreground-suppressed', async () => {

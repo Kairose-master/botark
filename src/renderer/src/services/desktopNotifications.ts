@@ -10,6 +10,7 @@ import { t } from '@/lib/i18n'
 import { stripFinalPrefix } from '@/rooms/model'
 import { useRooms } from '@/rooms/roomStore'
 import { usePeerSelection } from '@/services/peerSelection'
+import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { useBotStore } from '@/store/botStore'
 import type { Bot } from '@/types'
 import {
@@ -240,11 +241,25 @@ function notifyRoomChanges(state: RoomsSnapshot, prev: RoomsSnapshot): void {
   }
 }
 
+function isPeerSyncRoom(roomId: string): boolean {
+  return Boolean(usePeerSyncState.getState().state?.rooms.some((room) => room.roomId === roomId))
+}
+
+function openPeerSyncRoom(roomId: string): void {
+  useBotStore.setState({
+    selectedBotId: null,
+    infoPanelOpen: false,
+    settingsOpen: false,
+    canvasOpen: false
+  })
+  usePeerSelection.getState().selectRoom(roomId)
+}
+
 function routeNotificationClick(payload: DesktopNotificationClick): void {
   const store = useBotStore.getState()
   if (payload.kind === 'approval') {
-    if (payload.roomId) {
-      usePeerSelection.getState().selectRoom(payload.roomId)
+    if (payload.roomId && isPeerSyncRoom(payload.roomId)) {
+      openPeerSyncRoom(payload.roomId)
       return
     }
     store.openCanvas()
@@ -253,6 +268,8 @@ function routeNotificationClick(payload: DesktopNotificationClick): void {
   if (payload.roomId) {
     if (useRooms.getState().rooms.some((room) => room.id === payload.roomId)) {
       store.selectBot(payload.roomId)
+    } else if (isPeerSyncRoom(payload.roomId)) {
+      openPeerSyncRoom(payload.roomId)
     }
     return
   }
