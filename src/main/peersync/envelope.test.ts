@@ -12,17 +12,21 @@ describe('peer envelopes', () => {
   })
 
   it('intersects hello capabilities and version ranges', () => {
-    expect(LOCAL_HELLO.caps).toEqual(['dm.v1', 'room.v1', 'bot.v1'])
+    expect(LOCAL_HELLO.caps).toEqual(['dm.v1', 'room.v1', 'bot.v1', 'relay.v1'])
     expect(negotiateHello(LOCAL_HELLO, { caps: ['dm.v1'], minVersion: 1, maxVersion: 1 })).toEqual({
       caps: ['dm.v1'],
       version: 1
     })
     expect(negotiateHello(LOCAL_HELLO, { caps: ['dm.v1', 'room.v1', 'relay.v1'], minVersion: 1, maxVersion: 1 })).toEqual({
-      caps: ['dm.v1', 'room.v1'],
+      caps: ['dm.v1', 'room.v1', 'relay.v1'],
       version: 1
     })
     expect(negotiateHello(LOCAL_HELLO, { caps: ['dm.v1', 'room.v1', 'bot.v1'], minVersion: 1, maxVersion: 1 })).toEqual({
       caps: ['dm.v1', 'room.v1', 'bot.v1'],
+      version: 1
+    })
+    expect(negotiateHello(LOCAL_HELLO, { caps: ['dm.v1', 'room.v1', 'bot.v1', 'relay.v1'], minVersion: 1, maxVersion: 1 })).toEqual({
+      caps: ['dm.v1', 'room.v1', 'bot.v1', 'relay.v1'],
       version: 1
     })
     expect(() => negotiateHello({ caps: ['dm.v1'], minVersion: 1, maxVersion: 1 }, { caps: ['room.v1'], minVersion: 1, maxVersion: 1 })).toThrow(/capability/)

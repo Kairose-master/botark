@@ -75,7 +75,14 @@ const PEER_STRINGS = [
   'Expires in {seconds}s',
   'No Gemini account is connected',
   'Admit bot',
-  'Human messages and bots'
+  'Human messages and bots',
+  'Self-Hosted Relay (Optional)',
+  'Enable relay',
+  'Relay connecting',
+  'Relay connected',
+  'Relay error',
+  'Relay off',
+  'Use a self-hosted relay only when direct LAN or Tailscale dialing cannot reach the other desktop. The relay forwards ciphertext and never stores messages.'
 ]
 
 describe('PeerSync copy', () => {

@@ -42,6 +42,12 @@ it('rejects a sender that is not the desktop window main frame', async () => {
   await expect(fixture.handle.get(PEER_SYNC_CHANNELS.getState)!({ sender, senderFrame: {} })).rejects.toThrow(
     'Desktop window required'
   )
+  await expect(fixture.handle.get(PEER_SYNC_CHANNELS.setRelay)!({ sender, senderFrame: {} }, true, 'wss://relay.example/peer-sync-relay/v1')).rejects.toThrow(
+    'Desktop window required'
+  )
+  await expect(fixture.handle.get(PEER_SYNC_CHANNELS.clearRelay)!({ sender, senderFrame: {} })).rejects.toThrow(
+    'Desktop window required'
+  )
 })
 
 it('stays disabled when the OS keychain cannot store the identity', async () => {

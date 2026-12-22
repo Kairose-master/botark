@@ -373,6 +373,8 @@ const bridge: BotHubBridge = {
     denyBot: (approvalId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.denyBot, approvalId),
     recallBot: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.recallBot, roomId, certId),
     revokeBotCert: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revokeBotCert, roomId, certId),
+    setRelay: (enabled, url) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRelay, enabled, url),
+    clearRelay: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.clearRelay),
     onStateChanged: (listener) => {
       const handler = (_event: unknown, payload: PeerSyncStateView) => listener(payload)
       ipcRenderer.on(PEER_SYNC_CHANNELS.stateChanged, handler)

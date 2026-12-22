@@ -10,6 +10,10 @@ import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import type { CipherState, CipherStateOptions } from '../crypto/noise/index'
 import type { PeerBotApprovalView, PeerInbound, PeerSyncStateView } from '@shared/peerSync'
 import { resolveDialTarget } from './dial'
+import { RelayClient } from './relay/client'
+import { RelayConfigStore, type RelayStateView } from './relay-config'
+import { normalizeRelayUrl } from './relay/url'
+import { PEER_SOCKET_OPEN, type PeerSocket } from './socket'
 import { MOBILE_SYNC_PORT, assertDialableAddress } from './endpoints'
 import { acceptRemoteTrigger, runIsolatedDispatch } from './bot-runner'
 import { BotCertStore } from './bot-cert-store'
@@ -86,6 +90,9 @@ export interface PeerSyncServiceOptions {
   allowTestFrames?: boolean
   /** Debounce before an inbound DM is durable and acked. */
   flushDelayMs?: number
+  /** Test override. Production loads `relay.json`. */
+  relayUrl?: string
+  relayEnabled?: boolean
 }
 
 interface ActiveInvite {
@@ -97,12 +104,13 @@ interface ActiveInvite {
 }
 
 interface Link {
-  ws: WebSocket
+  socket: PeerSocket
   send: CipherState
   recv: CipherState
   peerId: string
   localInitiated: boolean
   sas: string
+  via: 'direct' | 'relay'
 }
 
 export class PeerSyncService {
@@ -116,7 +124,13 @@ export class PeerSyncService {
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   private readonly backpressureTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Sockets still inside pairing or reconnect, inbound and outbound. */
-  private readonly handshakes = new Set<WebSocket>()
+  private readonly handshakes = new Set<PeerSocket>()
+  private readonly relayStore: RelayConfigStore
+  private relay: RelayClient | null = null
+  private relayStatus: RelayStateView['status'] = 'off'
+  private relayError: string | null = null
+  private readonly peerRelayHints = new Map<string, string>()
+  private readonly relayInbound = new Map<string, PeerSocket>()
   /** Inbound acks held until the transcript and seen.json flush. */
   private readonly pendingAcks: Array<{ peerId: string; id: string }> = []
   /** Room message acks held until the room transcript flush. */
@@ -152,6 +166,10 @@ export class PeerSyncService {
       flushDelayMs: options.flushDelayMs
     })
     this.admission = new HandshakeAdmission(this.now, IP_ATTEMPT_LIMIT, IP_ATTEMPT_WINDOW_MS, MAX_CONCURRENT_HANDSHAKES)
+    this.relayStore = new RelayConfigStore(options.directory)
+    if (options.relayUrl !== undefined || options.relayEnabled !== undefined) {
+      this.relayStore.save(options.relayEnabled === true, options.relayUrl ?? null)
+    }
     this.certs = new BotCertStore(options.directory, { now: this.now, flushDelayMs: options.flushDelayMs })
     this.guardrails = new BotGuardrails(options.directory, { now: this.now, flushDelayMs: options.flushDelayMs })
     this.approvals = new OutboundApprovalGate(this.now)
@@ -246,8 +264,31 @@ export class PeerSyncService {
         ownerPeerId: bot.cert.ownerPeerId,
         displayName: bot.cert.displayName
       })),
-      botApprovals: this.approvals.list()
+      botApprovals: this.approvals.list(),
+      relay: this.relayView()
     }
+  }
+
+  private relayView(): RelayStateView {
+    const config = this.relayStore.get()
+    return {
+      enabled: config.enabled,
+      url: config.url,
+      status: config.enabled ? this.relayStatus : 'off',
+      error: config.enabled ? this.relayError : null
+    }
+  }
+
+  setRelay(enabled: boolean, url: string | null): PeerSyncStateView {
+    this.relayStore.save(enabled, url)
+    if (this.running) void this.syncRelay().catch(() => undefined)
+    return this.publish()
+  }
+
+  clearRelay(): PeerSyncStateView {
+    this.relayStore.clear()
+    if (this.running) void this.syncRelay().catch(() => undefined)
+    return this.publish()
   }
 
   async start(): Promise<PeerSyncStateView> {
@@ -309,6 +350,7 @@ export class PeerSyncService {
     this.port = hosts.length > 0 ? port : null
     this.hosts = hosts
     this.running = true
+    await this.syncRelay()
     for (const peer of this.store.listPeers()) {
       if (peer.status === 'revoked') continue
       if (this.options.identity.peerId < peer.peerId) void this.dialPeer(peer.peerId).catch(() => undefined)
@@ -319,6 +361,7 @@ export class PeerSyncService {
   private async shutdown(): Promise<PeerSyncStateView> {
     const generation = ++this.generation
     this.running = false
+    await this.stopRelay()
     this.dialAbort.abort()
     this.dialAbort = new AbortController()
     this.admission.reset()
@@ -328,6 +371,7 @@ export class PeerSyncService {
     this.backpressureTimers.clear()
     for (const ws of this.handshakes) terminateQuietly(ws)
     this.handshakes.clear()
+    this.relayInbound.clear()
     try {
       // Links are still open, so a clean shutdown can ack what this flush just made durable.
       this.rooms.flush()
@@ -372,10 +416,13 @@ export class PeerSyncService {
 
   async pair(token: string): Promise<PeerSyncStateView> {
     this.assertRunning()
+    if (this.relayStore.get().enabled && !this.relayReady()) await this.syncRelay()
     const invite = decodeInvite(token, { now: this.now() })
     const revoked = this.store.getPeer(invite.peerId)
     if (revoked?.status === 'revoked') throw new PeerSyncError('peer-revoked', 'Refusing to dial a revoked peer')
-    if (invite.endpoints.length === 0) throw new PeerSyncError('dial', 'Invite has no dialable endpoint')
+    if (invite.endpoints.length === 0 && !this.relayReady()) {
+      throw new PeerSyncError('dial', 'Invite has no dialable endpoint')
+    }
     let last: unknown
     for (const endpoint of invite.endpoints) {
       try {
@@ -385,6 +432,14 @@ export class PeerSyncService {
         })
         this.assertCleanUrl(target.url, invite.nonce)
         await this.dialPairing(target.url, invite.staticPublicKey, invite.signingPublicKey, invite.nonce, inviteIdFromNonce(invite.nonce), token)
+        return this.publish()
+      } catch (error) {
+        last = error
+      }
+    }
+    if (this.relayReady()) {
+      try {
+        await this.dialPairingViaRelay(invite.peerId, invite.staticPublicKey, invite.signingPublicKey, invite.nonce, inviteIdFromNonce(invite.nonce), token)
         return this.publish()
       } catch (error) {
         last = error
@@ -411,7 +466,7 @@ export class PeerSyncService {
     if (peer.status === 'pending') this.store.removePeer(peerId)
     this.forgetPeerQueue(peerId)
     const link = this.links.get(peerId)
-    if (link) this.dropLink(peerId, link.ws)
+    if (link) this.dropLink(peerId, link.socket)
     return this.publish()
   }
 
@@ -427,7 +482,7 @@ export class PeerSyncService {
       } catch {
         /* closing anyway */
       }
-      this.dropLink(peerId, link.ws)
+      this.dropLink(peerId, link.socket)
     }
     this.rooms.onPeerRevoked(peerId)
     return this.publish()
@@ -672,7 +727,7 @@ export class PeerSyncService {
         if (!isPeerSyncError(error, 'peer-exists')) throw error
       }
       this.remember(open)
-      this.adopt(ws, open, true, generation, trailing)
+      this.adopt(ws, open, true, generation, trailing, 'direct')
     } catch (error) {
       frames.close()
       ws.close()
@@ -682,10 +737,111 @@ export class PeerSyncService {
     }
   }
 
+  private async dialPairingViaRelay(
+    peerId: string,
+    responderStatic: Uint8Array,
+    responderSignPub: Uint8Array,
+    nonce: Uint8Array,
+    inviteId: string,
+    token: string
+  ): Promise<void> {
+    const socket = this.requireRelay().openPeerSocket(peerId)
+    await this.dialPairingOnSocket(socket, responderStatic, responderSignPub, nonce, inviteId, token, 'relay')
+  }
+
+  private async dialPairingOnSocket(
+    ws: PeerSocket,
+    responderStatic: Uint8Array,
+    responderSignPub: Uint8Array,
+    nonce: Uint8Array,
+    inviteId: string,
+    token: string,
+    via: 'direct' | 'relay'
+  ): Promise<void> {
+    const generation = this.generation
+    const releaseHandshake = this.holdHandshake(ws)
+    const frames = new FrameQueue(ws)
+    try {
+      const built = buildPairingMsg1({
+        identity: this.options.identity,
+        responderStatic,
+        psk: nonce,
+        inviteId,
+        token: nonce,
+        localEndpoints: this.endpointHints(),
+        transportNonce: this.options.transportNonce
+      })
+      sendBinary(ws, encodeUtf8({ v: 1, type: 'pair' }))
+      sendBinary(ws, built.message)
+      const reply = await frames.next(HANDSHAKE_TIMEOUT_MS)
+      const open = finishPairingInitiator(built.session, reply, { responderStatic, responderSignPub })
+      const trailing = frames.drain()
+      if (!this.stillRunning(generation)) {
+        open.send.destroy()
+        open.recv.destroy()
+        terminateQuietly(ws)
+        throw new PeerSyncError('dial', 'Dial aborted')
+      }
+      try {
+        this.store.pairFromInvite(token, { now: this.now() })
+      } catch (error) {
+        if (!isPeerSyncError(error, 'peer-exists')) throw error
+      }
+      this.remember(open)
+      this.adopt(ws, open, true, generation, trailing, via)
+    } catch (error) {
+      frames.close()
+      ws.close()
+      throw error
+    } finally {
+      releaseHandshake()
+    }
+  }
+
+  private async dialPeerViaRelay(peerId: string, staticKey: Uint8Array, signPub: Uint8Array): Promise<void> {
+    const socket = this.requireRelay().openPeerSocket(peerId)
+    const generation = this.generation
+    const releaseHandshake = this.holdHandshake(socket)
+    const frames = new FrameQueue(socket)
+    try {
+      const built = buildReconnectMsg1({
+        identity: this.options.identity,
+        remoteStatic: staticKey,
+        remotePeerId: peerId,
+        localEndpoints: this.endpointHints(),
+        transportNonce: this.options.transportNonce
+      })
+      sendBinary(socket, encodeUtf8({ v: 1, type: 'reconnect' }))
+      sendBinary(socket, built.message)
+      const reply = await frames.next(HANDSHAKE_TIMEOUT_MS)
+      const open = finishReconnectInitiator(built.session, reply, {
+        remoteStatic: staticKey,
+        remoteSignPub: signPub,
+        remotePeerId: peerId
+      })
+      const trailing = frames.drain()
+      if (!this.stillRunning(generation)) {
+        open.send.destroy()
+        open.recv.destroy()
+        terminateQuietly(socket)
+        throw new PeerSyncError('dial', 'Dial aborted')
+      }
+      this.remember(open)
+      this.adopt(socket, open, true, generation, trailing, 'relay')
+    } catch (error) {
+      frames.close()
+      socket.close()
+      throw error
+    } finally {
+      releaseHandshake()
+    }
+  }
+
   private async dialPeer(peerId: string): Promise<void> {
     if (this.dialing.has(peerId) || this.links.has(peerId)) return
     const peer = this.store.getPeer(peerId)
-    if (!peer || peer.status === 'revoked' || peer.endpoints.length === 0) return
+    if (!peer || peer.status === 'revoked') return
+    if (peer.endpoints.length === 0 && !this.relayReady() && !this.peerRelayHints.has(peerId)) return
     const staticKey = decodeBase64Url(peer.staticPublicKey, 32)
     const signPub = decodeBase64Url(peer.signingPublicKey, 32)
     if (!staticKey || !signPub) return
@@ -734,7 +890,7 @@ export class PeerSyncService {
               throw new PeerSyncError('dial', 'Dial aborted')
             }
             this.remember(open)
-            this.adopt(ws, open, true, generation, trailing)
+            this.adopt(ws, open, true, generation, trailing, 'direct')
             return
           } catch (error) {
             frames.close()
@@ -743,6 +899,14 @@ export class PeerSyncService {
           } finally {
             releaseHandshake()
           }
+        } catch (error) {
+          last = error
+        }
+      }
+      if (this.relayReady() || this.peerRelayHints.has(peerId)) {
+        try {
+          await this.dialPeerViaRelay(peerId, staticKey, signPub)
+          return
         } catch (error) {
           last = error
         }
@@ -784,27 +948,27 @@ export class PeerSyncService {
       socket.off('close', finish)
       socket.off('error', finish)
       const frames = new FrameQueue(ws)
-      void this.handshake(ws, frames).finally(finish)
+      void this.handshake(ws, frames, 'direct').finally(finish)
     })
   }
 
-  private async handshake(ws: WebSocket, frames: FrameQueue): Promise<void> {
+  private async handshake(ws: PeerSocket, frames: FrameQueue, via: 'direct' | 'relay'): Promise<void> {
     const releaseHandshake = this.holdHandshake(ws)
     try {
       const headerBytes = await frames.next(HANDSHAKE_TIMEOUT_MS)
       const header = decodeHeader(headerBytes)
       const msg1 = await frames.next(HANDSHAKE_TIMEOUT_MS)
-      if (header === 'pair') await this.acceptPairing(ws, msg1, frames)
-      else await this.acceptReconnect(ws, msg1, frames)
+      if (header === 'pair') await this.acceptPairing(ws, msg1, frames, via)
+      else await this.acceptReconnect(ws, msg1, frames, via)
     } catch {
       frames.close()
-      if (ws.readyState === WebSocket.OPEN) ws.close()
+      if (ws.readyState === PEER_SOCKET_OPEN) ws.close()
     } finally {
       releaseHandshake()
     }
   }
 
-  private async acceptPairing(ws: WebSocket, msg1: Uint8Array, frames: FrameQueue): Promise<void> {
+  private async acceptPairing(ws: PeerSocket, msg1: Uint8Array, frames: FrameQueue, via: 'direct' | 'relay'): Promise<void> {
     const invite = this.invite
     if (!invite || invite.expiresAt <= this.now()) {
       frames.close()
@@ -861,10 +1025,10 @@ export class PeerSyncService {
     this.dropInvite()
     sendBinary(ws, finished.reply)
     this.remember(finished.session)
-    this.adopt(ws, finished.session, false, this.generation, frames.drain())
+    this.adopt(ws, finished.session, false, this.generation, frames.drain(), via)
   }
 
-  private async acceptReconnect(ws: WebSocket, msg1: Uint8Array, frames: FrameQueue): Promise<void> {
+  private async acceptReconnect(ws: PeerSocket, msg1: Uint8Array, frames: FrameQueue, via: 'direct' | 'relay'): Promise<void> {
     const localStatic = this.options.identity.toStaticKey()
     let rejected: unknown
     try {
@@ -894,7 +1058,7 @@ export class PeerSyncService {
         })
         sendBinary(ws, finished.reply)
         this.remember(finished.open)
-        this.adopt(ws, finished.open, false, this.generation, frames.drain())
+        this.adopt(ws, finished.open, false, this.generation, frames.drain(), via)
         return
       } catch (error) {
         rejected = error
@@ -912,51 +1076,63 @@ export class PeerSyncService {
   }
 
   private adopt(
-    ws: WebSocket,
+    ws: PeerSocket,
     open: OpenSession,
     localInitiated: boolean,
     generation = this.generation,
-    trailingFrames: readonly Uint8Array[] = []
+    trailingFrames: readonly Uint8Array[] = [],
+    via: 'direct' | 'relay' = 'direct'
   ): void {
-    if (!this.running || generation !== this.generation || ws.readyState !== WebSocket.OPEN) {
+    if (!this.running || generation !== this.generation || ws.readyState !== PEER_SOCKET_OPEN) {
       open.send.destroy()
       open.recv.destroy()
       terminateQuietly(ws)
       return
     }
     const link: Link = {
-      ws,
+      socket: ws,
       send: open.send,
       recv: open.recv,
       peerId: open.peerId,
       localInitiated,
-      sas: open.sas
+      sas: open.sas,
+      via
     }
     const existing = this.links.get(open.peerId)
-    if (existing && existing.ws !== ws) {
-      const keepOld = keepExistingSocket(
-        initiatedBySmaller(this.options.identity.peerId, open.peerId, existing.localInitiated),
-        initiatedBySmaller(this.options.identity.peerId, open.peerId, localInitiated)
-      )
-      if (keepOld) {
+    if (existing && existing.socket !== ws) {
+      if (existing.via === 'direct' && via === 'relay') {
         this.closeLink(link)
         return
       }
-      this.dropLink(open.peerId, existing.ws)
+      if (!(existing.via === 'relay' && via === 'direct')) {
+        const keepOld = keepExistingSocket(
+          initiatedBySmaller(this.options.identity.peerId, open.peerId, existing.localInitiated),
+          initiatedBySmaller(this.options.identity.peerId, open.peerId, localInitiated)
+        )
+        if (keepOld) {
+          this.closeLink(link)
+          return
+        }
+      }
+      this.dropLink(open.peerId, existing.socket)
     }
     this.links.set(open.peerId, link)
     this.files.setCaps(open.peerId, open.caps)
     this.rooms.resync(open.peerId)
+    this.maybeSendRelayHint(link)
     ws.on('message', (data, isBinary) => this.onMessage(link, data, isBinary))
     ws.on('close', () => {
-      if (this.links.get(open.peerId)?.ws === ws) this.links.delete(open.peerId)
+      if (this.links.get(open.peerId)?.socket === ws) {
+        this.links.delete(open.peerId)
+        this.scheduleRedial(open.peerId)
+      }
       this.publish()
     })
     for (const frame of trailingFrames) {
-      if (this.links.get(open.peerId) !== link || ws.readyState !== WebSocket.OPEN) break
+      if (this.links.get(open.peerId) !== link || ws.readyState !== PEER_SOCKET_OPEN) break
       this.onMessage(link, frame, true)
     }
-    if (this.links.get(open.peerId) !== link || ws.readyState !== WebSocket.OPEN) {
+    if (this.links.get(open.peerId) !== link || ws.readyState !== PEER_SOCKET_OPEN) {
       this.publish()
       return
     }
@@ -966,14 +1142,14 @@ export class PeerSyncService {
 
   private onMessage(link: Link, data: RawData | Uint8Array, isBinary: boolean): void {
     if (!isBinary) {
-      this.dropLink(link.peerId, link.ws)
+      this.dropLink(link.peerId, link.socket)
       return
     }
     let plain: Uint8Array
     try {
       plain = openFrame(link.recv, toBytes(data))
     } catch {
-      this.dropLink(link.peerId, link.ws)
+      this.dropLink(link.peerId, link.socket)
       return
     }
     let frame: PeerFrame
@@ -1016,12 +1192,16 @@ export class PeerSyncService {
       const current = this.store.getPeer(link.peerId)
       if (current && current.status !== 'revoked') this.store.revokePeer(link.peerId, this.now())
       this.forgetPeerQueue(link.peerId)
-      this.dropLink(link.peerId, link.ws)
+      this.dropLink(link.peerId, link.socket)
       this.rooms.onPeerRevoked(link.peerId)
       this.publish()
       return
     }
     if (frame.type === 'error') return
+    if (frame.type === 'relay.hint') {
+      this.acceptRelayHint(link.peerId, frame.url)
+      return
+    }
     if (frame.type === 'room.msg' || frame.type === 'room.roster' || frame.type === 'room.leave' || frame.type === 'bot.cert') {
       if (!this.dmOpen(link.peerId)) {
         this.sendAck(link, frame.id)
@@ -1064,7 +1244,7 @@ export class PeerSyncService {
 
   /** Ack only while the link is still open. A closed link leaves the sender to retry. */
   private sendAck(link: Link, id: string): void {
-    if (link.ws.readyState !== WebSocket.OPEN) return
+    if (link.socket.readyState !== PEER_SOCKET_OPEN) return
     try {
       this.writeFrame(link, { v: 1, type: 'ack', id })
       this.maybeRehandshake(link)
@@ -1093,7 +1273,7 @@ export class PeerSyncService {
 
   private pump(peerId: string): void {
     const link = this.links.get(peerId)
-    if (!link || link.ws.readyState !== WebSocket.OPEN) return
+    if (!link || link.socket.readyState !== PEER_SOCKET_OPEN) return
     const sentAccept = this.pushControl(peerId)
     if (link.send.needsRehandshake) {
       // A `pair.accept` that itself crosses the ceiling stays on this open socket.
@@ -1104,7 +1284,7 @@ export class PeerSyncService {
       return
     }
     if (!this.dmOpen(peerId)) return
-    const buffered = this.options.bufferedAmount?.() ?? link.ws.bufferedAmount
+    const buffered = this.options.bufferedAmount?.() ?? link.socket.bufferedAmount
     if (!outboxMaySend(buffered, OUTBOX_BUFFER_CAP)) {
       this.schedule(peerId)
       return
@@ -1182,8 +1362,8 @@ export class PeerSyncService {
   private pushControl(peerId: string): boolean {
     if (!this.pendingAccept.has(peerId)) return false
     const link = this.links.get(peerId)
-    if (!link || link.ws.readyState !== WebSocket.OPEN) return false
-    const buffered = this.options.bufferedAmount?.() ?? link.ws.bufferedAmount
+    if (!link || link.socket.readyState !== PEER_SOCKET_OPEN) return false
+    const buffered = this.options.bufferedAmount?.() ?? link.socket.bufferedAmount
     if (!outboxMaySend(buffered, OUTBOX_BUFFER_CAP)) return false
     this.writeFrame(link, { v: 1, type: 'pair.accept' })
     this.pendingAccept.delete(peerId)
@@ -1191,7 +1371,7 @@ export class PeerSyncService {
   }
 
   private writeFrame(link: Link, frame: PeerFrame): void {
-    sendBinary(link.ws, sealFrame(link.send, encodeFrame(frame)))
+    sendBinary(link.socket, sealFrame(link.send, encodeFrame(frame)))
   }
 
   private dmOpen(peerId: string): boolean {
@@ -1199,14 +1379,14 @@ export class PeerSyncService {
     return peer?.status === 'paired' && this.files.remoteAccepted(peerId)
   }
 
-  private dropLink(peerId: string, ws: WebSocket): void {
+  private dropLink(peerId: string, ws: PeerSocket): void {
     this.clearBackpressure(peerId)
     const link = this.links.get(peerId)
-    if (link && link.ws === ws) {
+    if (link && link.socket === ws) {
       this.links.delete(peerId)
       this.files.clearInflight(peerId)
       this.closeLink(link)
-    } else if (ws.readyState === WebSocket.OPEN) {
+    } else if (ws.readyState === PEER_SOCKET_OPEN) {
       ws.close()
     }
     this.publish()
@@ -1215,7 +1395,7 @@ export class PeerSyncService {
   private closeLink(link: Link): void {
     link.send.destroy()
     link.recv.destroy()
-    if (link.ws.readyState === WebSocket.OPEN) link.ws.close()
+    if (link.socket.readyState === PEER_SOCKET_OPEN) link.socket.close()
   }
 
   private dropInvite(): void {
@@ -1244,7 +1424,7 @@ export class PeerSyncService {
   private maybeRehandshake(link: Link): void {
     if (!link.send.needsRehandshake) return
     const peerId = link.peerId
-    this.dropLink(peerId, link.ws)
+    this.dropLink(peerId, link.socket)
     void this.dialPeer(peerId).then(() => this.flush(peerId)).catch(() => undefined)
   }
 
@@ -1254,7 +1434,7 @@ export class PeerSyncService {
     this.files.dropPeer(peerId)
   }
 
-  private holdHandshake(ws: WebSocket): () => void {
+  private holdHandshake(ws: PeerSocket): () => void {
     this.handshakes.add(ws)
     let released = false
     return () => {
@@ -1266,6 +1446,112 @@ export class PeerSyncService {
 
   private stillRunning(generation: number): boolean {
     return this.running && generation === this.generation
+  }
+
+  private relayReady(): boolean {
+    return this.relay?.ready === true
+  }
+
+  private requireRelay(): RelayClient {
+    if (!this.relay?.ready) throw new PeerSyncError('dial', 'Relay is not connected')
+    return this.relay
+  }
+
+  private async syncRelay(): Promise<void> {
+    await this.stopRelay()
+    const config = this.relayStore.get()
+    if (!this.running || !config.enabled || !config.url) {
+      this.relayStatus = 'off'
+      this.relayError = null
+      return
+    }
+    this.relayStatus = 'connecting'
+    this.relayError = null
+    const client = new RelayClient({
+      url: config.url,
+      identity: this.options.identity,
+      now: this.now,
+      allowLoopback: true,
+      resolveHost: this.options.resolveHost,
+      connectTimeoutMs: this.options.connectTimeoutMs,
+      onStatus: (status, error) => {
+        this.relayStatus = status
+        this.relayError = error
+        this.publish()
+        if (status === 'registered') this.redialRelayPeers()
+      },
+      onFrame: (from, payload) => this.onRelayFrame(from, payload)
+    })
+    this.relay = client
+    try {
+      await client.start()
+    } catch (error) {
+      this.relayStatus = 'error'
+      this.relayError = error instanceof Error ? error.message : 'Relay connection failed'
+    }
+  }
+
+  private async stopRelay(): Promise<void> {
+    const client = this.relay
+    this.relay = null
+    this.relayInbound.clear()
+    if (client) await client.stop()
+    this.relayStatus = 'off'
+    this.relayError = null
+  }
+
+  private scheduleRedial(peerId: string): void {
+    if (!this.running) return
+    const timer = setTimeout(() => {
+      this.timers.delete(timer)
+      if (!this.running || this.links.has(peerId)) return
+      const peer = this.store.getPeer(peerId)
+      if (!peer || peer.status === 'revoked') return
+      void this.dialPeer(peerId).then(() => this.flush(peerId)).catch(() => undefined)
+    }, 40)
+    this.timers.add(timer)
+  }
+
+  private redialRelayPeers(): void {
+    if (!this.running) return
+    for (const peer of this.store.listPeers()) {
+      if (peer.status === 'revoked' || this.links.has(peer.peerId)) continue
+      if (this.options.identity.peerId < peer.peerId) void this.dialPeer(peer.peerId).catch(() => undefined)
+    }
+  }
+
+  private onRelayFrame(from: string, payload: Uint8Array): void {
+    if (!this.running || !this.relay) return
+    const live = this.links.get(from)
+    if (live?.via === 'direct') return
+    if (live) return
+    if (this.relayInbound.has(from) || this.dialing.has(from)) return
+    const socket = this.relay.openPeerSocket(from)
+    this.relayInbound.set(from, socket)
+    const frames = new FrameQueue(socket)
+    socket.deliver(payload)
+    void this.handshake(socket, frames, 'relay').finally(() => {
+      if (this.relayInbound.get(from) === socket) this.relayInbound.delete(from)
+    })
+  }
+
+  private maybeSendRelayHint(link: Link): void {
+    const url = this.relayStore.get().url
+    if (!url || !this.relayStore.get().enabled) return
+    if (this.files.caps(link.peerId)?.includes('relay.v1') !== true) return
+    try {
+      this.writeFrame(link, { v: 1, type: 'relay.hint', url })
+    } catch {
+      /* the next reconnect can send the hint again */
+    }
+  }
+
+  private acceptRelayHint(peerId: string, url: string): void {
+    try {
+      this.peerRelayHints.set(peerId, normalizeRelayUrl(url).href)
+    } catch {
+      /* ignore a hint that fails URL hygiene */
+    }
   }
 
   private async closeListeners(): Promise<void> {
@@ -1284,7 +1570,7 @@ export class PeerSyncService {
   }
 }
 
-function terminateQuietly(ws: WebSocket): void {
+function terminateQuietly(ws: PeerSocket): void {
   ws.on('error', () => undefined)
   try {
     ws.terminate()
@@ -1293,7 +1579,7 @@ function terminateQuietly(ws: WebSocket): void {
   }
 }
 
-function sendBinary(ws: WebSocket, bytes: Uint8Array): void {
+function sendBinary(ws: PeerSocket, bytes: Uint8Array): void {
   ws.send(Buffer.from(bytes), { binary: true })
 }
 
@@ -1305,10 +1591,10 @@ export class FrameQueue {
     reject: (error: Error) => void
   }> = []
   private failure: Error | null = null
-  private readonly onMessage = (data: RawData, isBinary: boolean) => {
+  private readonly onMessage = (data: RawData | Uint8Array, isBinary: boolean) => {
     if (!isBinary) {
       this.fail(new PeerSyncError('handshake', 'binary frames only'))
-      this.ws.close(1003, 'binary frames only')
+      this.ws.close()
       return
     }
     this.push(toBytes(data))
@@ -1320,7 +1606,7 @@ export class FrameQueue {
     this.fail(error)
   }
 
-  constructor(private readonly ws: WebSocket) {
+  constructor(private readonly ws: PeerSocket) {
     ws.on('message', this.onMessage)
     ws.on('close', this.onClose)
     ws.on('error', this.onError)

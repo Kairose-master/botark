@@ -12,6 +12,9 @@ export function PeerSyncSettingsPanel() {
   const [qr, setQr] = useState('')
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
+  const [relayUrl, setRelayUrl] = useState('')
+  const [relayEnabled, setRelayEnabled] = useState(false)
+  const [relayBusy, setRelayBusy] = useState(false)
   useEffect(() => {
     let cancelled = false
     if (!state?.inviteToken) {
@@ -32,6 +35,10 @@ export function PeerSyncSettingsPanel() {
       cancelled = true
     }
   }, [state?.inviteToken])
+  useEffect(() => {
+    setRelayUrl(state?.relay.url ?? '')
+    setRelayEnabled(state?.relay.enabled === true)
+  }, [state?.relay.url, state?.relay.enabled])
   const sync = getBridge()?.peerSync
   const run = async (action: () => Promise<unknown>) => {
     setBusy(true)
@@ -43,6 +50,15 @@ export function PeerSyncSettingsPanel() {
     } finally {
       setBusy(false)
     }
+  }
+  const runRelay = (action: () => Promise<unknown>) => {
+    setRelayBusy(true)
+    setError(undefined)
+    void action().catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : String(err))
+    }).finally(() => {
+      setRelayBusy(false)
+    })
   }
   return (
     <section className="space-y-4">
@@ -85,6 +101,48 @@ export function PeerSyncSettingsPanel() {
           </li>
         ))}
       </ul>
+      <div className="space-y-3 rounded-xl border border-line px-3 py-3">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-[14px] font-semibold text-ink">{tr('Self-Hosted Relay (Optional)')}</h3>
+          <span className="rounded-full bg-hover px-2 py-0.5 text-[11px] text-ink-secondary">{relayStatusLabel(tr, state?.relay.status ?? 'off')}</span>
+        </div>
+        <p className="text-[12px] text-ink-secondary">
+          {tr('Use a self-hosted relay only when direct LAN or Tailscale dialing cannot reach the other desktop. The relay forwards ciphertext and never stores messages.')}
+        </p>
+        <label className="flex items-center gap-2 text-[13px] text-ink">
+          <input
+            type="checkbox"
+            checked={relayEnabled}
+            disabled={relayBusy || !sync || Boolean(state?.disabledReason)}
+            onChange={(event) => setRelayEnabled(event.target.checked)}
+          />
+          {tr('Enable relay')}
+        </label>
+        <input
+          className="w-full rounded-xl border border-line bg-transparent px-3 py-2 text-[13px] text-ink"
+          value={relayUrl}
+          disabled={relayBusy || !sync || Boolean(state?.disabledReason)}
+          placeholder="wss://relay.example:38472/peer-sync-relay/v1"
+          onChange={(event) => setRelayUrl(event.target.value)}
+        />
+        {state?.relay.error && <p className="text-[12px] text-status-error">{state.relay.error}</p>}
+        <div className="flex flex-wrap gap-2">
+          <Button
+            size="sm"
+            disabled={relayBusy || !sync || Boolean(state?.disabledReason)}
+            onClick={() => sync && runRelay(() => sync.setRelay(relayEnabled, relayUrl.trim() === '' ? null : relayUrl.trim()))}
+          >
+            {tr('Save')}
+          </Button>
+          <Button
+            size="sm"
+            disabled={relayBusy || !sync || Boolean(state?.disabledReason)}
+            onClick={() => sync && runRelay(() => sync.clearRelay())}
+          >
+            {tr('Clear')}
+          </Button>
+        </div>
+      </div>
       {error && <p className="text-[12px] text-status-error">{error}</p>}
     </section>
   )
@@ -94,4 +152,11 @@ function peerStatusLabel(tr: (text: string) => string, status: 'pending' | 'pair
   if (status === 'pending') return tr('Pending')
   if (status === 'paired') return tr('Paired')
   return tr('Revoked')
+}
+
+function relayStatusLabel(tr: (text: string) => string, status: 'off' | 'connecting' | 'registered' | 'error'): string {
+  if (status === 'connecting') return tr('Relay connecting')
+  if (status === 'registered') return tr('Relay connected')
+  if (status === 'error') return tr('Relay error')
+  return tr('Relay off')
 }

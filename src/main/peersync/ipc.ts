@@ -36,7 +36,8 @@ function idleState(): PeerSyncStateView {
     roomTranscripts: {},
     localBots: [],
     pendingBots: [],
-    botApprovals: []
+    botApprovals: [],
+    relay: { enabled: false, url: null, status: 'off', error: null }
   }
 }
 
@@ -258,6 +259,19 @@ export function registerPeerSyncIpc(): void {
     if (typeof roomId !== 'string') throw new TypeError('roomId must be a string')
     if (typeof certId !== 'string') throw new TypeError('certId must be a string')
     return (await openService()).revokeBotCert(roomId, certId)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.setRelay, async (event, enabled: unknown, url: unknown) => {
+    assertPeerSyncDesktopWindow(event)
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean')
+    if (url !== null && typeof url !== 'string') throw new TypeError('url must be a string or null')
+    if (typeof url === 'string' && url.length > 300) throw new TypeError('url is too long')
+    return (await openService()).setRelay(enabled, url)
+  })
+
+  ipcMain.handle(PEER_SYNC_CHANNELS.clearRelay, async (event) => {
+    assertPeerSyncDesktopWindow(event)
+    return (await openService()).clearRelay()
   })
 }
 

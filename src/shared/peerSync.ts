@@ -22,6 +22,8 @@ export const PEER_SYNC_CHANNELS = {
   denyBot: 'bothub:peer-sync:deny-bot',
   recallBot: 'bothub:peer-sync:recall-bot',
   revokeBotCert: 'bothub:peer-sync:revoke-bot-cert',
+  setRelay: 'bothub:peer-sync:set-relay',
+  clearRelay: 'bothub:peer-sync:clear-relay',
   stateChanged: 'bothub:peer-sync:state-changed',
   inbound: 'bothub:peer-sync:inbound'
 } as const
@@ -132,6 +134,12 @@ export interface PeerSyncStateView {
   localBots: readonly PeerLocalBotView[]
   pendingBots: readonly PeerPendingBotView[]
   botApprovals: readonly PeerBotApprovalView[]
+  relay: {
+    enabled: boolean
+    url: string | null
+    status: 'off' | 'connecting' | 'registered' | 'error'
+    error: string | null
+  }
 }
 
 export interface PeerInbound {
@@ -166,6 +174,8 @@ export interface PeerSyncBridge {
   denyBot(approvalId: string): Promise<PeerSyncStateView>
   recallBot(roomId: string, certId: string): Promise<PeerSyncStateView>
   revokeBotCert(roomId: string, certId: string): Promise<PeerSyncStateView>
+  setRelay(enabled: boolean, url: string | null): Promise<PeerSyncStateView>
+  clearRelay(): Promise<PeerSyncStateView>
   onStateChanged(listener: (state: PeerSyncStateView) => void): () => void
   onInbound(listener: (message: PeerInbound) => void): () => void
 }

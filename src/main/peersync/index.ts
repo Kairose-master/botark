@@ -42,6 +42,9 @@ export {
 export type { CreateInviteOptions, InviteReplayGuardOptions, PeerInvite } from './invite'
 
 export { PEER_STORE_FILE_NAME, PEER_STORE_MAX, PeerStore } from './peer-store'
+export { OpaqueRelay } from './relay/server'
+export { normalizeRelayUrl, resolveRelayUrl } from './relay/url'
+export { RELAY_CONFIG_FILE_NAME, RelayConfigStore } from './relay-config'
 export type {
   AddPeerInput,
   PairFromInviteOptions,

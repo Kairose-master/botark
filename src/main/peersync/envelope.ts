@@ -17,11 +17,11 @@ export interface Hello {
 }
 
 /** Capabilities this build can speak. Unknown names are ignored, never applied. */
-export const KNOWN_CAPS = ['dm.v1', 'room.v1', 'bot.v1'] as const
+export const KNOWN_CAPS = ['dm.v1', 'room.v1', 'bot.v1', 'relay.v1'] as const
 /** Shared by the wire decoder and roster validation. A longer list is rejected before it is sealed. */
 export const MAX_REVOKED_CERT_IDS = 1024
 
-export const LOCAL_HELLO: Hello = { caps: ['dm.v1', 'room.v1', 'bot.v1'], minVersion: 1, maxVersion: 1 }
+export const LOCAL_HELLO: Hello = { caps: ['dm.v1', 'room.v1', 'bot.v1', 'relay.v1'], minVersion: 1, maxVersion: 1 }
 
 const PEER_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/
 
@@ -65,6 +65,7 @@ export type PeerFrame =
   | { v: 1; type: 'pair.accept' }
   | { v: 1; type: 'pair.revoke' }
   | { v: 1; type: 'error'; message: string }
+  | { v: 1; type: 'relay.hint'; url: string }
   | {
     v: 1
     type: 'room.msg'
@@ -268,6 +269,7 @@ export function encodeFrame(frame: PeerFrame): Uint8Array {
       sig: frame.sig
     })
   }
+  if (frame.type === 'relay.hint') return encodeUtf8({ v: 1, type: 'relay.hint', url: frame.url })
   return encodeUtf8({ v: 1, type: frame.type })
 }
 
@@ -282,6 +284,7 @@ export function decodeFrame(bytes: Uint8Array): PeerFrame {
   if (type === 'pair.accept') return parseEmpty(raw, 'pair.accept', ['v', 'type'])
   if (type === 'pair.revoke') return parseEmpty(raw, 'pair.revoke', ['v', 'type'])
   if (type === 'error') return parseError(raw)
+  if (type === 'relay.hint') return parseRelayHint(raw)
   if (type === 'room.msg') return parseRoomMsg(raw)
   if (type === 'room.roster') return parseRoomRoster(raw)
   if (type === 'room.leave') return parseRoomLeave(raw)
@@ -345,6 +348,14 @@ function parseError(raw: Record<string, unknown>): PeerFrame {
     throw new PeerSyncError('handshake', 'Error frame is invalid')
   }
   return { v: 1, type: 'error', message: raw.message }
+}
+
+function parseRelayHint(raw: Record<string, unknown>): PeerFrame {
+  assertKeys(raw, ['v', 'type', 'url'])
+  if (typeof raw.url !== 'string' || raw.url.length === 0 || raw.url.length > 300 || hasLoneSurrogate(raw.url)) {
+    throw new PeerSyncError('handshake', 'Relay hint is invalid')
+  }
+  return { v: 1, type: 'relay.hint', url: raw.url }
 }
 
 function parseEmpty(raw: Record<string, unknown>, type: 'pair.accept' | 'pair.revoke', keys: string[]): PeerFrame {

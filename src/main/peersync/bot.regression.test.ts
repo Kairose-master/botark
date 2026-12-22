@@ -349,7 +349,7 @@ function network(names: string[]) {
       while (queue.length > 0) {
         const item = queue.shift()!
         if (net.drop(item.from, item.to)) continue
-        results.set(`${item.to}:${item.frame.type === 'pair.accept' || item.frame.type === 'pair.revoke' || item.frame.type === 'error' ? '' : item.frame.id}`,
+        results.set(`${item.to}:${item.frame.type === 'pair.accept' || item.frame.type === 'pair.revoke' || item.frame.type === 'error' || item.frame.type === 'relay.hint' ? '' : item.frame.id}`,
           hub(item.to).ingest(id(item.from), item.frame).disposition)
       }
     },
