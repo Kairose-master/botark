@@ -1,16 +1,22 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useMemo, useRef, useState, type DragEvent } from 'react'
-import { ChevronRight, MoreHorizontal, Pencil, Plus, Trash2 } from 'lucide-react'
-import { ArkProjectStackSvg } from '@/components/ui/ArkGlyphs'
+import { ChevronRight, MoreHorizontal, Pencil, Plus, Trash2, UsersRound } from 'lucide-react'
+import { ArkProjectStackSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { cn } from '@/lib/cn'
 import { useOverlayLock } from '@/lib/overlay'
 import { moveBetweenBotRows } from '@/lib/rowNavigation'
 import { getBotStatus, lastMessage } from '@/lib/selectors'
-import { isGroupChatBot } from '@/lib/sidebarSections'
 import { useBotStore } from '@/store/botStore'
 import { applyDropOutOfRoom, BOT_DRAG_MIME, isRoomMemberDrag, showRoomDndNotice } from '@/rooms/roomDnd'
+import { PeerRoomSidebarItem } from '@/rooms/PeerRoomSidebarItem'
+import { RoomSidebarItem } from '@/rooms/RoomSidebarList'
+import { useRooms } from '@/rooms/roomStore'
+import { NEW_ROOM_ID } from '@/rooms/roomExport'
+import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { usePeerSelection } from '@/services/peerSelection'
+import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import type { Bot, BotGroup } from '@/types'
 import { BotListItem } from './BotListItem'
 import { ConfigureSectionsDialog } from './ConfigureSectionsDialog'
@@ -150,6 +156,24 @@ const BotRow = memo(function BotRow({ bot, layout }: { bot: Bot; layout: 'collap
   )
 })
 
+function openNewGroupChat() {
+  const state = useBotStore.getState()
+  if (state.settingsOpen) state.setSettingsOpen(false)
+  state.selectBot(NEW_ROOM_ID)
+}
+
+function openNewPeerRoom() {
+  useBotStore.setState({
+    selectedBotId: null,
+    infoPanelOpen: false,
+    settingsOpen: false,
+    canvasOpen: false,
+    webSessionOpen: false,
+    webSessionTargetUrl: null
+  })
+  usePeerSelection.getState().setCreatingRoom(true)
+}
+
 export function BotList() {
   useDesktopLocale()
   const groups = useBotStore((s) => s.groups)
@@ -160,12 +184,23 @@ export function BotList() {
   const addGroup = useBotStore((s) => s.addGroup)
   const reorderBot = useBotStore((s) => s.reorderBot)
   const reorderGroup = useBotStore((s) => s.reorderGroup)
+  const localRooms = useRooms((s) => s.rooms)
+  const peerState = usePeerSyncState()
+  const peerRooms = peerState?.rooms ?? []
+  const peerPinned = usePeerRoomPrefs((s) => s.pinned)
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropAt, setDropAt] = useState<string | null>(null)
   const [groupDragId, setGroupDragId] = useState<string | null>(null)
   const [groupDrop, setGroupDrop] = useState<{ beforeId: string | null } | null>(null)
   const [memberOver, setMemberOver] = useState(false)
-  const pinnedBots = useMemo(() => bots.filter((b) => b.pinned && !isGroupChatBot(b)), [bots])
+  const pinnedBots = useMemo(() => bots.filter((b) => b.pinned), [bots])
+  const pinnedRooms = useMemo(() => localRooms.filter((room) => room.pinned === true), [localRooms])
+  const visiblePeerRooms = useMemo(() => peerRooms.filter((room) => !room.archived), [peerRooms])
+  const archivedPeerRooms = useMemo(() => peerRooms.filter((room) => room.archived), [peerRooms])
+  const pinnedPeerRooms = useMemo(
+    () => peerRooms.filter((room) => peerPinned[room.roomId] === true),
+    [peerRooms, peerPinned]
+  )
   const [configureOpen, setConfigureOpen] = useState(false)
 
   // `beforeId === null` means "drop at the end". Ignore no-op slots and
@@ -191,35 +226,105 @@ export function BotList() {
     setGroupDrop(null)
   }
 
-  // Always-on Grok-like section chrome — include empty sections so New section is visible.
-  const sections = useMemo(() => groups.map((group) => ({
-    group,
-    bots: bots.filter((b) => b.groupId === group.id && !b.pinned && !isGroupChatBot(b))
-  })), [bots, groups])
+  // Always-on Grok-like section chrome. Group chats and group rooms live in the
+  // first "Workspace" section with regular bots instead of separate bottom sections.
+  const sections = useMemo(
+    () =>
+      groups.map((group, index) => ({
+        group,
+        bots: bots.filter((b) => b.groupId === group.id && !b.pinned),
+        localRooms: index === 0 ? localRooms.filter((room) => room.pinned !== true) : [],
+        peerRooms: index === 0
+          ? visiblePeerRooms.filter((room) => peerPinned[room.roomId] !== true)
+          : [],
+        archivedPeerRooms: index === 0
+          ? archivedPeerRooms.filter((room) => peerPinned[room.roomId] !== true)
+          : []
+      })),
+    [bots, groups, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned]
+  )
+  const pinnedCount = pinnedBots.length + pinnedRooms.length + pinnedPeerRooms.length
 
   // Compact Rail Mode (Grok Bot `isCollapsed`)
   if (sidebarCollapsed) {
+    const hasUnpinned = sections.some(
+      (s) => s.bots.length + s.localRooms.length + s.peerRooms.length + s.archivedPeerRooms.length > 0
+    )
     return (
       <div className="flex min-h-0 w-full flex-1 flex-col items-center overflow-y-auto" onKeyDown={moveBetweenBotRows}>
         <div className="flex flex-col items-center gap-1.5 py-1">
           {pinnedBots.map((bot) => (
             <BotRow key={bot.id} bot={bot} layout="collapsed" />
           ))}
-          {pinnedBots.length > 0 && sections.some((s) => s.bots.length > 0) && (
+          {pinnedRooms.map((room) => (
+            <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
+          ))}
+          {pinnedPeerRooms.map((room) => (
+            <PeerRoomSidebarItem
+              key={`peer:${room.roomId}`}
+              room={room}
+              transcript={peerState?.roomTranscripts[room.roomId]}
+              layout="collapsed"
+            />
+          ))}
+          {pinnedCount > 0 && hasUnpinned && (
             <div className="my-1 h-px w-6 rounded-full bg-ink/10" aria-hidden />
           )}
           {sections
             .filter((s) => !collapsed[s.group.id])
-            .map((s, idx) => (
-              <div key={s.group.id} className="flex flex-col items-center gap-1">
-                {idx > 0 && s.bots.length > 0 && (
-                  <div className="my-0.5 h-px w-5 rounded-full bg-ink/10" aria-hidden />
-                )}
-                {s.bots.map((bot) => (
-                  <BotRow key={bot.id} bot={bot} layout="collapsed" />
-                ))}
-              </div>
-            ))}
+            .map((s, idx) => {
+              const total = s.bots.length + s.localRooms.length + s.peerRooms.length + s.archivedPeerRooms.length
+              if (total === 0) return null
+              return (
+                <div key={s.group.id} className="flex flex-col items-center gap-1">
+                  {idx > 0 && total > 0 && (
+                    <div className="my-0.5 h-px w-5 rounded-full bg-ink/10" aria-hidden />
+                  )}
+                  {s.bots.map((bot) => (
+                    <BotRow key={bot.id} bot={bot} layout="collapsed" />
+                  ))}
+                  {s.localRooms.map((room) => (
+                    <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
+                  ))}
+                  {s.peerRooms.map((room) => (
+                    <PeerRoomSidebarItem
+                      key={`peer:${room.roomId}`}
+                      room={room}
+                      transcript={peerState?.roomTranscripts[room.roomId]}
+                      layout="collapsed"
+                    />
+                  ))}
+                  {s.archivedPeerRooms.map((room) => (
+                    <PeerRoomSidebarItem
+                      key={`peer-archived:${room.roomId}`}
+                      room={room}
+                      transcript={peerState?.roomTranscripts[room.roomId]}
+                      layout="collapsed"
+                    />
+                  ))}
+                </div>
+              )
+            })}
+          <div className="mt-1 flex flex-col items-center gap-1 border-t border-ink/[0.06] pt-1.5">
+            <button
+              type="button"
+              title={t('New group chat')}
+              aria-label={t('New group chat')}
+              onClick={openNewGroupChat}
+              className="press-icon grid size-9 place-items-center rounded-full text-ink-secondary hover:bg-hover hover:text-ink"
+            >
+              <ArkRelayOrbSvg className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              title={t('New room')}
+              aria-label={t('New room')}
+              onClick={openNewPeerRoom}
+              className="press-icon grid size-9 place-items-center rounded-full text-ink-secondary hover:bg-hover hover:text-ink"
+            >
+              <UsersRound className="size-4" />
+            </button>
+          </div>
         </div>
       </div>
     )
@@ -253,16 +358,12 @@ export function BotList() {
       <div className="min-h-0 flex-1 overflow-y-auto" onKeyDown={moveBetweenBotRows}>
         <div className="flex min-h-full flex-col gap-2.5 px-0 pt-1.5">
           {/* Grok Bot Pinned Tiles Grid (`sand-pinned-grid`) */}
-          {pinnedBots.length > 0 && (
+          {pinnedCount > 0 && (
             <section aria-label={t('Pinned')} className="px-0.5 pb-1">
               <div
                 className={cn(
                   'grid gap-1.5',
-                  pinnedBots.length === 1
-                    ? 'grid-cols-2'
-                    : pinnedBots.length === 2
-                      ? 'grid-cols-2'
-                      : 'grid-cols-3'
+                  pinnedCount <= 2 ? 'grid-cols-2' : 'grid-cols-3'
                 )}
               >
                 {pinnedBots.map((bot) => (
@@ -278,15 +379,27 @@ export function BotList() {
                     <BotRow bot={bot} layout="pinned" />
                   </div>
                 ))}
+                {pinnedRooms.map((room) => (
+                  <RoomSidebarItem key={`room:${room.id}`} room={room} layout="pinned" />
+                ))}
+                {pinnedPeerRooms.map((room) => (
+                  <PeerRoomSidebarItem
+                    key={`peer:${room.roomId}`}
+                    room={room}
+                    transcript={peerState?.roomTranscripts[room.roomId]}
+                    layout="pinned"
+                  />
+                ))}
               </div>
             </section>
           )}
 
-          {sections.map(({ group, bots: groupBots }) => {
+          {sections.map(({ group, bots: groupBots, localRooms: groupRooms, peerRooms: groupPeerRooms, archivedPeerRooms: groupArchivedPeerRooms }) => {
             const isCollapsed = collapsed[group.id] === true
             const listId = `group-${group.id}`
             const isGroupDragging = groupDragId === group.id
             const showTopDrop = groupDragId !== null && !isGroupDragging && groupDrop?.beforeId === group.id
+            const itemCount = groupBots.length + groupRooms.length + groupPeerRooms.length + groupArchivedPeerRooms.length
             return (
               <section
                 key={group.id}
@@ -326,7 +439,7 @@ export function BotList() {
               >
                 <SectionHeader
                   group={group}
-                  botCount={groupBots.length}
+                  botCount={itemCount}
                   collapsed={isCollapsed}
                   onToggle={() => toggleGroup(group.id)}
                   onGroupDragStart={(e) => {
@@ -339,7 +452,7 @@ export function BotList() {
                     setGroupDrop(null)
                   }}
                 />
-                {!isCollapsed && (
+                {!isCollapsed && itemCount > 0 && (
                   <ul id={listId} className="mt-0.5 flex flex-col gap-0.5">
                     {groupBots.map((bot) => (
                       <li
@@ -377,6 +490,39 @@ export function BotList() {
                         <BotRow bot={bot} layout="expanded" />
                       </li>
                     ))}
+                    {groupRooms.map((room) => (
+                      <li key={`room:${room.id}`}>
+                        <RoomSidebarItem room={room} layout="expanded" />
+                      </li>
+                    ))}
+                    {groupPeerRooms.map((room) => (
+                      <li key={`peer:${room.roomId}`}>
+                        <PeerRoomSidebarItem
+                          room={room}
+                          transcript={peerState?.roomTranscripts[room.roomId]}
+                          layout="expanded"
+                        />
+                      </li>
+                    ))}
+                    {groupArchivedPeerRooms.length > 0 && (
+                      <>
+                        <li
+                          aria-hidden
+                          className="px-2 pt-1.5 pb-0.5 text-[11px] font-medium tracking-wide text-ink-muted uppercase"
+                        >
+                          {t('Archived')}
+                        </li>
+                        {groupArchivedPeerRooms.map((room) => (
+                          <li key={`peer-archived:${room.roomId}`}>
+                            <PeerRoomSidebarItem
+                              room={room}
+                              transcript={peerState?.roomTranscripts[room.roomId]}
+                              layout="expanded"
+                            />
+                          </li>
+                        ))}
+                      </>
+                    )}
                   </ul>
                 )}
               </section>
@@ -409,20 +555,40 @@ export function BotList() {
       </div>
 
       <div className="mt-auto flex shrink-0 items-center justify-between gap-1 border-t border-ink/[0.05] px-1 pt-1.5 pb-0.5">
-        <button
-          type="button"
-          onClick={() => addGroup()}
-          className="press inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12px] font-medium text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
-        >
-          <Plus className="size-3.5" aria-hidden />
-          {t('New section')}
-        </button>
+        <div className="flex min-w-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => addGroup()}
+            className="press inline-flex h-7 min-w-0 items-center gap-1.5 rounded-lg px-2 text-[12px] font-medium text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
+          >
+            <Plus className="size-3.5 shrink-0" aria-hidden />
+            <span className="truncate">{t('New section')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={openNewGroupChat}
+            title={t('New group chat')}
+            aria-label={t('New group chat')}
+            className="press-icon grid size-7 shrink-0 place-items-center rounded-lg text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
+          >
+            <ArkRelayOrbSvg className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={openNewPeerRoom}
+            title={t('New room')}
+            aria-label={t('New room')}
+            className="press-icon grid size-7 shrink-0 place-items-center rounded-lg text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
+          >
+            <UsersRound className="size-3.5" />
+          </button>
+        </div>
         <button
           type="button"
           onClick={() => setConfigureOpen(true)}
           title={t('Configure sections')}
           aria-label={t('Configure sections')}
-          className="press-icon grid size-7 place-items-center rounded-lg text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
+          className="press-icon grid size-7 shrink-0 place-items-center rounded-lg text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
         >
           <ArkProjectStackSvg className="size-3.5" />
         </button>

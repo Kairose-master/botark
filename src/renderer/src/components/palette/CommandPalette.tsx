@@ -16,6 +16,10 @@ import { shortcutLabel } from '@/lib/shortcuts'
 import { RoomAvatarCluster } from '@/rooms/RoomAvatarCluster'
 import { NEW_ROOM_ID } from '@/rooms/roomExport'
 import { useRooms } from '@/rooms/roomStore'
+import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
+import { buildWorkspaceNavigationItems } from '@/lib/workspaceNavigation'
+import { selectWorkspaceNavigationItem } from '@/lib/workspaceNavigationState'
 import { roomDisplayTitle } from '@/rooms/roomTitle'
 import { usePromptStore } from '@/store/promptStore'
 import { useBotStore } from '@/store/botStore'
@@ -84,6 +88,9 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
   const selectedBotId = useBotStore((s) => s.selectedBotId)
   const groups = useBotStore((s) => s.groups)
   const accounts = useBotStore((s) => s.accounts)
+  const peerState = usePeerSyncState()
+  const peerRooms = peerState?.rooms ?? []
+  const peerPinned = usePeerRoomPrefs((s) => s.pinned)
   const messages = useBotStore((s) => s.messages)
   const infoOpen = useBotStore((s) => s.infoPanelOpen)
   const webOpen = useBotStore((s) => s.webSessionOpen)
@@ -103,28 +110,100 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
       window.dispatchEvent(new Event('bothub:focus-composer'))
     }
 
-    const pinnedRows: Row[] = []
-    const roomRows: Row[] = []
-    for (const room of rooms) {
-      const pinned = room.pinned === true
-      const admin = Boolean(room.coordinatorId)
-      const names = room.members.map((member) => member.name)
-      const displayTitle = roomDisplayTitle(room)
-      const searchTerms = [
-        room.title,
-        displayTitle,
-        ...names,
+    const workspaceRows: Row[] = []
+    const navigation = buildWorkspaceNavigationItems({
+      groups,
+      bots,
+      localRooms: rooms,
+      peerRooms,
+      peerPinned
+    })
+    for (const item of navigation) {
+      if (item.kind === 'bot') {
+        const bot = bots.find((candidate) => candidate.id === item.id)
+        if (!bot) continue
+        if (!botMatches(bot, wanted, accounts, groups.find((g) => g.id === bot.groupId))) continue
+        workspaceRows.push({
+          key: `bot:${bot.id}`,
+          title: bot.name,
+          lead: <BotAvatar emoji={bot.emoji} seed={bot.id} avatar={bot.avatar} platformId={bot.platformId} size="xs" />,
+          run: openBot(bot.id)
+        })
+        continue
+      }
+      if (item.kind === 'localRoom') {
+        const room = rooms.find((candidate) => candidate.id === item.id)
+        if (!room) continue
+        const pinned = room.pinned === true
+        const admin = Boolean(room.coordinatorId)
+        const names = room.members.map((member) => member.name)
+        const displayTitle = roomDisplayTitle(room)
+        const searchTerms = [
+          room.title,
+          displayTitle,
+          ...names,
+          ...(pinned ? ['pinned', t('Pinned')] : []),
+          ...(admin ? ['admin', t('Admin')] : [])
+        ]
+        if (wanted && !searchTerms.some((term) => term.toLowerCase().includes(wanted))) continue
+        const memberCount = plural(t, names.length, '{n} agent', '{n} agents')
+        workspaceRows.push({
+          key: `room:${room.id}`,
+          title: displayTitle,
+          subtitle: [memberCount, ...names].join(' · '),
+          lead: <RoomAvatarCluster members={room.members.slice(0, 2)} size="xs" />,
+          badges: (pinned || admin) && (
+            <span className="flex shrink-0 items-center gap-1.5 text-[11px] font-medium">
+              {pinned && (
+                <span title={t('Pinned')} className="grid size-6 place-items-center rounded-full bg-hover text-ink-secondary">
+                  <Pin className="size-3" aria-hidden />
+                  <span className="sr-only">{t('Pinned')}</span>
+                </span>
+              )}
+              {admin && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-accent-50 px-2 py-0.5 text-accent-600">
+                  <ShieldCheck className="size-3" aria-hidden />
+                  {t('Admin')}
+                </span>
+              )}
+            </span>
+          ),
+          run: () => selectBot(room.id)
+        })
+        continue
+      }
+      const room = peerRooms.find((candidate) => candidate.roomId === item.id)
+      if (!room) continue
+      const pinned = peerPinned[room.roomId] === true
+      const names = room.members.map((member) => member.label || member.peerId.slice(0, 8))
+      const statusTerms = [
         ...(pinned ? ['pinned', t('Pinned')] : []),
-        ...(admin ? ['admin', t('Admin')] : [])
+        ...(room.muted ? ['muted', t('Muted')] : []),
+        ...(room.archived ? ['archived', t('Archived')] : []),
+        ...(room.conflict ? [t('Roster conflict')] : [])
       ]
+      const searchTerms = [room.title, ...names, ...statusTerms]
       if (wanted && !searchTerms.some((term) => term.toLowerCase().includes(wanted))) continue
       const memberCount = plural(t, names.length, '{n} agent', '{n} agents')
-      const row: Row = {
-        key: `room:${room.id}`,
-        title: displayTitle,
+      const pseudoMembers = room.members.map((member) => ({
+        botId: `peer:${member.peerId}`,
+        accountId: '',
+        platform: 'hermes' as const,
+        name: member.label || member.peerId.slice(0, 8),
+        cursor: 0
+      }))
+      workspaceRows.push({
+        key: `peer-room:${room.roomId}`,
+        title: room.title,
         subtitle: [memberCount, ...names].join(' · '),
-        lead: <RoomAvatarCluster members={room.members.slice(0, 2)} size="xs" />,
-        badges: (pinned || admin) && (
+        lead: (
+          <RoomAvatarCluster
+            members={pseudoMembers.slice(0, 2)}
+            size="xs"
+            seed={`peer-room:${room.roomId}`}
+          />
+        ),
+        badges: (pinned || room.archived || room.muted) && (
           <span className="flex shrink-0 items-center gap-1.5 text-[11px] font-medium">
             {pinned && (
               <span title={t('Pinned')} className="grid size-6 place-items-center rounded-full bg-hover text-ink-secondary">
@@ -132,31 +211,22 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
                 <span className="sr-only">{t('Pinned')}</span>
               </span>
             )}
-            {admin && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-accent-50 px-2 py-0.5 text-accent-600">
-                <ShieldCheck className="size-3" aria-hidden />
-                {t('Admin')}
+            {room.archived && (
+              <span className="inline-flex items-center rounded-full bg-hover px-2 py-0.5 text-ink-secondary">
+                {t('Archived')}
+              </span>
+            )}
+            {room.muted && (
+              <span className="inline-flex items-center rounded-full bg-hover px-2 py-0.5 text-ink-secondary">
+                {t('Muted')}
               </span>
             )}
           </span>
         ),
-        run: () => selectBot(room.id)
-      }
-      const items = pinned ? pinnedRows : roomRows
-      items.push(row)
+        run: () => selectWorkspaceNavigationItem(item)
+      })
     }
-    if (pinnedRows.length) out.push([t('Pinned rooms'), pinnedRows])
-
-    const botRows: Row[] = bots
-      .filter((bot) => botMatches(bot, wanted, accounts, groups.find((g) => g.id === bot.groupId)))
-      .map((bot) => ({
-        key: `bot:${bot.id}`,
-        title: bot.name,
-        lead: <BotAvatar emoji={bot.emoji} seed={bot.id} avatar={bot.avatar} platformId={bot.platformId} size="xs" />,
-        run: openBot(bot.id)
-      }))
-    if (botRows.length) out.push([t('Bots'), botRows])
-    if (roomRows.length) out.push([t('Collaboration rooms'), roomRows])
+    if (workspaceRows.length) out.push([t('Workspace'), workspaceRows])
 
     if (wanted.length >= 2) {
       const hits: Row[] = []
@@ -290,7 +360,7 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
     ].filter((row) => !wanted || row.title.toLowerCase().includes(wanted))
     if (commands.length) out.push([t('Commands'), commands])
     return out
-  }, [t, bots, rooms, selectedBotId, groups, accounts, messages, wanted, infoOpen, webOpen, selectBot, setAddBotOpen, setOnboardingOpen, toggleInfoPanel, toggleWebSession])
+  }, [t, bots, rooms, peerRooms, peerPinned, selectedBotId, groups, accounts, messages, wanted, infoOpen, webOpen, selectBot, setAddBotOpen, setOnboardingOpen, toggleInfoPanel, toggleWebSession])
 
   const rows = sections.flatMap(([, items]) => items)
   const lastIndex = Math.max(rows.length - 1, 0)

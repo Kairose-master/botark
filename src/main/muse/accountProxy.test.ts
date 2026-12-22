@@ -104,11 +104,25 @@ describe('account proxy fails closed', () => {
   })
 
   it('applies every stored account at startup without throwing', async () => {
+    writeFileSync(join(dir, 'muse-account-proxy.json'), JSON.stringify({ acc_startup: { enc: 'AAAA' } }))
     const log = vi.fn()
     await applyAllStoredProxies(log)
     expect(setProxy.mock.calls.length).toBeGreaterThanOrEqual(1)
     for (const [cfg] of setProxy.mock.calls) expect(cfg).toMatchObject({ proxyRules: 'http://127.0.0.1:9' })
     expect(log).toHaveBeenCalledOnce()
+  })
+
+  it('restores the real proxy when applyAllStoredProxies runs after a partition already applied it', async () => {
+    const accountId = 'startup-resync'
+    await saveProxyConfig(accountId, { mode: 'http', host: '127.0.0.1', port: 7890 })
+    setProxy.mockClear()
+
+    await applyAllStoredProxies()
+
+    expect(setProxy).toHaveBeenLastCalledWith({
+      proxyRules: 'http://127.0.0.1:7890',
+      proxyBypassRules: '<local>'
+    })
   })
 })
 

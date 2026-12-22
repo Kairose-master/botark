@@ -309,36 +309,32 @@ describe('PeerList active row', () => {
     expect(classes(container).some((value) => value.includes('bg-active'))).toBe(true)
   })
 
-  it('keeps the section fixed and its lists height-bounded so sibling sidebar sections cannot overlap it', async () => {
+  it('keeps its section fixed and peer list height-bounded so sibling sidebar sections cannot overlap it', async () => {
     peerState = { ...basePeerState, rooms: [defaultGroupRoom] }
     await render()
     const found = classes(container)
     expect(found.some((value) => value.split(' ').includes('shrink-0'))).toBe(true)
-    expect(found.filter((value) => value.split(' ').includes('max-h-48'))).toHaveLength(2)
-    expect(found.filter((value) => value.split(' ').includes('overflow-y-auto'))).toHaveLength(2)
+    expect(found.filter((value) => value.split(' ').includes('max-h-48'))).toHaveLength(1)
+    expect(found.filter((value) => value.split(' ').includes('overflow-y-auto'))).toHaveLength(1)
   })
 
-  it('shows the group rooms empty state once when there are no rooms', async () => {
-    peerState = { ...basePeerState, rooms: [] }
-    await render()
-    const text = textContent(container)
-    expect(text.split('No group rooms yet')).toHaveLength(2)
-    expect(text).not.toContain(defaultGroupRoom.title)
-  })
-
-  it('shows the default group room instead of the empty state', async () => {
+  it('no longer renders a separate Group rooms section; rooms live in the workspace list', async () => {
     peerState = { ...basePeerState, rooms: [defaultGroupRoom] }
     await render()
     const text = textContent(container)
+    expect(text).toContain('Peers')
+    expect(text).toContain('Ada')
+    expect(text).not.toContain('Group rooms')
     expect(text).not.toContain('No group rooms yet')
-    expect(text.split(defaultGroupRoom.title)).toHaveLength(2)
+    expect(text).not.toContain(defaultGroupRoom.title)
   })
 
-  it('does not show the empty state when every room is archived', async () => {
-    peerState = { ...basePeerState, rooms: [{ ...defaultGroupRoom, archived: true }] }
-    await render()
+  it('compact rail renders peers and pairing only', async () => {
+    peerState = { ...basePeerState, rooms: [defaultGroupRoom] }
+    await render(true)
     const text = textContent(container)
-    expect(text).not.toContain('No group rooms yet')
-    expect(text).toContain(defaultGroupRoom.title)
+    expect(text).toContain('A')
+    expect(text).toContain('+')
+    expect(text).not.toContain(defaultGroupRoom.title)
   })
 })

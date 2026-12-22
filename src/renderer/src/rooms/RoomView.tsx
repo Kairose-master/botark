@@ -28,6 +28,7 @@ import {
 import { TranscriptSearchBar, TranscriptSearchButton } from '@/components/chat/TranscriptSearchBar'
 import { RoomOutboxPanel } from '@/components/outbox/OutboxPanel'
 import { revealTranscriptRow } from '@/lib/transcriptFocus'
+import { resizeComposerTextarea } from '@/lib/composerAutosize'
 import { focusRoomMessage, ROOM_FOCUS_EVENT, takeRoomMessageFocus } from './roomFocus'
 import { MarkdownText } from '@/components/chat/MarkdownText'
 import { MediaPreview } from '@/components/chat/MediaPreview'
@@ -80,6 +81,7 @@ import { exportRoomJsonFile, exportRoomMarkdownFile, NEW_ROOM_ID } from './roomE
 import {
   addRoom,
   continueRoom,
+  markRoomReadIfViewing,
   retryRoomBrief,
   roomSlackDestination,
   stopRoom,
@@ -89,7 +91,7 @@ import {
 } from './roomStore'
 import { WorkspaceTools } from './WorkspaceTools'
 
-export { NEW_ROOM_ID, PinnedRoomsList, RoomList } from './RoomSidebarList'
+export { NEW_ROOM_ID } from './roomExport'
 
 const ROOM_SCENARIOS = [
   {
@@ -787,9 +789,7 @@ export function RoomView({ id }: { id: string }) {
   const resize = useCallback(() => {
     const el = textareaRef.current
     if (!el) return
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, MAX_COMPOSER_HEIGHT)}px`
-    setMultiline(el.scrollHeight > 40)
+    setMultiline(resizeComposerTextarea(el, MAX_COMPOSER_HEIGHT))
   }, [])
 
   useLayoutEffect(() => {
@@ -811,6 +811,17 @@ export function RoomView({ id }: { id: string }) {
     window.addEventListener(ROOM_FOCUS_EVENT, receiveFocus)
     return () => window.removeEventListener(ROOM_FOCUS_EVENT, receiveFocus)
   }, [id])
+
+  useEffect(() => {
+    const markVisible = () => markRoomReadIfViewing(id)
+    markVisible()
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', markVisible)
+    if (typeof window !== 'undefined') window.addEventListener('focus', markVisible)
+    return () => {
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', markVisible)
+      if (typeof window !== 'undefined') window.removeEventListener('focus', markVisible)
+    }
+  }, [id, room?.messages.length])
 
   useEffect(() => {
     const frame = requestAnimationFrame(() => {
@@ -921,6 +932,11 @@ export function RoomView({ id }: { id: string }) {
   const hermesAccount = room.members.find((m) => m.platform === 'hermes')?.accountId
   const slackDestination = roomSlackDestination(room)
   const slackLabel = (slackDestination?.channel ?? room.slackChannel ?? audience?.replace(/^Slack\s+/, ''))?.trim()
+  const roomStatusLine = speaker
+    ? `@${speaker} ${desktopCopy("正在回复…", "Replying…")}`
+    : room.finalId
+      ? desktopCopy("已定稿", "Finalized")
+      : desktopCopy("{0} 位成员", "{0} Members", [room.members.length])
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
@@ -944,12 +960,14 @@ export function RoomView({ id }: { id: string }) {
           ) : null}
         </div>
 
-        {/* Center Grok Floating Capsule (Clean Title Only) */}
+        {/* Center Grok Floating Capsule */}
         <button
           type="button"
           data-capsule
+          data-room-header-capsule
           onClick={toggleInfoPanel}
           aria-expanded={infoOpen}
+          aria-label={`${roomDisplayTitle(room)} · ${roomStatusLine}`}
           title={`${roomDisplayTitle(room)} · ${room.members.map((m) => m.name).join(' · ')}`}
           className={cn(
             'no-drag group press flex h-10 max-w-[min(420px,50%)] min-w-0 items-center gap-2 rounded-full pr-3.5 pl-2',
@@ -961,16 +979,32 @@ export function RoomView({ id }: { id: string }) {
             speakingName={speaker}
             size="xs"
             ringClassName="ring-main"
+            seed={room.id}
+            avatar={room.avatar}
+            avatarShape={room.avatarShape}
+            avatarColor={room.avatarColor}
           />
-          <h1 className="min-w-0 truncate text-[14px] leading-[18px] font-medium text-ink">
-            {roomDisplayTitle(room)}
-          </h1>
+          <span className="flex min-w-0 flex-col items-start">
+            <h1 className="max-w-full min-w-0 truncate text-[14px] leading-[18px] font-medium text-ink">
+              {roomDisplayTitle(room)}
+            </h1>
+            <span
+              className={cn(
+                '-mt-0.5 max-w-full truncate text-[10.5px] leading-[13px]',
+                speaker ? 'shimmer-text font-medium text-ink-secondary' : 'text-ink-muted'
+              )}
+              data-capsule-status
+            >
+              {roomStatusLine}
+            </span>
+          </span>
           <ChevronRight
             aria-hidden
             className={cn(
               '-ml-2 size-4 w-0 shrink-0 -translate-x-1.5 text-ink-muted opacity-0 blur-[3px]',
               'transition-[width,margin,opacity,filter,translate] duration-[290ms] ease-spring-tap',
-              'group-hover:ml-0 group-hover:w-4 group-hover:translate-x-0 group-hover:opacity-100 group-hover:blur-none'
+              'group-hover:ml-0 group-hover:w-4 group-hover:translate-x-0 group-hover:opacity-100 group-hover:blur-none',
+              'group-focus-visible:ml-0 group-focus-visible:w-4 group-focus-visible:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:blur-none'
             )}
           />
         </button>
@@ -984,6 +1018,9 @@ export function RoomView({ id }: { id: string }) {
             onClick={() => toggleRoomWatch(room)}
           >
             {roomWatched ? <BellRing aria-hidden /> : <Bell aria-hidden />}
+          </IconButton>
+          <IconButton label={desktopCopy("新建群聊", "New group chat")} onClick={() => selectBot(NEW_ROOM_ID)}>
+            <ArkComposeNewSvg />
           </IconButton>
           <TranscriptSearchButton />
           {room.messages.length > 0 && (
@@ -1003,9 +1040,6 @@ export function RoomView({ id }: { id: string }) {
             onClick={() => togglePinRoom(room.id)}
           >
             {room.pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />}
-          </IconButton>
-          <IconButton label={desktopCopy("新建群聊", "New group chat")} onClick={() => selectBot(NEW_ROOM_ID)}>
-            <ArkComposeNewSvg />
           </IconButton>
           <IconButton
             label={infoOpen ? desktopCopy("收起详情", "Collapse Details") : desktopCopy("打开详情", "Open Details")}
@@ -1054,7 +1088,15 @@ export function RoomView({ id }: { id: string }) {
       {visibleMessages.length === 0 && !speaker ? (
         <div className="flex min-h-0 flex-1 animate-veil-in flex-col items-center justify-center gap-5 px-8 pb-6 text-center">
           <div className="flex flex-col items-center gap-3">
-            <RoomAvatarCluster members={room.members} size="lg" ringClassName="ring-main" />
+            <RoomAvatarCluster
+              members={room.members}
+              size="lg"
+              ringClassName="ring-main"
+              seed={room.id}
+              avatar={room.avatar}
+              avatarShape={room.avatarShape}
+              avatarColor={room.avatarColor}
+            />
             <h2 className="text-[17px] leading-6 font-medium tracking-tight text-ink">
               {roomDisplayTitle(room)}
             </h2>

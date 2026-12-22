@@ -9,6 +9,7 @@ import { getBridge } from '@/lib/bridge'
 import { t } from '@/lib/i18n'
 import { stripFinalPrefix } from '@/rooms/model'
 import { useRooms } from '@/rooms/roomStore'
+import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import { usePeerSelection } from '@/services/peerSelection'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { useBotStore } from '@/store/botStore'
@@ -250,7 +251,9 @@ function openPeerSyncRoom(roomId: string): void {
     selectedBotId: null,
     infoPanelOpen: false,
     settingsOpen: false,
-    canvasOpen: false
+    canvasOpen: false,
+    webSessionOpen: false,
+    webSessionTargetUrl: null
   })
   usePeerSelection.getState().selectRoom(roomId)
 }
@@ -302,23 +305,40 @@ export function startDesktopNotifications(): () => void {
   })
   void pullInternalDecisions(() => active)
 
-  const unsubscribeRooms = useRooms.subscribe((state, prevState) => {
-    if (active) notifyRoomChanges(state, prevState)
-  })
-  const unsubscribeClick = bridge.onClick((payload) => routeNotificationClick(payload))
-
   let lastBadge = -1
   let badgeEnabled = true
   let lastKnownEnabled: boolean | undefined
+  const peerRoomUnreadCount = (): number => {
+    const state = usePeerSyncState.getState().state
+    if (!state) return 0
+    const lastRead = usePeerRoomPrefs.getState().lastRead
+    let total = 0
+    for (const room of state.rooms) {
+      const read = lastRead[room.roomId] ?? 0
+      const transcript = state.roomTranscripts[room.roomId] ?? []
+      total += transcript.filter((message) => message.direction === 'in' && message.at > read).length
+    }
+    return total
+  }
   const syncBadge = () => {
     if (!active) return
     const count = badgeEnabled
-      ? useBotStore.getState().bots.reduce((sum, bot) => sum + (bot.unread ?? 0), 0)
+      ? useBotStore.getState().bots.reduce((sum, bot) => sum + (bot.unread ?? 0), 0) +
+        useRooms.getState().rooms.reduce((sum, room) => sum + (room.unread ?? 0), 0) +
+        peerRoomUnreadCount()
       : 0
     if (count === lastBadge) return
     lastBadge = count
     void bridge.request({ op: 'setBadgeCount', count }).catch(() => undefined)
   }
+  const unsubscribeRooms = useRooms.subscribe((state, prevState) => {
+    if (!active) return
+    notifyRoomChanges(state, prevState)
+    syncBadge()
+  })
+  const unsubscribePeerRoomPrefs = usePeerRoomPrefs.subscribe(syncBadge)
+  const unsubscribePeerState = usePeerSyncState.subscribe(syncBadge)
+  const unsubscribeClick = bridge.onClick((payload) => routeNotificationClick(payload))
   syncBadge()
   const unsubscribeBots = useBotStore.subscribe(syncBadge)
   const unsubscribeState = bridge.onStateChanged?.((state) => {
@@ -335,6 +355,8 @@ export function startDesktopNotifications(): () => void {
     unsubDispatch?.()
     unsubCredential?.()
     unsubscribeRooms()
+    unsubscribePeerRoomPrefs()
+    unsubscribePeerState()
     unsubscribeBots()
     unsubscribeState?.()
     unsubscribeClick()

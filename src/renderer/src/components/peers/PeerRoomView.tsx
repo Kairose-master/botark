@@ -1,14 +1,27 @@
-import { useEffect, useState } from 'react'
-import type { PeerIsolatedBotCatalog, PeerRoomView as PeerRoom } from '@shared/peerSync'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { Archive, ArchiveRestore, ArrowUp, ChevronRight, Volume2, VolumeX } from 'lucide-react'
+import type { PeerRoomView as PeerRoom } from '@shared/peerSync'
+import { PaneHeader } from '@/components/layout/PaneHeader'
+import { ArkDrawerToggleSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
+import { IconButton } from '@/components/ui/IconButton'
 import { getBridge } from '@/lib/bridge'
+import { cn } from '@/lib/cn'
+import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { useT } from '@/lib/i18n'
+import { shortcutLabel } from '@/lib/shortcuts'
+import { resizeComposerTextarea } from '@/lib/composerAutosize'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { usePeerSelection } from '@/services/peerSelection'
+import { usePeerRoomPrefs } from './peerRoomPrefs'
+import { markPeerRoomReadIfViewing } from './peerRoomRead'
+import { useBotStore } from '@/store/botStore'
+import { RoomAvatarCluster } from '@/rooms/RoomAvatarCluster'
 
 /** Human PeerSync room. Remote text stays in this view and never enters a collaboration room. */
 export function PeerRoomView({ roomId }: { roomId?: string }) {
   const tr = useT()
+  useDesktopLocale()
   const state = usePeerSyncState()
   const selectRoom = usePeerSelection((s) => s.selectRoom)
   const room = roomId ? state?.rooms.find((item) => item.roomId === roomId) : undefined
@@ -16,7 +29,7 @@ export function PeerRoomView({ roomId }: { roomId?: string }) {
   if (!room) {
     return <div className="grid h-full place-items-center text-[13px] text-ink-muted">{tr('This room is no longer available')}</div>
   }
-  return <RoomConversation room={room} />
+  return <RoomConversation key={room.roomId} room={room} />
 }
 
 function CreateRoom({ onCreated }: { onCreated: (roomId: string) => void }) {
@@ -25,217 +38,311 @@ function CreateRoom({ onCreated }: { onCreated: (roomId: string) => void }) {
   const [error, setError] = useState<string>()
   const sync = getBridge()?.peerSync
   return (
-    <form
-      className="mx-auto flex h-full w-full max-w-md flex-col justify-center gap-3 px-6"
-      onSubmit={(event) => {
-        event.preventDefault()
-        if (!sync || title.trim() === '') return
-        void sync.createRoom(title.trim()).then((created) => {
-          onCreated(created.roomId)
-        }).catch((err: unknown) => {
-          setError(err instanceof Error ? err.message : String(err))
-        })
-      }}
-    >
-      <h1 className="text-[18px] font-semibold text-ink">{tr('New room')}</h1>
-      <p className="text-[13px] text-ink-secondary">{tr('Human messages only')}</p>
-      <input
-        value={title}
-        onChange={(event) => setTitle(event.target.value)}
-        placeholder={tr('Room title')}
-        maxLength={80}
-        className="h-10 rounded-full border border-line bg-surface px-4 text-[14px] text-ink"
-      />
-      <Button type="submit" variant="primary" disabled={title.trim() === ''}>{tr('Create room')}</Button>
-      {error && <p className="text-[12px] text-status-error">{error}</p>}
-    </form>
+    <div className="flex h-full min-h-0 flex-col">
+      <PaneHeader>
+        <span />
+      </PaneHeader>
+      <div className="flex min-h-0 flex-1 overflow-y-auto px-6 pb-8">
+        <form
+          className="m-auto flex w-full max-w-[560px] animate-veil-in flex-col gap-5"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (!sync || title.trim() === '') return
+            void sync.createRoom(title.trim()).then((created) => {
+              onCreated(created.roomId)
+            }).catch((err: unknown) => {
+              setError(err instanceof Error ? err.message : String(err))
+            })
+          }}
+        >
+          <div className="flex flex-col items-center gap-3 pt-1 text-center">
+            <span className="grid size-12 place-items-center rounded-2xl bg-hover text-ink-muted">
+              <ArkRelayOrbSvg className="size-6" />
+            </span>
+            <div>
+              <h1 className="text-[18px] leading-6 font-semibold tracking-tight text-ink">{tr('New room')}</h1>
+              <p className="mt-1 text-[13px] text-ink-muted">{tr('Human messages only')}</p>
+            </div>
+          </div>
+          <div className="flex flex-col gap-2">
+            <label className="px-0.5 text-[12px] text-ink-muted" htmlFor="peer-room-title">
+              {tr('Room title')}
+            </label>
+            <input
+              id="peer-room-title"
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              placeholder={tr('Room title')}
+              maxLength={80}
+              autoFocus
+              className="h-10 rounded-xl border border-line bg-surface px-3.5 text-[14px] text-ink shadow-soft outline-none placeholder:text-ink-muted focus:border-accent-300 focus:ring-3 focus:ring-accent-100"
+            />
+          </div>
+          <div className="flex justify-center pt-1">
+            <Button type="submit" variant="primary" size="lg" disabled={!sync || title.trim() === ''} className="min-w-44">
+              {tr('Create room')}
+            </Button>
+          </div>
+          {error && <p role="alert" className="text-center text-[12.5px] text-status-error">{error}</p>}
+        </form>
+      </div>
+    </div>
   )
 }
 
 function RoomConversation({ room }: { room: PeerRoom }) {
   const tr = useT()
+  useDesktopLocale()
   const state = usePeerSyncState()
   const messages = state?.roomTranscripts[room.roomId] ?? []
   const [body, setBody] = useState('')
   const [error, setError] = useState<string>()
   const sync = getBridge()?.peerSync
+  const infoOpen = useBotStore((s) => s.infoPanelOpen)
+  const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
+  const appearance = usePeerRoomPrefs((s) => s.appearance[room.roomId])
   const open = !room.left && !room.adminRevoked && !room.conflict
   const names = new Map(room.members.map((member) => [member.peerId, member.label || member.peerId.slice(0, 8)]))
+  const lastAt = messages.at(-1)?.at
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const MAX_COMPOSER_HEIGHT = 200
+
+  const resize = useCallback(() => {
+    resizeComposerTextarea(textareaRef.current, MAX_COMPOSER_HEIGHT)
+  }, [])
+
+  useLayoutEffect(() => {
+    resize()
+  }, [body, resize])
+
+  useEffect(() => {
+    const markVisible = () => markPeerRoomReadIfViewing(room.roomId, lastAt ?? Date.now())
+    markVisible()
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', markVisible)
+    if (typeof window !== 'undefined') window.addEventListener('focus', markVisible)
+    return () => {
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', markVisible)
+      if (typeof window !== 'undefined') window.removeEventListener('focus', markVisible)
+    }
+  }, [room.roomId, messages.length, lastAt])
+
+  const pseudoMembers = useMemo(
+    () =>
+      room.members.map((member) => ({
+        botId: `peer:${member.peerId}`,
+        accountId: '',
+        platform: 'hermes' as const,
+        name: member.label || member.peerId.slice(0, 8),
+        cursor: 0
+      })),
+    [room.members]
+  )
+  const statusLine = room.conflict
+    ? tr('Roster conflict')
+    : room.left
+      ? tr('You left this room')
+      : room.adminRevoked
+        ? tr('The room admin was revoked')
+        : room.archived
+          ? tr('Archived')
+          : room.muted
+            ? tr('Muted')
+            : tr(room.bots.length > 0 ? 'Human messages and bots' : 'Human messages only')
+
+  const submit = () => {
+    if (!sync || !open || body.trim() === '') return
+    void sync.sendRoom(room.roomId, body.trim()).then(() => {
+      setBody('')
+      setError(undefined)
+    }).catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : String(err))
+    })
+  }
+
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
+    event.preventDefault()
+    submit()
+  }
+
   return (
-    <div className="flex h-full min-h-0 flex-col bg-main">
-      <header className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3">
-        <div className="min-w-0">
-          <h1 className="truncate text-[15px] font-semibold text-ink">{room.title}</h1>
-          <p className="text-[12px] text-ink-secondary">
-            {tr(room.bots.length > 0 ? 'Human messages and bots' : 'Human messages only')}
-            {room.muted ? ` · ${tr('Muted')}` : ''}
-            {room.archived ? ` · ${tr('Archived')}` : ''}
-          </p>
-          {room.bots.length > 0 && (
-            <div className="mt-1 flex flex-wrap gap-1">
-              {room.bots.map((bot) => (
-                <span key={bot.certId} className="rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] text-ink-secondary">
-                  {bot.displayName}
-                </span>
-              ))}
-            </div>
+    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+      <PaneHeader className="gap-3 pr-3">
+        <div className="no-drag flex min-w-0 flex-1 items-center gap-2" />
+        <button
+          type="button"
+          data-capsule
+          data-peer-room-header-capsule
+          onClick={toggleInfoPanel}
+          aria-expanded={infoOpen}
+          aria-label={`${room.title} · ${statusLine}`}
+          className={cn(
+            'no-drag group press flex h-10 max-w-[min(420px,50%)] min-w-0 items-center gap-2 rounded-full pr-3.5 pl-2',
+            'border-[0.5px] border-line-strong bg-main shadow-float hover:bg-surface'
           )}
-        </div>
-        <RoomControls room={room} />
-      </header>
-      {room.conflict && (
-        <div role="alert" className="border-b border-status-error/30 bg-status-error/10 px-4 py-2 text-[12px] text-status-error">
-          <p className="font-medium">{tr('Roster conflict')}</p>
-          <p>{tr('Two different rosters were signed for this epoch. The first roster is kept.')}</p>
-        </div>
-      )}
-      <DecisionInbox roomId={room.roomId} />
-      {room.left && <p className="px-4 py-2 text-[12px] text-ink-secondary">{tr('You left this room')}</p>}
-      {room.adminRevoked && <p className="px-4 py-2 text-[12px] text-ink-secondary">{tr('The room admin was revoked')}</p>}
-      <div className="flex min-h-0 flex-1">
-        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3">
-          {messages.map((message) => (
-            <div
-              key={message.id}
-              className={message.direction === 'out' ? 'ml-auto max-w-[70%] rounded-2xl bg-accent-600 px-3 py-2 text-[13px] text-white' : 'max-w-[70%] rounded-2xl bg-surface px-3 py-2 text-[13px] text-ink'}
-            >
-              {message.direction === 'in' && (
-                <p className="mb-1 text-[11px] text-ink-muted">{message.botName ?? names.get(message.from) ?? message.from.slice(0, 8)}</p>
-              )}
-              <p className="whitespace-pre-wrap break-words">{message.body}</p>
-            </div>
-          ))}
-        </div>
-        <aside className="hidden w-56 shrink-0 overflow-y-auto border-l border-line px-3 py-3 sm:block">
-          <h2 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">{tr('Room members')}</h2>
-          <ul className="mt-2 space-y-1">
-            {room.members.map((member) => (
-              <li key={member.peerId} className="truncate text-[12px] text-ink">
-                {member.label || member.peerId.slice(0, 8)}
-                <span className="text-ink-muted"> · {member.role === 'admin' ? tr('Admin') : tr('Room member')}</span>
-              </li>
-            ))}
-          </ul>
-          <BotDesk room={room} />
-          {room.role === 'admin' && !room.left && !room.conflict && <AddMember roomId={room.roomId} taken={room.members.map((member) => member.peerId)} />}
-        </aside>
-      </div>
-      <form
-        className="flex gap-2 border-t border-line px-4 py-3"
-        onSubmit={(event) => {
-          event.preventDefault()
-          if (!sync || !open || body.trim() === '') return
-          void sync.sendRoom(room.roomId, body.trim()).then(() => {
-            setBody('')
-            setError(undefined)
-          }).catch((err: unknown) => {
-            setError(err instanceof Error ? err.message : String(err))
-          })
-        }}
-      >
-        <input
-          value={body}
-          onChange={(event) => setBody(event.target.value)}
-          disabled={!open}
-          placeholder={tr('Message')}
-          className="h-10 min-w-0 flex-1 rounded-full border border-line bg-surface px-4 text-[14px] text-ink disabled:opacity-50"
-        />
-        <Button type="submit" variant="primary" disabled={!open || body.trim() === ''}>{tr('Send')}</Button>
-      </form>
-      {error && <p className="px-4 pb-3 text-[12px] text-status-error">{error}</p>}
-    </div>
-  )
-}
-
-function RoomControls({ room }: { room: PeerRoom }) {
-  const tr = useT()
-  const sync = getBridge()?.peerSync
-  const [title, setTitle] = useState(room.title)
-  const [renaming, setRenaming] = useState(false)
-  if (!sync) return null
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      {room.role === 'admin' && !room.left && !room.conflict && renaming && (
-        <form
-          className="flex gap-2"
-          onSubmit={(event) => {
-            event.preventDefault()
-            void sync.renameRoom(room.roomId, title.trim()).then(() => setRenaming(false))
-          }}
         >
-          <input
-            value={title}
-            onChange={(event) => setTitle(event.target.value)}
-            maxLength={80}
-            className="h-7 rounded-full border border-line bg-surface px-3 text-[12px] text-ink"
+          <RoomAvatarCluster
+            members={pseudoMembers}
+            size="xs"
+            ringClassName="ring-main"
+            seed={`peer-room:${room.roomId}`}
+            avatar={appearance?.avatar}
+            avatarShape={appearance?.avatarShape}
+            avatarColor={appearance?.avatarColor}
           />
-          <Button size="sm" type="submit" variant="primary">{tr('Rename room')}</Button>
-        </form>
-      )}
-      {room.role === 'admin' && !room.left && !room.conflict && !renaming && (
-        <Button size="sm" onClick={() => setRenaming(true)}>{tr('Rename room')}</Button>
-      )}
-      <Button size="sm" onClick={() => void sync.setRoomMuted(room.roomId, !room.muted)}>
-        {room.muted ? tr('Unmute room') : tr('Mute room')}
-      </Button>
-      <Button size="sm" onClick={() => void sync.setRoomArchived(room.roomId, !room.archived)}>
-        {room.archived ? tr('Unarchive room') : tr('Archive room')}
-      </Button>
-      {room.role === 'admin' && !room.left && room.members.some((member) => !member.linked) && (
-        <p className="basis-full text-[12px] text-ink-secondary">{tr('Some members are not directly connected. They may stop receiving this room after you leave.')}</p>
-      )}
-      {!room.left && (
-        <Button size="sm" variant="danger" onClick={() => void sync.leaveRoom(room.roomId)}>{tr('Leave room')}</Button>
-      )}
-    </div>
-  )
-}
+          <span className="flex min-w-0 flex-col items-start">
+            <h1 className="max-w-full min-w-0 truncate text-[14px] leading-[18px] font-medium text-ink">{room.title}</h1>
+            <span className="mt-[-2px] max-w-full truncate text-[10.5px] leading-[13px] text-ink-muted" data-capsule-status>
+              {statusLine}
+            </span>
+          </span>
+          <ChevronRight
+            aria-hidden
+            className={cn(
+              '-ml-2 size-4 w-0 shrink-0 -translate-x-1.5 text-ink-muted opacity-0 blur-[3px]',
+              'transition-[width,margin,opacity,filter,translate] duration-[290ms] ease-spring-tap',
+              'group-hover:ml-0 group-hover:w-4 group-hover:translate-x-0 group-hover:opacity-100 group-hover:blur-none',
+              'group-focus-visible:ml-0 group-focus-visible:w-4 group-focus-visible:translate-x-0 group-focus-visible:opacity-100 group-focus-visible:blur-none'
+            )}
+          />
+        </button>
+        <div className="no-drag flex min-w-0 flex-1 items-center justify-end gap-1">
+          {sync && (
+            <>
+              <IconButton
+                label={room.muted ? tr('Unmute room') : tr('Mute room')}
+                active={room.muted}
+                onClick={() => void sync.setRoomMuted(room.roomId, !room.muted)}
+              >
+                {room.muted ? <Volume2 aria-hidden /> : <VolumeX aria-hidden />}
+              </IconButton>
+              <IconButton
+                label={room.archived ? tr('Unarchive room') : tr('Archive room')}
+                active={room.archived}
+                onClick={() => void sync.setRoomArchived(room.roomId, !room.archived)}
+              >
+                {room.archived ? <ArchiveRestore aria-hidden /> : <Archive aria-hidden />}
+              </IconButton>
+            </>
+          )}
+          <IconButton
+            label={infoOpen ? desktopCopy('收起详情', 'Collapse Details') : desktopCopy('打开详情', 'Open Details')}
+            shortcut={shortcutLabel('I')}
+            active={infoOpen}
+            onClick={toggleInfoPanel}
+          >
+            <ArkDrawerToggleSvg active={infoOpen} />
+          </IconButton>
+        </div>
+      </PaneHeader>
 
-function AddMember({ roomId, taken }: { roomId: string; taken: readonly string[] }) {
-  const tr = useT()
-  const state = usePeerSyncState()
-  const [peerId, setPeerId] = useState('')
-  const [error, setError] = useState<string>()
-  const sync = getBridge()?.peerSync
-  const paired = (state?.peers ?? []).filter((peer) => peer.status === 'paired' && peer.remoteAccepted && !taken.includes(peer.peerId))
-  const candidates = paired.filter((peer) => peer.caps.includes('room.v1'))
-  const dmOnly = paired.filter((peer) => !peer.caps.includes('room.v1'))
-  if (!sync || (candidates.length === 0 && dmOnly.length === 0)) return null
-  return (
-    <form
-      className="mt-4 space-y-2"
-      onSubmit={(event) => {
-        event.preventDefault()
-        if (peerId === '') return
-        void sync.addRoomMember(roomId, peerId).then(() => {
-          setPeerId('')
-          setError(undefined)
-        }).catch((err: unknown) => {
-          setError(err instanceof Error ? err.message : String(err))
-        })
-      }}
-    >
-      <label className="block text-[11px] font-semibold uppercase tracking-wide text-ink-muted" htmlFor={`add-${roomId}`}>
-        {tr('Add member')}
-      </label>
-      <select
-        id={`add-${roomId}`}
-        value={peerId}
-        onChange={(event) => setPeerId(event.target.value)}
-        className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
-      >
-        <option value="">{tr('Select a paired desktop')}</option>
-        {candidates.map((peer) => (
-          <option key={peer.peerId} value={peer.peerId}>{peer.label || peer.peerId.slice(0, 8)}</option>
-        ))}
-        {dmOnly.map((peer) => (
-          <option key={peer.peerId} value={peer.peerId} disabled>{peer.label || peer.peerId.slice(0, 8)}</option>
-        ))}
-      </select>
-      {dmOnly.length > 0 && <p className="text-[12px] text-ink-muted">{tr('This desktop does not support group rooms')}</p>}
-      <Button size="sm" type="submit" variant="primary" disabled={peerId === ''}>{tr('Add member')}</Button>
-      {error && <p className="text-[12px] text-status-error">{error}</p>}
-    </form>
+      {room.conflict && (
+        <div role="alert" className="mx-4 mt-2 rounded-xl bg-status-error/10 px-3 py-2 text-[12px] text-status-error">
+          <p className="font-medium">{tr('Roster conflict')}</p>
+          <p className="mt-0.5 text-[11.5px]">{tr('Two different rosters were signed for this epoch. The first roster is kept.')}</p>
+        </div>
+      )}
+      {room.left && <p className="mx-6 mt-2 text-[12px] text-ink-secondary">{tr('You left this room')}</p>}
+      {room.adminRevoked && <p className="mx-6 mt-2 text-[12px] text-ink-secondary">{tr('The room admin was revoked')}</p>}
+      <DecisionInbox roomId={room.roomId} />
+
+      {messages.length === 0 ? (
+        <div className="flex min-h-0 flex-1 animate-veil-in flex-col items-center justify-center gap-4 px-8 pb-6 text-center">
+          <div className="flex flex-col items-center gap-3">
+            <RoomAvatarCluster
+              members={pseudoMembers}
+              size="lg"
+              ringClassName="ring-main"
+              seed={`peer-room:${room.roomId}`}
+              avatar={appearance?.avatar}
+              avatarShape={appearance?.avatarShape}
+              avatarColor={appearance?.avatarColor}
+            />
+            <h2 className="text-[17px] leading-6 font-medium tracking-tight text-ink">{room.title}</h2>
+          </div>
+          <p className="max-w-md text-[13px] leading-5 text-ink-muted">
+            {tr(room.bots.length > 0 ? 'Human messages and bots' : 'Human messages only')} · {room.members.length}{desktopCopy(' 位成员', ' Members')}
+          </p>
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          <div className="mx-auto flex max-w-[780px] flex-col gap-5">
+            {messages.map((message) => (
+              <div
+                key={message.id}
+                data-peer-message-id={message.id}
+                className={cn(
+                  'flex w-full animate-veil-in',
+                  message.direction === 'out' ? 'flex-col items-end gap-1' : 'items-start gap-3'
+                )}
+              >
+                {message.direction === 'out' ? (
+                  <div className="max-w-[76%] rounded-[20px] bg-bubble-user px-4 py-2.5 text-[14px] leading-[22px] whitespace-pre-wrap break-words text-main">
+                    {message.body}
+                  </div>
+                ) : (
+                  <>
+                    <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full bg-hover text-[11px] font-semibold text-ink-secondary uppercase ring-1 ring-line">
+                      {(names.get(message.from) ?? message.from).slice(0, 1)}
+                    </span>
+                    <div className="min-w-0 max-w-[76%]">
+                      <p className="mb-1 text-[12.5px] font-semibold tracking-tight text-ink">
+                        {message.botName ?? names.get(message.from) ?? message.from.slice(0, 8)}
+                      </p>
+                      <div className="rounded-2xl bg-bubble px-4 py-3 text-[14px] leading-[22px] whitespace-pre-wrap break-words text-ink">
+                        {message.body}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="shrink-0 px-6 pt-2 pb-5">
+        <div className="relative mx-auto max-w-[820px] px-2">
+          <div
+            className={cn(
+              'border border-line-strong bg-surface p-[7px] shadow-card transition-[border-color,box-shadow] duration-200',
+              'rounded-[22px] focus-within:border-ink/20',
+              !open && 'opacity-60'
+            )}
+          >
+            <div className="flex items-end gap-0.5">
+              <textarea
+                ref={textareaRef}
+                value={body}
+                rows={1}
+                onChange={(event) => setBody(event.target.value)}
+                onKeyDown={onKeyDown}
+                disabled={!open}
+                placeholder={tr('Message')}
+                aria-label={desktopCopy('发消息到 {0}', 'Message {0}', [room.title])}
+                className="block max-h-[200px] min-h-8 flex-1 resize-none bg-transparent px-1.5 py-[5px] text-[14px] leading-[22px] text-ink outline-none placeholder:text-ink-muted disabled:cursor-not-allowed"
+              />
+              <button
+                type="button"
+                onClick={submit}
+                disabled={!open || !sync || body.trim() === ''}
+                aria-label={tr('Send')}
+                title={tr('Send')}
+                className={cn(
+                  'press-icon grid size-8 shrink-0 place-items-center rounded-full transition-colors',
+                  open && sync && body.trim()
+                    ? 'bg-accent-600 text-white hover:bg-accent-700'
+                    : 'bg-hover text-ink-faint'
+                )}
+              >
+                <ArrowUp className="size-4" strokeWidth={2.25} />
+              </button>
+            </div>
+          </div>
+          {error && <p role="alert" className="mt-2 px-2 text-[12px] text-status-error">{error}</p>}
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -305,151 +412,3 @@ function DecisionInbox({ roomId }: { roomId: string }) {
   )
 }
 
-function BotDesk({ room }: { room: PeerRoom }) {
-  const tr = useT()
-  const state = usePeerSyncState()
-  const sync = getBridge()?.peerSync
-  const open = !room.left && !room.conflict
-  const local = (state?.localBots ?? []).filter((bot) => bot.roomId === room.roomId)
-  const pending = (state?.pendingBots ?? []).filter((bot) => bot.roomId === room.roomId)
-  const [busy, setBusy] = useState<string | null>(null)
-  const [error, setError] = useState<string>()
-  const run = (key: string, action: () => Promise<unknown>) => {
-    if (!sync || busy) return
-    setBusy(key)
-    void action().then(() => {
-      setError(undefined)
-    }).catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : String(err))
-    }).finally(() => setBusy(null))
-  }
-  if (!sync) return null
-  return (
-    <div className="mt-4">
-      <h2 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">{tr('Bots')}</h2>
-      <ul className="mt-2 space-y-2">
-        {room.bots.map((bot) => {
-          const owned = local.some((item) => item.certId === bot.certId)
-          return (
-            <li key={bot.botRef} className="text-[12px] text-ink">
-              <p className="truncate">{bot.displayName}</p>
-              {open && owned && (
-                <Button size="sm" className="mt-1" disabled={busy !== null} onClick={() => run(`dispatch:${bot.certId}`, () => sync.dispatchBot(room.roomId, bot.certId))}>{tr('Dispatch bot')}</Button>
-              )}
-              {open && room.role === 'admin' && (
-                <div className="mt-1 flex flex-wrap gap-1">
-                  <Button size="sm" disabled={busy !== null} onClick={() => run(`recall:${bot.certId}`, () => sync.recallBot(room.roomId, bot.certId))}>{tr('Recall bot')}</Button>
-                  <Button size="sm" variant="danger" disabled={busy !== null} onClick={() => run(`revoke:${bot.certId}`, () => sync.revokeBotCert(room.roomId, bot.certId))}>{tr('Revoke certificate')}</Button>
-                </div>
-              )}
-            </li>
-          )
-        })}
-      </ul>
-      {open && room.role === 'admin' && pending.map((bot) => (
-        <Button key={bot.certId} size="sm" className="mt-2" disabled={busy !== null} onClick={() => run(`admit:${bot.certId}`, () => sync.admitBot(room.roomId, bot.certId))}>
-          {tr('Admit bot')} · {bot.displayName}
-        </Button>
-      ))}
-      {error && <p className="mt-2 text-[12px] text-status-error">{error}</p>}
-      {open && <AttachBot roomId={room.roomId} />}
-    </div>
-  )
-}
-
-function AttachBot({ roomId }: { roomId: string }) {
-  const tr = useT()
-  const sync = getBridge()?.peerSync
-  const [name, setName] = useState('')
-  const [platformId, setPlatformId] = useState('')
-  const [accountId, setAccountId] = useState('')
-  const [catalog, setCatalog] = useState<PeerIsolatedBotCatalog | null>(null)
-  const [error, setError] = useState<string>()
-  useEffect(() => {
-    if (!sync?.listIsolatedBots) return
-    let alive = true
-    void sync.listIsolatedBots().then((next) => {
-      if (!alive) return
-      setCatalog(next)
-      const first = next.supported[0]
-      setPlatformId((current) => current || first?.platformId || '')
-      setAccountId((current) => current || first?.accounts[0]?.id || '')
-    }).catch(() => undefined)
-    return () => { alive = false }
-  }, [sync])
-  if (!sync) return null
-  const selected = catalog?.supported.find((item) => item.platformId === platformId) ?? catalog?.supported[0]
-  const accounts = selected?.accounts ?? []
-  return (
-    <form
-      className="mt-3 space-y-2"
-      onSubmit={(event) => {
-        event.preventDefault()
-        if (name.trim() === '' || accountId === '' || !selected) return
-        void sync.attachBot(roomId, name.trim(), accountId, selected.platformId).then(() => {
-          setName('')
-          setError(undefined)
-        }).catch((err: unknown) => {
-          setError(err instanceof Error ? err.message : String(err))
-        })
-      }}
-    >
-      <label className="block text-[11px] font-semibold uppercase tracking-wide text-ink-muted" htmlFor={`bot-name-${roomId}`}>
-        {tr('Attach bot')}
-      </label>
-      <p className="text-[11px] text-ink-muted">{tr('Isolated PeerSync bots send one stateless reply. Adapters that keep history, tools, or files stay unavailable.')}</p>
-      <input
-        id={`bot-name-${roomId}`}
-        value={name}
-        onChange={(event) => setName(event.target.value)}
-        placeholder={tr('Bot display name')}
-        maxLength={80}
-        className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
-      />
-      {(catalog?.supported.length ?? 0) > 1 && (
-        <select
-          value={selected?.platformId ?? ''}
-          onChange={(event) => {
-            const next = catalog?.supported.find((item) => item.platformId === event.target.value)
-            setPlatformId(event.target.value)
-            setAccountId(next?.accounts[0]?.id ?? '')
-          }}
-          aria-label={tr('Bot platform')}
-          className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
-        >
-          {catalog?.supported.map((item) => <option key={item.platformId} value={item.platformId}>{item.name}</option>)}
-        </select>
-      )}
-      {accounts.length > 0 ? (
-        <select
-          value={accountId}
-          onChange={(event) => setAccountId(event.target.value)}
-          aria-label={tr('Bot account')}
-          className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
-        >
-          {accounts.map((account) => <option key={account.id} value={account.id}>{account.label}</option>)}
-        </select>
-      ) : (
-        <input
-          value={accountId}
-          onChange={(event) => setAccountId(event.target.value)}
-          placeholder={tr('Bot account')}
-          className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
-        />
-      )}
-      <Button size="sm" type="submit" variant="primary" disabled={name.trim() === '' || accountId === '' || !selected}>{tr('Attach bot')}</Button>
-      {accounts.length === 0 && <p className="text-[11px] text-ink-muted">{tr('No isolated bot account is connected')}</p>}
-      {(catalog?.unsupported.length ?? 0) > 0 && (
-        <details className="text-[11px] text-ink-muted">
-          <summary>{tr('Unsupported adapters')}</summary>
-          <ul className="mt-1 space-y-1">
-            {catalog?.unsupported.map((item) => (
-              <li key={item.platformId}>{item.name}: {item.reason}</li>
-            ))}
-          </ul>
-        </details>
-      )}
-      {error && <p className="text-[12px] text-status-error">{error}</p>}
-    </form>
-  )
-}

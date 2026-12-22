@@ -3,10 +3,22 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useOverlayStore } from '@/lib/overlay'
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
+import { useRooms } from '@/rooms/roomStore'
+import { usePeerSelection } from '@/services/peerSelection'
+import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
+import { NEW_ROOM_ID } from '@/rooms/roomExport'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot } from '@/types'
 import { BotList } from './BotList'
+import { PeerRoomInspectorPanel } from '@/components/peers/PeerRoomInspectorPanel'
 import { BotListItem, type BotRowLayout } from './BotListItem'
+
+const peerMock = vi.hoisted(() => ({
+  state: null as import('@shared/peerSync').PeerSyncStateView | null
+}))
+vi.mock('@/services/peerSyncBridge', () => ({
+  usePeerSyncState: () => peerMock.state
+}))
 
 // react-dom/client caches DOM availability at import time, so install the
 // minimal Node host before static imports evaluate.
@@ -410,6 +422,10 @@ describe('sidebar overlay lock and inline rename', () => {
     useOverlayStore.setState({ count: 0 })
     useBotStore.setState({ bots: initialBots, groups: initialGroups, sidebarCollapsed: initialCollapsed })
     usePrefsStore.setState({ locale: initialLocale })
+    useRooms.setState({ rooms: [], speakers: {} })
+    usePeerSelection.getState().clear()
+    usePeerRoomPrefs.setState({ pinned: {}, lastRead: {}, appearance: {} })
+    peerMock.state = null
   })
 
   it('does not open a menu or hold the overlay lock when right-clicking a collapsed-rail bot', async () => {
@@ -507,15 +523,15 @@ describe('sidebar overlay lock and inline rename', () => {
     expect(container.childNodes[0]!.attributes.class).toContain('flex-1')
     expect(container.childNodes[0]!.attributes.class).not.toContain('h-full')
 
-    useBotStore.setState({ sidebarCollapsed: true })
     await act(async () => {
+      useBotStore.setState({ sidebarCollapsed: true })
       root.render(createElement(BotList))
     })
     expect(container.childNodes[0]!.attributes.class).toContain('flex-1')
     expect(container.childNodes[0]!.attributes.class).not.toContain('h-full')
   })
 
-  it('filters platform group chats out of workspace sections', async () => {
+  it('lists platform group chats in workspace sections alongside regular bots', async () => {
     const workspaceBot = makeBot()
     const groupBot: Bot = {
       ...makeBot('group-bot'),
@@ -532,11 +548,13 @@ describe('sidebar overlay lock and inline rename', () => {
       root.render(createElement(BotList))
     })
 
-    expect(container.textContent).toContain('Helper Bot')
-    expect(container.textContent).not.toContain('Research Room')
+    const text = container.textContent
+    expect(text).toContain('Helper Bot')
+    expect(text).toContain('Research Room')
+    expect(text.indexOf('Helper Bot')).toBeLessThan(text.indexOf('Research Room'))
   })
 
-  it('hides Pin for unpinned platform group chats while keeping Unpin for legacy pinned group chats', async () => {
+  it('shows Pin for platform group chats like regular bots and supports unpin/repin', async () => {
     const workspaceBot = makeBot('workspace-bot')
     const groupBot: Bot = {
       ...makeBot('group-bot'),
@@ -560,10 +578,13 @@ describe('sidebar overlay lock and inline rename', () => {
     expect(findItem(container, 'Pin')).toBeDefined()
 
     await renderItem(groupBot)
-    expect(findItem(container, 'Pin')).toBeUndefined()
+    await fire(findByAttr(container, 'data-bot-row')!, 'contextmenu')
+    const groupPin = findItem(container, 'Pin')
+    expect(groupPin).toBeDefined()
     expect(findItem(container, 'Unpin')).toBeUndefined()
 
     await renderItem({ ...groupBot, pinned: true })
+    await fire(findByAttr(container, 'data-bot-row')!, 'contextmenu')
     const unpin = findItem(container, 'Unpin')
     expect(unpin).toBeDefined()
     expect(findItem(container, 'Pin')).toBeUndefined()
@@ -571,6 +592,14 @@ describe('sidebar overlay lock and inline rename', () => {
     useBotStore.setState({ bots: [{ ...groupBot, pinned: true }] })
     await fire(unpin!, 'click')
     expect(useBotStore.getState().bots[0]?.pinned).toBe(false)
+
+    useBotStore.setState({ bots: [groupBot] })
+    await renderItem(groupBot)
+    await fire(findByAttr(container, 'data-bot-row')!, 'contextmenu')
+    const moveTo = findItem(container, 'Beta')
+    expect(moveTo).toBeDefined()
+    await fire(moveTo!, 'click')
+    expect(useBotStore.getState().bots.find((bot) => bot.id === 'group-bot')?.groupId).toBe('grp-b')
   })
 
   it('restores focus to the section toggle after rename and scopes the drag tooltip to the toggle button', async () => {
@@ -604,4 +633,360 @@ describe('sidebar overlay lock and inline rename', () => {
     expect(restoredToggle === toggle).toBe(false)
     expect((document.activeElement as unknown) === (restoredToggle as unknown)).toBe(true)
   })
+
+  it('lists local rooms, peer group rooms and platform group chats in the top workspace section with bots', async () => {
+    const workspaceBot = makeBot()
+    const groupBot: Bot = { ...makeBot('group-bot'), name: 'Research Room', platformId: 'grok', isGroup: true, unread: 3 }
+    const localRoom = {
+      id: 'room-local',
+      title: 'Launch Room',
+      pinned: false,
+      members: [{ botId: 'bot-1', accountId: 'acc-1', platform: 'hermes' as const, name: 'Helper Bot', cursor: 0 }],
+      messages: [{ id: 'm1', author: 'Helper Bot', authorBotId: 'bot-1', text: 'All set', createdAt: Date.now() - 60_000 }],
+      mode: 'auto' as const,
+      limit: 6,
+      brief: '',
+      unread: 2
+    }
+    peerMock.state = {
+      running: true,
+      disabledReason: null,
+      port: 1,
+      hosts: [],
+      inviteToken: null,
+      inviteExpiresAt: null,
+      peers: [],
+      transcripts: {},
+      localBots: [],
+      pendingBots: [],
+      botApprovals: [],
+      relay: { enabled: false, url: null, status: 'off', error: null },
+      rooms: [{
+        roomId: 'peer-room',
+        title: '默认群组房间',
+        epoch: 1,
+        joinedEpoch: 1,
+        role: 'admin',
+        muted: false,
+        archived: false,
+        left: false,
+        adminRevoked: false,
+        conflict: null,
+        members: [{ peerId: 'p1', role: 'admin', joinedEpoch: 1, label: 'Ada', linked: true }],
+        bots: []
+      }],
+      roomTranscripts: {
+        'peer-room': [{
+          id: 'pm1',
+          roomId: 'peer-room',
+          epoch: 1,
+          lamport: 1,
+          from: 'p1',
+          body: 'Hello room',
+          at: Date.now() - 30_000,
+          direction: 'in'
+        }]
+      }
+    }
+    useRooms.setState({ rooms: [localRoom], speakers: {} })
+    useBotStore.setState({
+      bots: [workspaceBot, groupBot],
+      groups: [{ id: 'grp-a', name: 'Workspace' }, { id: 'grp-b', name: 'Beta' }],
+      sidebarCollapsed: false
+    })
+    await act(async () => {
+      root.render(createElement(BotList))
+    })
+    const text = container.textContent
+    expect(text).toContain('Helper Bot')
+    expect(text).toContain('Research Room')
+    expect(text).toContain('Launch Room')
+    expect(text).toContain('默认群组房间')
+    expect(text).toContain('Hello room')
+    expect(text).not.toContain('Group chats')
+    expect(text).not.toContain('Group rooms')
+    const rows = allNodes(container).filter((node) => node.attributes?.['data-bot-row'] !== undefined)
+    expect(rows.length).toBeGreaterThanOrEqual(4)
+  })
+
+  it('offers the same room row menu actions for local rooms and pins them into the pinned grid', async () => {
+    const localRoom = {
+      id: 'room-local',
+      title: 'Launch Room',
+      pinned: false,
+      members: [{ botId: 'bot-1', accountId: 'acc-1', platform: 'hermes' as const, name: 'Helper Bot', cursor: 0 }],
+      messages: [],
+      mode: 'auto' as const,
+      limit: 6,
+      brief: ''
+    }
+    useRooms.setState({ rooms: [localRoom], speakers: {} })
+    useBotStore.setState({
+      bots: [makeBot()],
+      groups: [{ id: 'grp-a', name: 'Workspace' }],
+      sidebarCollapsed: false
+    })
+    await act(async () => {
+      root.render(createElement(BotList))
+    })
+
+    await fire(findByAttr(container, 'aria-label', 'Actions for Launch Room')!, 'click')
+    expect(findItem(container, 'Pin')).toBeDefined()
+    expect(findItem(container, 'Rename')).toBeDefined()
+    expect(findItem(container, 'Room appearance')).toBeDefined()
+    expect(findItem(container, 'Export Markdown')).toBeDefined()
+    expect(findItem(container, 'Delete')).toBeDefined()
+    await fire(findItem(container, 'Pin')!, 'click')
+    expect(useRooms.getState().rooms[0]?.pinned).toBe(true)
+
+    await act(async () => {
+      root.render(createElement(BotList))
+    })
+    expect(findByAttr(container, 'aria-label', 'Pinned')).toBeDefined()
+    expect(container.textContent).toContain('Launch Room')
+  })
+
+  it('offers peer group room row actions and supports pin, rename and mute', async () => {
+    const sync = {
+      renameRoom: vi.fn(async () => peerMock.state!),
+      setRoomMuted: vi.fn(async () => peerMock.state!),
+      setRoomArchived: vi.fn(async () => peerMock.state!),
+      leaveRoom: vi.fn(async () => peerMock.state!)
+    }
+    ;(globalThis.window as unknown as { electron?: unknown }).electron = { peerSync: sync }
+    peerMock.state = {
+      running: true,
+      disabledReason: null,
+      port: 1,
+      hosts: [],
+      inviteToken: null,
+      inviteExpiresAt: null,
+      peers: [],
+      transcripts: {},
+      localBots: [],
+      pendingBots: [],
+      botApprovals: [],
+      relay: { enabled: false, url: null, status: 'off', error: null },
+      rooms: [{
+        roomId: 'peer-room',
+        title: '默认群组房间',
+        epoch: 1,
+        joinedEpoch: 1,
+        role: 'admin',
+        muted: false,
+        archived: false,
+        left: false,
+        adminRevoked: false,
+        conflict: null,
+        members: [{ peerId: 'p1', role: 'admin', joinedEpoch: 1, label: 'Ada', linked: true }],
+        bots: []
+      }],
+      roomTranscripts: {}
+    }
+    useBotStore.setState({
+      bots: [makeBot()],
+      groups: [{ id: 'grp-a', name: 'Workspace' }],
+      sidebarCollapsed: false
+    })
+    await act(async () => {
+      root.render(createElement(BotList))
+    })
+
+    await fire(findByAttr(container, 'aria-label', 'Actions for 默认群组房间')!, 'click')
+    expect(findItem(container, 'Pin')).toBeDefined()
+    expect(findItem(container, 'Rename')).toBeDefined()
+    expect(findItem(container, 'Room appearance')).toBeDefined()
+    expect(findItem(container, 'Mute room')).toBeDefined()
+    expect(findItem(container, 'Archive room')).toBeDefined()
+    expect(findItem(container, 'Leave room')).toBeDefined()
+    await fire(findItem(container, 'Pin')!, 'click')
+    expect(usePeerRoomPrefs.getState().pinned['peer-room']).toBe(true)
+
+    await fire(findByAttr(container, 'aria-label', 'Actions for 默认群组房间')!, 'click')
+    await fire(findItem(container, 'Rename')!, 'click')
+    const input = findInput(container, 'Group room name')!
+    expect(input).toBeDefined()
+    await typeInto(input, 'Team Room')
+    await fire(input, 'keydown', { key: 'Enter' })
+    expect(sync.renameRoom).toHaveBeenCalledWith('peer-room', 'Team Room')
+
+    await fire(findByAttr(container, 'aria-label', 'Actions for 默认群组房间')!, 'click')
+    await fire(findItem(container, 'Mute room')!, 'click')
+    expect(sync.setRoomMuted).toHaveBeenCalledWith('peer-room', true)
+
+    await fire(findByAttr(container, 'aria-label', 'Actions for 默认群组房间')!, 'click')
+    await fire(findItem(container, 'Leave room')!, 'click')
+    expect(sync.leaveRoom).not.toHaveBeenCalled()
+    expect(findItem(container, 'Confirm')).toBeDefined()
+    await fire(findItem(container, 'Confirm')!, 'click')
+    expect(sync.leaveRoom).toHaveBeenCalledWith('peer-room')
+    delete (globalThis.window as unknown as { electron?: unknown }).electron
+  })
+
+  it('requires a second click and catches errors when leaving a PeerSync room from the sidebar', async () => {
+    const sync = {
+      renameRoom: vi.fn(async () => peerMock.state!),
+      setRoomMuted: vi.fn(async () => peerMock.state!),
+      setRoomArchived: vi.fn(async () => peerMock.state!),
+      leaveRoom: vi.fn(async () => {
+        throw new Error('leave failed')
+      })
+    }
+    ;(globalThis.window as unknown as { electron?: unknown }).electron = { peerSync: sync }
+    peerMock.state = {
+      running: true,
+      disabledReason: null,
+      port: 1,
+      hosts: [],
+      inviteToken: null,
+      inviteExpiresAt: null,
+      peers: [],
+      transcripts: {},
+      localBots: [],
+      pendingBots: [],
+      botApprovals: [],
+      relay: { enabled: false, url: null, status: 'off', error: null },
+      rooms: [{
+        roomId: 'peer-room',
+        title: '默认群组房间',
+        epoch: 1,
+        joinedEpoch: 1,
+        role: 'admin',
+        muted: false,
+        archived: false,
+        left: false,
+        adminRevoked: false,
+        conflict: null,
+        members: [{ peerId: 'p1', role: 'admin', joinedEpoch: 1, label: 'Ada', linked: true }],
+        bots: []
+      }],
+      roomTranscripts: {}
+    }
+    useBotStore.setState({
+      bots: [makeBot()],
+      groups: [{ id: 'grp-a', name: 'Workspace' }],
+      sidebarCollapsed: false
+    })
+    await act(async () => {
+      root.render(createElement(BotList))
+    })
+
+    await fire(findByAttr(container, 'aria-label', 'Actions for 默认群组房间')!, 'click')
+    await fire(findItem(container, 'Leave room')!, 'click')
+    expect(sync.leaveRoom).not.toHaveBeenCalled()
+    expect(findItem(container, 'Confirm')).toBeDefined()
+
+    await fire(findItem(container, 'Confirm')!, 'click')
+    expect(sync.leaveRoom).toHaveBeenCalledWith('peer-room')
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain('leave failed')
+    })
+    delete (globalThis.window as unknown as { electron?: unknown }).electron
+  })
+
+  it('keeps new group chat and new room entries accessible from the workspace footer', async () => {
+    useBotStore.setState({
+      bots: [makeBot()],
+      groups: [{ id: 'grp-a', name: 'Workspace' }],
+      sidebarCollapsed: false,
+      selectedBotId: 'bot-1'
+    })
+    await act(async () => {
+      root.render(createElement(BotList))
+    })
+
+    const newChat = findByAttr(container, 'aria-label', 'New group chat')!
+    expect(newChat).toBeDefined()
+    await fire(newChat, 'click')
+    expect(useBotStore.getState().selectedBotId).toBe(NEW_ROOM_ID)
+
+    const newRoom = findByAttr(container, 'aria-label', 'New room')!
+    expect(newRoom).toBeDefined()
+    await fire(newRoom, 'click')
+    expect(usePeerSelection.getState().creatingRoom).toBe(true)
+    expect(useBotStore.getState().selectedBotId).toBe(null)
+  })
+
+  it('includes local rooms in the collapsed rail with accessible titles', async () => {
+    const localRoom = {
+      id: 'room-local',
+      title: 'Launch Room',
+      pinned: false,
+      members: [{ botId: 'bot-1', accountId: 'acc-1', platform: 'hermes' as const, name: 'Helper Bot', cursor: 0 }],
+      messages: [],
+      mode: 'auto' as const,
+      limit: 6,
+      brief: ''
+    }
+    useRooms.setState({ rooms: [localRoom], speakers: {} })
+    useBotStore.setState({
+      bots: [makeBot()],
+      groups: [{ id: 'grp-a', name: 'Workspace' }],
+      sidebarCollapsed: true
+    })
+    await act(async () => {
+      root.render(createElement(BotList))
+    })
+    expect(allNodes(container).some((node) =>
+      node.attributes?.['data-bot-row'] !== undefined && node.attributes?.title === 'Launch Room'
+    )).toBe(true)
+    expect(findByAttr(container, 'aria-label', 'New group chat')).toBeDefined()
+    expect(findByAttr(container, 'aria-label', 'New room')).toBeDefined()
+  })
+
+
+  it('resets PeerRoomInspectorPanel leave/rename confirmation state when keyed to another room', async () => {
+    const sync = {
+      leaveRoom: vi.fn(async () => peerMock.state!),
+      renameRoom: vi.fn(async () => peerMock.state!)
+    }
+    ;(globalThis.window as unknown as { electron?: unknown }).electron = { peerSync: sync }
+    const room = (roomId: string) => ({
+      roomId,
+      title: `Room ${roomId}`,
+      epoch: 1,
+      joinedEpoch: 1,
+      role: 'admin' as const,
+      muted: false,
+      archived: false,
+      left: false,
+      adminRevoked: false,
+      conflict: null,
+      members: [{ peerId: 'p1', role: 'admin' as const, joinedEpoch: 1, label: 'Ada', linked: true }],
+      bots: []
+    })
+    peerMock.state = {
+      running: true,
+      disabledReason: null,
+      port: 1,
+      hosts: [],
+      inviteToken: null,
+      inviteExpiresAt: null,
+      peers: [],
+      transcripts: {},
+      localBots: [],
+      pendingBots: [],
+      botApprovals: [],
+      relay: { enabled: false, url: null, status: 'off', error: null },
+      rooms: [room('room-a'), room('room-b')],
+      roomTranscripts: {}
+    }
+    await act(async () => {
+      root.render(createElement(PeerRoomInspectorPanel, { key: 'room-a', roomId: 'room-a' }))
+    })
+    const leaveButton = () => allNodes(container).find((node) =>
+      node.nodeName === 'BUTTON' && ['Leave room', 'Confirm'].includes(node.textContent.trim())
+    )
+    expect(leaveButton()?.textContent.trim()).toBe('Leave room')
+    await fire(leaveButton()!, 'click')
+    expect(leaveButton()?.textContent.trim()).toBe('Confirm')
+
+    await act(async () => {
+      root.render(createElement(PeerRoomInspectorPanel, { key: 'room-b', roomId: 'room-b' }))
+    })
+    expect(container.textContent).toContain('Room room-b')
+    expect(leaveButton()?.textContent.trim()).toBe('Leave room')
+    delete (globalThis.window as unknown as { electron?: unknown }).electron
+  })
+
 })

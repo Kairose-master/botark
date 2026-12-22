@@ -6,12 +6,15 @@ import type { Bot } from '@/types'
 import { buildRoomJson } from '@/lib/conversationExport'
 import { useBotStore } from '@/store/botStore'
 import { collectLiveRuns } from '@/workspace/liveRunsModel'
-import { mentions, roomMarkdown, splitMentionSegments, stripFinalPrefix, supportsCollabRooms, turnPrompt, type CollabRoom, type RoomMember } from './model'
+import { mentions, roomMarkdown, roomMediaPreview, splitMentionSegments, stripFinalPrefix, supportsCollabRooms, turnPrompt, type CollabRoom, type RoomMember } from './model'
 import {
   addMemberToRoom,
   clearRoomTranscript,
   deleteRoom,
   flushRoomPersistence,
+  isViewingRoom,
+  markRoomRead,
+  markRoomReadIfViewing,
   renameRoom,
   setRoomAdministrator,
   stopRoom,
@@ -51,6 +54,20 @@ afterEach(() => {
   for (const room of useRooms.getState().rooms) stopRoom(room.id)
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+it('counts bot replies as unread only when the room is not open, and clears them when read', async () => {
+  fixture('manual', async () => 'Done')
+  useBotStore.setState({ selectedBotId: 'another-bot' })
+  await submitBrief('room', '@Muse check')
+  expect(useRooms.getState().rooms[0]?.unread).toBe(1)
+  markRoomRead('room')
+  expect(useRooms.getState().rooms[0]?.unread).toBeUndefined()
+
+  fixture('manual', async () => 'Done')
+  useBotStore.setState({ selectedBotId: 'room' })
+  await submitBrief('room', '@Muse check')
+  expect(useRooms.getState().rooms[0]?.unread).toBeUndefined()
 })
 
 it('shows Grok text and files before a room turn completes and stores one final reply', async () => {
@@ -986,4 +1003,42 @@ it('gates Orca bots out of collaboration rooms so Home chats never receive room 
   expect(res.ok).toBe(false)
   expect(res.error).toContain('Orca')
   expect(useRooms.getState().rooms[0]?.members.some((m) => m.botId === 'orca-bot')).toBe(false)
+})
+
+
+it('keeps unread when the selected room window is hidden or blurred, and clears only while visible and focused', async () => {
+  fixture('manual', async () => 'Done')
+  useBotStore.setState({ selectedBotId: 'room', webSessionOpen: false })
+  vi.stubGlobal('document', { visibilityState: 'hidden', hasFocus: () => true })
+  expect(isViewingRoom('room')).toBe(false)
+  await submitBrief('room', '@Muse check')
+  expect(useRooms.getState().rooms[0]?.unread).toBe(1)
+
+  markRoomReadIfViewing('room')
+  expect(useRooms.getState().rooms[0]?.unread).toBe(1)
+
+  vi.stubGlobal('document', { visibilityState: 'visible', hasFocus: () => false })
+  expect(isViewingRoom('room')).toBe(false)
+  markRoomReadIfViewing('room')
+  expect(useRooms.getState().rooms[0]?.unread).toBe(1)
+
+  useBotStore.setState({ webSessionOpen: true })
+  vi.stubGlobal('document', { visibilityState: 'visible', hasFocus: () => true })
+  expect(isViewingRoom('room')).toBe(false)
+  markRoomReadIfViewing('room')
+  expect(useRooms.getState().rooms[0]?.unread).toBe(1)
+
+  useBotStore.setState({ webSessionOpen: false })
+  expect(isViewingRoom('room')).toBe(true)
+  markRoomReadIfViewing('room')
+  expect(useRooms.getState().rooms[0]?.unread).toBeUndefined()
+})
+
+it('labels media-only room previews like sidebar rows', () => {
+  expect(roomMediaPreview([{ kind: 'image', path: '/tmp/photo.png' }])).toBe('[Image] photo.png')
+  expect(roomMediaPreview([{ kind: 'image', path: 'data:image/png;base64,AAAA' }])).toBe('[Image]')
+  expect(roomMediaPreview([{ kind: 'file', path: '/tmp/clip.mp4' }])).toBe('[Video] clip.mp4')
+  expect(roomMediaPreview([{ kind: 'file', path: 'blob:demo', name: 'screen capture', mimeType: 'video/webm' }])).toBe('[Video] screen capture')
+  expect(roomMediaPreview([{ kind: 'file', path: '/tmp/report.pdf' }])).toBe('📎 report.pdf')
+  expect(roomMediaPreview([])).toBe('')
 })

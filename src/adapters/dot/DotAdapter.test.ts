@@ -52,3 +52,27 @@ describe('DotAdapter post-acceptance error classification', () => {
     await expect(earlySend).rejects.toMatchObject({ name: 'AbortError', code: 'network' })
   })
 })
+
+describe('DotAdapter openLogin status consistency (#269)', () => {
+  it('keeps online status when a confirmed login event arrives before a late openLogin IPC rejection', async () => {
+    let emit: (event: DotTurnEvent) => void = () => undefined
+    const openLogin = vi.fn(async () => {
+      emit({
+        type: 'login',
+        accountId: 'acc_269',
+        signedIn: true,
+        handle: 'dot@example.com',
+        displayName: 'Dot'
+      })
+      throw new Error("Error invoking remote method 'bothub:dot:open-login': Error: ERR_FAILED (-2) loading 'https://chatgpt.com/dots'")
+    })
+    vi.stubGlobal('window', { electron: { dot: {
+      onEvent: (listener: typeof emit) => { emit = listener; return () => undefined },
+      openLogin
+    } } })
+    const adapter = new DotAdapter()
+
+    await expect(adapter.openLogin('acc_269')).resolves.toBe('online')
+    expect(adapter.getStatus('acc_269')).toBe('online')
+  })
+})

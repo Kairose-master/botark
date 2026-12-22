@@ -1,4 +1,4 @@
-import { PinnedRoomsList, RoomList } from '@/rooms/RoomSidebarList'
+import { RoomDndNotice } from '@/rooms/RoomSidebarList'
 import { type KeyboardEvent } from 'react'
 import { Plus, Search, Settings } from 'lucide-react'
 import { hasSeenOnboarding } from '@/components/onboarding/onboardingState'
@@ -82,10 +82,9 @@ export function Sidebar({ onAddBot }: SidebarProps) {
         <div className="drag-region h-[42px] w-full shrink-0" />
         <div className="flex min-h-0 w-full flex-1 flex-col items-center px-1.5 pt-1 pb-2">
           <WorkspaceNavButton compact />
-          <PinnedRoomsList compact />
           <BotList />
           <PeerList compact />
-          <RoomList compact />
+          <RoomDndNotice />
         </div>
         <div className="no-drag flex shrink-0 flex-col items-center gap-1.5 pb-3 pt-1">
           <IconButton
@@ -154,10 +153,9 @@ export function Sidebar({ onAddBot }: SidebarProps) {
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2">
         <WorkspaceNavButton />
-        <PinnedRoomsList />
         <BotList />
         <PeerList />
-        <RoomList />
+        <RoomDndNotice />
       </div>
 
       <footer className="no-drag flex shrink-0 items-center justify-between gap-1.5 border-t border-ink/[0.06] px-2.5 py-2">

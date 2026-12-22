@@ -17,6 +17,7 @@ import { ScheduledPromptsCard } from '@/components/schedules/ScheduledPromptsCar
 import { LiveRunsPanel } from '@/components/workspace/LiveRunsPanel'
 import { QuotaOverviewStrip } from '@/components/workspace/QuotaOverviewStrip'
 import { collectWorkspaceDecisionItems, WorkspaceDecisionInbox } from '@/components/workspace/DecisionInbox'
+import { WorkspaceRoomsCard } from './WorkspaceRoomsCard'
 import { useNormalizedQuotas, useQuotaSnapshots } from '@/components/workspace/quotaSnapshotStore'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
@@ -361,6 +362,8 @@ export function WorkspaceCanvas() {
             </div>
 
             <QuickBriefComposer />
+
+            <WorkspaceRoomsCard />
 
             <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
               <section className="flex min-w-0 flex-col gap-2.5">

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { electronHarness, MockBrowserWindow } from './harness/electronMock'
+import { electronHarness, MockBrowserWindow, MockWebContents } from './harness/electronMock'
 import { requireOrSkip, tryImportMain } from './harness/contractAdapters'
 
 vi.mock('electron', async () => {
@@ -15,10 +15,12 @@ import {
   installGoogleOAuthHeaderGuard,
   sanitizeGoogleRequestHeaders
 } from '@main/googleOAuthUaGuard'
-import { importProxyPool } from '@main/muse/accountProxy'
+import { importProxyPool, saveProxyConfig } from '@main/muse/accountProxy'
 import { planPoolAssignment, releasePoolSlot } from '@shared/proxyPool'
 import { cancelDotLogin, openDotLoginWindow } from '@main/dot/dotLogin'
 import { importDotCredentialsFromRaw } from '@main/dot/dotClient'
+import { registerDotIpc } from '@main/dot/dotIpc'
+import { DotAdapter } from '@adapters/dot/DotAdapter'
 import { cancelHarkLogin, openHarkLoginWindow } from '@main/hark/harkLogin'
 import { getProfile } from '@main/hark/harkClient'
 import { openGrokLoginWindow } from '@main/grok/grokLogin'
@@ -537,5 +539,79 @@ describe('Area 1: Account Login Trust, Online Sync & Multi-Account Isolation', (
     const hints = buildChromeClientHints('')
     expect(hints.secChUa).toContain('"136"')
     expect(cleanChromeUserAgentForGoogle('BotArk/0.12.1 Electron/45.0.0', '')).toContain('Chrome/136.0.0.0')
+  })
+
+  it('E2E-T2-A1-07: Dot Web Login Slow /dots Load vs Session Capture Race (#269)', async () => {
+    registerDotIpc()
+    const accountId = 'acc_dot_slow_load_269'
+    const botId = 'bot_dot_269'
+    const dotAdapter = new DotAdapter()
+    vi.spyOn(adapterRegistry, 'get').mockImplementation((id) => (id === 'dot' ? dotAdapter : undefined))
+    vi.spyOn(adapterRegistry, 'list').mockReturnValue([dotAdapter])
+    vi.stubGlobal('window', { electron: electronHarness.buildRendererBridge() })
+
+    useBotStore.setState({
+      bots: [{
+        id: botId,
+        name: 'Dot',
+        emoji: '🤖',
+        description: '',
+        platformId: 'dot',
+        groupId: 'grp_default',
+        accountIds: [accountId],
+        activeAccountId: accountId,
+        memory: [],
+        notes: '',
+        createdAt: 1,
+        unread: 0
+      } as Bot],
+      accounts: {
+        [accountId]: { id: accountId, platformId: 'dot', displayName: 'Dot', handle: accountId, status: 'offline' }
+      }
+    })
+
+    const ses = electronHarness.getSession(partitionForAccount(accountId))
+    const callOrder: string[] = []
+    const origSetProxy = ses.setProxy.bind(ses)
+    vi.spyOn(ses, 'setProxy').mockImplementation(async (cfg) => {
+      callOrder.push('setProxy')
+      await origSetProxy(cfg)
+    })
+    await saveProxyConfig(accountId, { mode: 'socks5h', host: '127.0.0.1', port: 7890 })
+    ses.fetchResponder = async (url) => {
+      if (url === 'https://chatgpt.com/api/auth/session') {
+        return Response.json({
+          accessToken: 'eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImRvdEBleGFtcGxlLmNvbSJ9.sig',
+          user: { email: 'dot@example.com', name: 'Dot' },
+          account: { id: 'acct_269', planType: 'pro' }
+        })
+      }
+      return Response.json({})
+    }
+
+    vi.spyOn(MockWebContents.prototype, 'loadURL').mockImplementation(function (this: MockWebContents, url: string) {
+      callOrder.push('loadURL')
+      this.currentUrl = url
+      queueMicrotask(() => this.emit('did-navigate', {}, url))
+      return new Promise<void>((_resolve, reject) => {
+        const owner = MockBrowserWindow.fromWebContents(this)!
+        owner.once('closed', () => {
+          reject(Object.assign(new Error(`ERR_FAILED (-2) loading '${url}'`), { code: 'ERR_FAILED', errno: -2 }))
+        })
+      })
+    })
+
+    const stopBridge = startAdapterBridge()
+    try {
+      await useBotStore.getState().openDotLogin(accountId)
+      const updated = useBotStore.getState().accounts[accountId]
+      expect(updated?.status).toBe('online')
+      expect(updated?.statusDetail).toBeUndefined()
+      expect(callOrder).toEqual(['setProxy', 'loadURL'])
+      expect(ses.setProxyCalls.at(-1)).toEqual({ proxyRules: 'socks5://127.0.0.1:7890', proxyBypassRules: '<local>' })
+    } finally {
+      stopBridge()
+      await cancelDotLogin(accountId)
+    }
   })
 })

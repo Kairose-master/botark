@@ -45,6 +45,15 @@ export type DotLoginEvent =
       windowClosed?: boolean
     }
 
+function isAbortedLoadError(error: unknown): boolean {
+  const err = error as { code?: unknown; errno?: unknown; message?: unknown } | null
+  return (
+    err?.code === 'ERR_ABORTED' ||
+    err?.errno === -3 ||
+    (typeof err?.message === 'string' && err.message.includes('ERR_ABORTED'))
+  )
+}
+
 const loginWindows = new Map<string, BrowserWindow>()
 const loginAttempts = new Map<string, symbol>()
 const loginChildWindows = new Map<string, Set<BrowserWindow>>()
@@ -333,7 +342,25 @@ export async function openDotLoginWindow(
     }
   })
 
-  await win.loadURL(DOT_LOGIN_URL)
+  try {
+    await win.loadURL(DOT_LOGIN_URL)
+  } catch (error) {
+    // Electron rejects an in-flight loadURL with ERR_FAILED (-2) when the window closes
+    // (e.g. pollSession captured /api/auth/session faster than /dots finished loading,
+    // or the user closed the window), and with ERR_ABORTED (-3) when a redirect or newer
+    // navigation supersedes the provisional load. Neither is a login failure.
+    if (
+      captured ||
+      win.isDestroyed() ||
+      loginWindows.get(accountId) !== win ||
+      loginAttempts.get(accountId) !== attempt ||
+      isAbortedLoadError(error)
+    ) {
+      return
+    }
+    console.error('[dot] openLogin load failed', error)
+    if (!getStoredDotAccount(accountId)?.accessToken) throw error
+  }
 }
 
 export async function cancelDotLogin(accountId: string): Promise<void> {

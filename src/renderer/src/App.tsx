@@ -34,6 +34,9 @@ const RoomInspectorPanel = lazy(() =>
   import('@/rooms/RoomInspectorPanel').then(({ RoomInspectorPanel }) => ({ default: RoomInspectorPanel }))
 )
 const InfoPanel = lazy(() => import('@/components/info/InfoPanel').then(({ InfoPanel }) => ({ default: InfoPanel })))
+const PeerRoomInspectorPanel = lazy(() =>
+  import('@/components/peers/PeerRoomInspectorPanel').then(({ PeerRoomInspectorPanel }) => ({ default: PeerRoomInspectorPanel }))
+)
 const WorkspaceCanvas = lazy(() => import('@/components/canvas/WorkspaceCanvas').then(({ WorkspaceCanvas }) => ({ default: WorkspaceCanvas })))
 const AddBotDialog = lazy(() => import('@/components/add-bot/AddBotDialog').then(({ AddBotDialog }) => ({ default: AddBotDialog })))
 const OnboardingDialog = lazy(() =>
@@ -68,13 +71,14 @@ export default function App() {
   const pairingOpen = usePeerSelection((s) => s.pairingOpen)
   const activeRoom = useRooms((s) => s.rooms.find((r) => r.id === selectedBotId))
   const roomSelected = selectedBotId === 'room-create' || Boolean(activeRoom)
-  // Details slide open next to a selected bot or active collaboration room (and not while in Settings or Canvas).
+  const peerRoomSelected = Boolean(selectedPeerRoomId && !selectedPeerId && !creatingPeerRoom)
+  // Details slide open next to a selected bot, collaboration room, or peer group room (and not while in Settings or Canvas).
   const infoOpen = useBotStore(
     (s) =>
       !s.settingsOpen &&
       !s.canvasOpen &&
       s.infoPanelOpen &&
-      (s.bots.some((b) => b.id === s.selectedBotId) || Boolean(activeRoom))
+      (s.bots.some((b) => b.id === s.selectedBotId) || Boolean(activeRoom) || peerRoomSelected)
   )
   const setAddBotOpen = useBotStore((s) => s.setAddBotOpen)
 
@@ -287,7 +291,7 @@ export default function App() {
           asideOpen={infoOpen}
           sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
           main={
-            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : canvasOpen ? 'canvas' : selectedPeerRoomId ?? selectedPeerId ?? selectedBotId}>
+            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : canvasOpen ? 'canvas' : selectedPeerRoomId ? `peer-room:${selectedPeerRoomId}` : selectedPeerId ?? selectedBotId}>
               <Suspense fallback={null}>
                 {settingsOpen ? <SettingsView /> : canvasOpen ? (
                   <ErrorBoundary surface={desktopCopy("工作台", "Workspace")} resetKey="canvas">
@@ -298,9 +302,18 @@ export default function App() {
             </ErrorBoundary>
           }
           aside={
-            <ErrorBoundary surface={desktopCopy("右侧面板", "Right-side panel")} resetKey={selectedBotId}>
+            <ErrorBoundary
+              surface={desktopCopy("右侧面板", "Right-side panel")}
+              resetKey={selectedPeerRoomId ? `peer-room:${selectedPeerRoomId}` : selectedBotId}
+            >
               <Suspense fallback={null}>
-                {activeRoom ? <RoomInspectorPanel room={activeRoom} /> : <OnDemandMount open={infoOpen}><InfoPanel /></OnDemandMount>}
+                {activeRoom ? (
+                  <RoomInspectorPanel room={activeRoom} />
+                ) : selectedPeerRoomId && !creatingPeerRoom ? (
+                  <PeerRoomInspectorPanel key={selectedPeerRoomId} roomId={selectedPeerRoomId} />
+                ) : (
+                  <OnDemandMount open={infoOpen}><InfoPanel /></OnDemandMount>
+                )}
               </Suspense>
             </ErrorBoundary>
           }

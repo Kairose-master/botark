@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { adapterRegistry } from '@adapters/registry'
 import type { AdapterListener, MuseApproval, PlatformAdapter, PlatformId } from '@adapters/types'
 import { useRooms } from '@/rooms/roomStore'
+import type { CollabRoom } from '@/rooms/model'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot, BotAccount } from '@/types'
@@ -580,4 +581,104 @@ describe('WorkspaceCanvas Decision Inbox integration', () => {
     expect(state.webSessionByBot.prev_bot).toBe(true)
     expect(refreshSpy.mock.calls.filter(([id]) => id === 'bot_hermes').length).toBeLessThanOrEqual(1)
   })
+
+  it('renders group rooms in the workbench card with local rooms and platform group chats, and opens a local room on click', async () => {
+    const room: CollabRoom = {
+      id: 'room-launch',
+      title: 'Launch Room',
+      members: [
+        { botId: 'bot_hermes', accountId: 'acct-bot_hermes', platform: 'hermes', name: 'Hermes', cursor: 0 },
+        { botId: 'bot_muse', accountId: 'acct-bot_muse', platform: 'meta-muse', name: 'Muse', cursor: 0 }
+      ],
+      messages: [{ id: 'm1', author: 'Muse', authorBotId: 'bot_muse', text: 'Ready to launch', createdAt: 100 }],
+      mode: 'auto',
+      limit: 6,
+      brief: '',
+      unread: 2
+    }
+    useRooms.setState({ rooms: [room], speakers: {} })
+    useBotStore.setState((s) => ({
+      bots: [
+        ...s.bots,
+        { ...makeBot('bot_group', 'grok'), name: 'Research Room', isGroup: true, unread: 3 }
+      ],
+      accounts: {
+        ...s.accounts,
+        'acct-bot_group': makeAccount('acct-bot_group', 'grok')
+      },
+      messages: {
+        ...s.messages,
+        bot_group: [{
+          id: 'g1',
+          botId: 'bot_group',
+          accountId: 'acct-bot_group',
+          role: 'bot',
+          text: 'Group update ready',
+          createdAt: 50
+        }]
+      },
+      canvasOpen: true
+    }))
+    await mountCanvas()
+
+    const card = allNodes(host).find((node) => node.attributes?.['data-testid'] === 'workspace-rooms')!
+    expect(card).toBeDefined()
+    expect(card.textContent).toContain('Group rooms')
+    expect(card.textContent).toContain('Launch Room')
+    expect(card.textContent).toContain('Ready to launch')
+    expect(card.textContent).toContain('Research Room')
+    expect(card.textContent).toContain('Group update ready')
+    expect(card.textContent).toContain('2 Members')
+    expect(allNodes(card).some((node) => node.textContent.trim() === '2' || node.textContent.trim() === '3')).toBe(true)
+
+    const localButton = allNodes(card).find((node) =>
+      node.nodeName === 'BUTTON' && node.attributes?.['data-workspace-room'] === 'local:room-launch'
+    )!
+    expect(localButton).toBeDefined()
+    await act(async () => {
+      localButton.dispatchEvent(new Event('click', { bubbles: true }))
+      await Promise.resolve()
+    })
+    expect(useBotStore.getState().canvasOpen).toBe(false)
+    expect(useBotStore.getState().selectedBotId).toBe('room-launch')
+  })
+
+  it('shows media-only previews for local rooms in the workbench group rooms card', async () => {
+    const base = {
+      members: [],
+      mode: 'auto' as const,
+      limit: 6,
+      brief: ''
+    }
+    const rooms: CollabRoom[] = [
+      {
+        ...base,
+        id: 'room-image',
+        title: 'Image Room',
+        messages: [{ id: 'i1', author: 'Muse', authorBotId: 'bot_muse', text: '', media: [{ kind: 'image', path: '/tmp/photo.png' }], createdAt: 10 }]
+      },
+      {
+        ...base,
+        id: 'room-video',
+        title: 'Video Room',
+        messages: [{ id: 'v1', author: 'Muse', authorBotId: 'bot_muse', text: '', media: [{ kind: 'file', path: '/tmp/demo.mp4', name: 'demo.mp4' }], createdAt: 20 }]
+      },
+      {
+        ...base,
+        id: 'room-file',
+        title: 'File Room',
+        messages: [{ id: 'f1', author: 'Muse', authorBotId: 'bot_muse', text: '', media: [{ kind: 'file', path: '/tmp/report.pdf', name: 'report.pdf' }], createdAt: 30 }]
+      }
+    ]
+    useRooms.setState({ rooms, speakers: {} })
+    useBotStore.setState({ canvasOpen: true })
+    await mountCanvas()
+
+    const card = allNodes(host).find((node) => node.attributes?.['data-testid'] === 'workspace-rooms')!
+    expect(card).toBeDefined()
+    expect(card.textContent).toContain('[Image] photo.png')
+    expect(card.textContent).toContain('[Video] demo.mp4')
+    expect(card.textContent).toContain('report.pdf')
+  })
+
 })

@@ -45,6 +45,7 @@ export class DotAdapter implements PlatformAdapter {
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
   private readonly disconnected = new Set<string>()
+  private readonly signInGenerations = new Map<string, number>()
   private readonly connectionChecks = new Map<string, symbol>()
   private readonly pendingTurns = new Map<string, {
     id: string
@@ -193,6 +194,7 @@ export class DotAdapter implements PlatformAdapter {
 
     if (event.type === 'login') {
       if (event.signedIn) {
+        this.signInGenerations.set(event.accountId, (this.signInGenerations.get(event.accountId) ?? 0) + 1)
         this.disconnected.delete(event.accountId)
         this.emit({
           type: 'login',
@@ -305,6 +307,7 @@ export class DotAdapter implements PlatformAdapter {
     if (!bridge?.openLogin) {
       throw new AdapterError('unsupported', 'Dot login needs the Electron app')
     }
+    const startGeneration = this.signInGenerations.get(accountId) ?? 0
     this.setStatus(accountId, 'offline', '在弹窗完成 ChatGPT 登录，或导入 AT / RT 凭据')
     try {
       const status = await bridge.openLogin({ accountId })
@@ -315,6 +318,9 @@ export class DotAdapter implements PlatformAdapter {
       }
       return this.getStatus(accountId)
     } catch (error) {
+      if ((this.signInGenerations.get(accountId) ?? 0) > startGeneration) {
+        return 'online'
+      }
       const detail = error instanceof Error ? error.message : String(error)
       this.setStatus(accountId, 'error', detail)
       return 'error'

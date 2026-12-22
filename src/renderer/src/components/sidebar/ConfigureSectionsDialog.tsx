@@ -5,7 +5,6 @@ import { Dialog } from '@/components/ui/Dialog'
 import { IconButton } from '@/components/ui/IconButton'
 import { useBotStore } from '@/store/botStore'
 import { t } from '@/lib/i18n'
-import { isGroupChatBot } from '@/lib/sidebarSections'
 
 /** Show localized built-in section names without changing stored values. */
 function sectionDisplayName(name: string): string {
@@ -68,7 +67,7 @@ export function ConfigureSectionsDialog({ open, onOpenChange }: ConfigureSection
     >
       <ul className="flex flex-col gap-2">
         {groups.map((group) => {
-          const count = bots.filter((b) => b.groupId === group.id && !isGroupChatBot(b)).length
+          const count = bots.filter((b) => b.groupId === group.id).length
           const only = groups.length <= 1
           return (
             <li key={group.id} className="flex items-center gap-2 rounded-xl border border-line bg-surface px-2.5 py-2">

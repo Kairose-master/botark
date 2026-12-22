@@ -1,19 +1,18 @@
-import { memo, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { memo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import type { ConnectionStatus } from '@adapters/types'
-import { FolderInput, Pin, PinOff, Palette, MoreHorizontal, Pencil, Trash2 } from 'lucide-react'
+import { FolderInput, Pin, PinOff, Palette, Pencil, Trash2 } from 'lucide-react'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { InlineEdit } from '@/components/ui/InlineEdit'
-import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
+import { MenuItem, MenuLabel, MenuSeparator } from '@/components/ui/Menu'
 import { cn } from '@/lib/cn'
 import { previewTextSnippet } from '@/lib/format'
-import { useOverlayLock } from '@/lib/overlay'
-import { isGroupChatBot } from '@/lib/sidebarSections'
 import { useBotStore } from '@/store/botStore'
 import type { Bot, BotActivity, ChatMessage } from '@/types'
 import { t } from '@/lib/i18n'
+import { SidebarRow, type SidebarRowLayout } from './SidebarRow'
 
-export type BotRowLayout = 'expanded' | 'pinned' | 'collapsed'
+export type BotRowLayout = SidebarRowLayout
 
 interface BotListItemProps {
   bot: Bot
@@ -36,7 +35,7 @@ function activityPhrase(activity: BotActivity | undefined): string {
 
 const shortDateFormatter = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
 
-function formatShortTime(ts?: number): string {
+export function formatShortTime(ts?: number): string {
   if (!ts) return ''
   const diff = Date.now() - ts
   const min = Math.floor(diff / 60_000)
@@ -94,24 +93,6 @@ export const BotListItem = memo(function BotListItem({
   const isPinnedTile = layout === 'pinned'
   const isCollapsedRail = layout === 'collapsed'
 
-  // Keep the native WebContentsView detached for the whole menu → inline rename
-  // handoff. If the view re-attaches while the input is open, Electron moves
-  // native focus to it ~750ms later and the input blurs shut before the user
-  // can type. Holding one lock across both states avoids the re-attach.
-  useOverlayLock(!isCollapsedRail && (menuOpen || renaming))
-
-  // Rows live inside a draggable <li>/tile; disable dragging while renaming so
-  // selecting text in the input doesn't start a row drag.
-  useEffect(() => {
-    if (!renaming) return
-    const draggableParent = rootRef.current?.parentElement
-    if (!draggableParent?.draggable) return
-    draggableParent.draggable = false
-    return () => {
-      draggableParent.draggable = true
-    }
-  }, [renaming])
-
   const preview = previewText(last, typing, activity)
   const live = Boolean(activityPhrase(activity))
   const isWorking = typing || live
@@ -144,242 +125,109 @@ export const BotListItem = memo(function BotListItem({
     requestAnimationFrame(() => rowRef.current?.focus())
   }
 
-  const body = isPinnedTile ? (
+  const titleEditor = (
+    <InlineEdit
+      value={bot.name}
+      label={t('Bot name')}
+      className={isPinnedTile ? 'mt-1.5 h-7 px-1 text-center text-[12px] leading-4' : '-ml-1.5 text-[14px]'}
+      onCommit={(name) => renameBot(bot.id, name)}
+      onDone={handleRenameDone}
+    />
+  )
+
+  const menuContent = (
     <>
-      <div className="relative flex items-center justify-center pt-1">
-        <BotAvatar
-          emoji={bot.emoji}
-          seed={bot.id}
-          avatar={bot.avatar}
-          avatarShape={bot.avatarShape}
-          avatarColor={bot.avatarColor}
-          platformId={bot.platformId}
-          status={status}
-          isWorking={isWorking}
-          gaze={gaze}
-          pokeSignal={pokeSignal}
-          size="xl"
-          ringClassName="ring-canvas"
-        />
-        {bot.unread > 0 && (
-          <span className="absolute -top-0.5 -right-1 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent-600 px-1 text-[10px] font-semibold text-white tabular-nums shadow-soft">
-            {bot.unread > 99 ? '99+' : bot.unread}
-          </span>
-        )}
-      </div>
-      {renaming ? (
-        <InlineEdit
-          value={bot.name}
-          label={t('Bot name')}
-          className="mt-1.5 h-7 px-1 text-center text-[12px] leading-4"
-          onCommit={(name) => renameBot(bot.id, name)}
-          onDone={handleRenameDone}
-        />
-      ) : (
-        <span className="mt-1.5 block w-full truncate text-center text-[12px] leading-4 font-medium text-ink">
-          {bot.name}
-        </span>
+      <MenuItem onSelect={() => togglePinBot(bot.id)}>
+        {bot.pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />} {bot.pinned ? t('Unpin') : t('Pin')}
+      </MenuItem>
+      <MenuItem
+        onSelect={() => {
+          setMenuOpen(false)
+          setRenaming(true)
+        }}
+      >
+        <Pencil aria-hidden /> {t('Rename')}
+      </MenuItem>
+      <MenuItem onSelect={() => setAvatarEditorOpen(true)}>
+        <Palette aria-hidden /> {t('Bot appearance')}
+      </MenuItem>
+      {groups.length > 1 && (
+        <>
+          <MenuSeparator />
+          <MenuLabel>{t('Move to section')}</MenuLabel>
+          {groups
+            .filter((g) => g.id !== bot.groupId)
+            .map((g) => (
+              <MenuItem key={g.id} onSelect={() => moveBotToGroup(bot.id, g.id)}>
+                <FolderInput aria-hidden /> {g.name || t('Unallocated')}
+              </MenuItem>
+            ))}
+        </>
       )}
-    </>
-  ) : isCollapsedRail ? (
-    <div className="relative flex items-center justify-center">
-      <BotAvatar
-        emoji={bot.emoji}
-        seed={bot.id}
-        avatar={bot.avatar}
-        avatarShape={bot.avatarShape}
-        avatarColor={bot.avatarColor}
-        platformId={bot.platformId}
-        status={status}
-        isWorking={isWorking}
-        gaze={gaze}
-        pokeSignal={pokeSignal}
-        size="md"
-        ringClassName="ring-canvas"
-      />
-      {bot.unread > 0 && (
-        <span className="absolute -top-1 -right-1 grid h-4 min-w-4 place-items-center rounded-full bg-accent-600 px-1 text-[10px] font-semibold text-white tabular-nums">
-          {bot.unread > 9 ? '9+' : bot.unread}
-        </span>
-      )}
-    </div>
-  ) : (
-    <>
-      <BotAvatar
-        emoji={bot.emoji}
-        seed={bot.id}
-        avatar={bot.avatar}
-        avatarShape={bot.avatarShape}
-        avatarColor={bot.avatarColor}
-        platformId={bot.platformId}
-        status={status}
-        isWorking={isWorking}
-        gaze={gaze}
-        pokeSignal={pokeSignal}
-        size="md"
-        ringClassName="ring-canvas"
-      />
-      <span className="min-w-0 flex-1">
-        {renaming ? (
-          <InlineEdit
-            value={bot.name}
-            label={t('Bot name')}
-            className="-ml-1.5 text-[14px]"
-            onCommit={(name) => renameBot(bot.id, name)}
-            onDone={handleRenameDone}
-          />
-        ) : (
-          <span className="flex items-baseline justify-between gap-1.5">
-            <span className="truncate text-[14px] leading-5 font-medium text-ink">{bot.name}</span>
-            {timeLabel && (
-              <span className="shrink-0 text-[11px] leading-4 text-ink-faint tabular-nums group-hover:opacity-0">
-                {timeLabel}
-              </span>
-            )}
-          </span>
-        )}
-        {preview ? (
-          <span
-            className={cn(
-              'block truncate text-[12.5px] leading-[17px]',
-              isWorking ? 'shimmer-text font-medium' : 'text-ink-secondary'
-            )}
-          >
-            {preview}
-          </span>
-        ) : (
-          <span className="block truncate text-[12px] leading-[17px] text-ink-faint">
-            {status === 'offline' ? t('Offline') : t('Idle')}
-          </span>
-        )}
-      </span>
-      {bot.unread > 0 && (
-        <span
-          className={cn(
-            'grid h-[18px] min-w-[18px] shrink-0 place-items-center rounded-full bg-accent-600 px-1.5 text-[11px] font-medium text-white tabular-nums transition-opacity duration-100 group-focus-within:opacity-0 group-hover:opacity-0',
-            menuOpen && 'opacity-0'
-          )}
-        >
-          {bot.unread > 99 ? '99+' : bot.unread}
-        </span>
-      )}
+      <MenuSeparator />
+      <MenuItem
+        danger
+        className={cn(confirmDelete && 'bg-status-error/10 data-[highlighted]:bg-status-error/15')}
+        onSelect={(event) => {
+          if (!confirmDelete) {
+            event.preventDefault()
+            setConfirmDelete(true)
+            return
+          }
+          void removeBot(bot.id)
+        }}
+      >
+        <Trash2 aria-hidden /> {confirmDelete ? t('Click again to delete') : t('Delete bot')}
+      </MenuItem>
     </>
   )
 
-  const rowClass = isPinnedTile
-    ? cn(
-        'press flex w-full flex-col items-center justify-center rounded-2xl px-2 py-2.5 transition-colors duration-[120ms]',
-        selected ? 'bg-active shadow-hairline' : 'bg-ink/[0.035] hover:bg-hover',
-        menuOpen && !selected && 'bg-hover'
-      )
-    : isCollapsedRail
-      ? cn(
-          'press flex size-11 items-center justify-center rounded-xl transition-colors duration-[120ms]',
-          selected ? 'bg-active' : 'hover:bg-hover'
-        )
-      : cn(
-          'flex min-h-[54px] w-full items-center gap-2.5 rounded-[11px] p-2 pr-3 text-left transition-colors duration-[120ms]',
-          selected ? 'bg-active' : 'hover:bg-hover',
-          menuOpen && !selected && 'bg-hover'
-        )
-
   return (
-    <div
-      ref={rootRef}
-      className={cn('group relative', fresh && 'animate-step-in')}
-      onPointerMove={handlePointerMove}
-      onPointerLeave={handlePointerLeave}
-      onContextMenu={(event) => {
-        if (renaming || isCollapsedRail) return
-        event.preventDefault()
-        setMenuOpen(true)
-      }}
-    >
-      {renaming && !isCollapsedRail ? (
-        <div className={rowClass}>{body}</div>
-      ) : (
-        <button
-          ref={rowRef}
-          type="button"
-          data-bot-row
-          title={isCollapsedRail ? bot.name : undefined}
-          onClick={handleSelect}
-          aria-current={selected ? 'page' : undefined}
-          className={cn(rowClass, 'focus-visible:outline-offset-[-2px]')}
-        >
-          {body}
-        </button>
-      )}
-
-      {!renaming && !isCollapsedRail && (
-        <Menu
-          open={menuOpen}
-          onOpenChange={(open) => {
-            setMenuOpen(open)
-            if (!open) setConfirmDelete(false)
-          }}
-        >
-          <MenuTrigger
-            aria-label={`Actions for ${bot.name}`}
-            className={cn(
-              'press-icon absolute grid size-6 place-items-center rounded-full text-ink-secondary',
-              isPinnedTile ? 'top-1.5 right-1.5' : 'top-1/2 right-2 size-7 -translate-y-1/2',
-              'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100',
-              'hover:bg-active hover:text-ink data-[state=open]:bg-active'
-            )}
-          >
-            <MoreHorizontal className="size-3.5" />
-          </MenuTrigger>
-          <MenuContent align="start" side="bottom" className="min-w-48">
-            {(!isGroupChatBot(bot) || bot.pinned) && (
-              <MenuItem onSelect={() => togglePinBot(bot.id)}>
-                {bot.pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />} {bot.pinned ? t('Unpin') : t('Pin')}
-              </MenuItem>
-            )}
-            <MenuItem
-              onSelect={() => {
-                setMenuOpen(false)
-                setRenaming(true)
-              }}
-            >
-              <Pencil aria-hidden /> {t('Rename')}
-            </MenuItem>
-            <MenuItem onSelect={() => setAvatarEditorOpen(true)}>
-              <Palette aria-hidden /> {t('Bot appearance')}
-            </MenuItem>
-            {groups.length > 1 && !isGroupChatBot(bot) && (
-              <>
-                <MenuSeparator />
-                <MenuLabel>{t('Move to section')}</MenuLabel>
-                {groups
-                  .filter((g) => g.id !== bot.groupId)
-                  .map((g) => (
-                    <MenuItem key={g.id} onSelect={() => moveBotToGroup(bot.id, g.id)}>
-                      <FolderInput aria-hidden /> {g.name || t('Unallocated')}
-                    </MenuItem>
-                  ))}
-              </>
-            )}
-            <MenuSeparator />
-            <MenuItem
-              danger
-              className={cn(confirmDelete && 'bg-status-error/10 data-[highlighted]:bg-status-error/15')}
-              onSelect={(event) => {
-                if (!confirmDelete) {
-                  event.preventDefault()
-                  setConfirmDelete(true)
-                  return
-                }
-                void removeBot(bot.id)
-              }}
-            >
-              <Trash2 aria-hidden /> {confirmDelete ? t('Click again to delete') : t('Delete bot')}
-            </MenuItem>
-          </MenuContent>
-        </Menu>
-      )}
-
+    <>
+      <SidebarRow
+        layout={layout}
+        selected={selected}
+        menuOpen={menuOpen}
+        onMenuOpenChange={(open) => {
+          setMenuOpen(open)
+          if (!open) setConfirmDelete(false)
+        }}
+        menuTriggerLabel={`Actions for ${bot.name}`}
+        menuContent={menuContent}
+        menuContentClassName="min-w-48"
+        renaming={renaming}
+        title={bot.name}
+        titleEditor={titleEditor}
+        timeLabel={isPinnedTile || isCollapsedRail ? undefined : timeLabel}
+        preview={isPinnedTile || isCollapsedRail ? undefined : preview}
+        previewWorking={isWorking}
+        fallback={status === 'offline' ? t('Offline') : t('Idle')}
+        unread={bot.unread}
+        avatar={(
+          <BotAvatar
+            emoji={bot.emoji}
+            seed={bot.id}
+            avatar={bot.avatar}
+            avatarShape={bot.avatarShape}
+            avatarColor={bot.avatarColor}
+            platformId={bot.platformId}
+            status={status}
+            isWorking={isWorking}
+            gaze={gaze}
+            pokeSignal={pokeSignal}
+            size={isPinnedTile ? 'xl' : 'md'}
+            ringClassName="ring-canvas"
+          />
+        )}
+        onClick={handleSelect}
+        titleAttr={isCollapsedRail ? bot.name : undefined}
+        rowRef={rowRef}
+        rootRef={rootRef}
+        fresh={fresh}
+        onPointerMove={handlePointerMove}
+        onPointerLeave={handlePointerLeave}
+      />
       <BotAvatarEditorDialog bot={bot} open={avatarEditorOpen} onOpenChange={setAvatarEditorOpen} />
-    </div>
+    </>
   )
 })

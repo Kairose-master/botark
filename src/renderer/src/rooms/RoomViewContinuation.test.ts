@@ -229,6 +229,15 @@ type TestNode = {
   dispatchEvent: (event: unknown) => boolean
 }
 
+function findByAttr(root: TestNode, name: string): TestNode | undefined {
+  if (root.attributes?.[name] !== undefined) return root
+  for (const child of root.childNodes) {
+    const found = findByAttr(child, name)
+    if (found) return found
+  }
+  return undefined
+}
+
 function findContinueButton(root: TestNode): TestNode | undefined {
   const walk = (node: TestNode): TestNode | undefined => {
     if (node.attributes?.['data-testid'] === 'room-continue-rounds') return node
@@ -351,4 +360,18 @@ describe('RoomView round-limit continuation banner (#249)', () => {
     expect(button).toBeDefined()
     expect(button!.textContent).toBe(translate(locale, 'Continue for {count} more rounds', { count: 2 }))
   })
+
+  it('shows @speaker Replying… in the room header capsule instead of the member count while a member is speaking', async () => {
+    useRooms.setState((s) => ({ speakers: { ...s.speakers, 'room-cont': 'Muse' } }))
+    root = createRoot(container as unknown as Element)
+    await act(async () => {
+      root!.render(createElement(RoomView, { id: 'room-cont' }))
+    })
+    const capsule = findByAttr(container, 'data-room-header-capsule')
+    expect(capsule).toBeDefined()
+    const status = findByAttr(capsule!, 'data-capsule-status')
+    expect(status?.textContent).toBe('@Muse Replying…')
+    expect(status?.textContent).not.toContain('Members')
+  })
+
 })

@@ -393,7 +393,7 @@ describe('ConfigureSectionsDialog', () => {
     expect(useBotStore.getState().groups[0]!.name).toBe('Alpha')
   })
 
-  it('counts only workspace-visible bots in each section', async () => {
+  it('counts every visible workspace entry, including platform group chats, in each section', async () => {
     const base = {
       emoji: '🤖',
       description: '',
@@ -431,6 +431,6 @@ describe('ConfigureSectionsDialog', () => {
     const counts = allNodes(container)
       .filter((node) => node.nodeName === 'LI')
       .map((node) => node.textContent.trim())
-    expect(counts).toEqual(['1', '0'])
+    expect(counts).toEqual(['2', '0'])
   })
 })

@@ -67,6 +67,12 @@ export interface CollabRoom {
   id: string
   title: string
   pinned?: boolean
+  /** Local unread bot replies since the room was last opened. */
+  unread?: number
+  /** Optional local room appearance (photo or Grok Bot character). */
+  avatar?: string
+  avatarShape?: string
+  avatarColor?: string
   members: RoomMember[]
   messages: RoomMessage[]
   mode: 'manual' | 'auto'
@@ -314,6 +320,24 @@ function messageWithReferences(message: RoomMessage, text = message.text): strin
   return [text, ...(message.references ?? []).map((ref) =>
     `[Reference: ${ref.label}]\n${ref.text}`
   )].join('\n\n')
+}
+
+/** Human-readable label for media-only room messages, matching sidebar previews. */
+export function roomMediaPreview(media: readonly ChatMediaPart[] | undefined): string {
+  const first = media?.[0]
+  if (!first) return ''
+  const path = first.path || ''
+  const rawName = first.name?.trim() ||
+    (!/^data:/i.test(path) ? path.split(/[\\/]/).filter(Boolean).at(-1)?.split(/[?#]/)[0] : '') ||
+    ''
+  const mime = (first.mimeType || '').toLowerCase()
+  const isVideo = mime.startsWith('video/') || /^data:video\//i.test(path) ||
+    /\.(mp4|m4v|webm|mov|mkv|avi)(?:[?#].*)?$/i.test(rawName || path)
+  const isImage = first.kind === 'image' || mime.startsWith('image/') || /^data:image\//i.test(path) ||
+    /\.(png|jpe?g|gif|webp|svg|avif|bmp)(?:[?#].*)?$/i.test(rawName || path)
+  if (isImage) return rawName ? `[Image] ${rawName}` : '[Image]'
+  if (isVideo) return rawName ? `[Video] ${rawName}` : '[Video]'
+  return rawName ? `📎 ${rawName}` : '📎 Attachment'
 }
 
 export function isHumanRoomMessage(message: RoomMessage): boolean {

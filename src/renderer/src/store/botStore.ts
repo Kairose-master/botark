@@ -10,9 +10,12 @@ import type { MobileSendCommand, MobileSendResult } from '@shared/mobileSync'
 import { asObj, trimStr } from '@shared/parse'
 import { createSeed } from '@/data/seed'
 import { t } from '@/lib/i18n'
+import { buildWorkspaceNavigationItems, localRoomsSnapshot } from '@/lib/workspaceNavigation'
 import type { AccountDraft, Bot, BotAccount, BotGroup, ChatMessage, ChatReplyTarget, NewBotInput } from '@/types'
 import { clearActiveTurnSessions, getEventBot, hasActiveTurnSession, trackActiveTurnSession } from '@/services/sessionEvents'
 import { usePeerSelection } from '@/services/peerSelection'
+import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import {
   disambiguateDsBotName, disambiguateGrokBotName, dsBotNamesForOtherAccounts, grokNamesForOtherAccounts,
   isCuePlaceholderAgentId, isGenericDsBotName, isGenericGrokName, materializeAccounts,
@@ -1555,11 +1558,34 @@ export const useBotStore = create<BotHubState>()(
 
     selectAdjacentBot: (offset) => {
       const state = get()
-      const ordered = state.groups.flatMap((g) => state.bots.filter((b) => b.groupId === g.id))
+      const ordered = buildWorkspaceNavigationItems({
+        groups: state.groups,
+        bots: state.bots,
+        localRooms: localRoomsSnapshot(),
+        peerRooms: usePeerSyncState.getState?.().state?.rooms ?? [],
+        peerPinned: usePeerRoomPrefs.getState?.().pinned ?? {}
+      })
       if (ordered.length === 0) return
-      const index = ordered.findIndex((b) => b.id === state.selectedBotId)
+      const selectedPeerRoomId = usePeerSelection.getState().selectedRoomId
+      const index = ordered.findIndex((item) =>
+        item.kind === 'peerRoom'
+          ? selectedPeerRoomId === item.id
+          : state.selectedBotId === item.id
+      )
       const next = ordered[(index + offset + ordered.length) % ordered.length]
-      if (next) get().selectBot(next.id)
+      if (!next) return
+      if (next.kind === 'peerRoom') {
+        usePeerSelection.getState().selectRoom(next.id)
+        set({
+          selectedBotId: null,
+          settingsOpen: false,
+          canvasOpen: false,
+          webSessionOpen: false,
+          webSessionTargetUrl: null
+        })
+      } else {
+        get().selectBot(next.id)
+      }
     },
 
     addBot: (input) => {

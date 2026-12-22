@@ -23,6 +23,11 @@ function useDotConnected(accountId: string): boolean {
   })
 }
 
+function recoverStaleDotError(accountId: string): void {
+  const store = useBotStore.getState()
+  if (store.accounts[accountId]?.status === 'error') void store.connectAccount(accountId)
+}
+
 /**
  * 1. Dot Credentials (ChatGPT browser login or AT / RT / JSON import) & Rate Limits (`account/rateLimits/read`)
  */
@@ -84,6 +89,7 @@ export function DotCredentialsAndQuotaSection({
       if (st.signedIn) {
         const rlRes = await dot.rpc({ accountId, op: 'rateLimits' }).catch(() => null)
         if (request !== credentialsRefresh.current) return
+        if (rlRes?.ok) recoverStaleDotError(accountId)
         if (rlRes && rlRes.ok && rlRes.data && typeof rlRes.data === 'object') {
           const root = asObj(rlRes.data) || {}
           const rl = asObj(root['rateLimits']) || root
@@ -326,6 +332,7 @@ export function DotOrbitProfilesSection({
 
       const res = await dotBridge.rpc({ accountId, op: 'listDots', ensureDefault: false })
       if (generation !== requestGeneration.current) return
+      if (res.ok) recoverStaleDotError(accountId)
       if (res.ok && res.data && typeof res.data === 'object') {
         const d = res.data as {
           items?: typeof dots
