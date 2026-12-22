@@ -7,6 +7,7 @@ import org.junit.Test
 class UiTextTest {
 
     private fun ja(zh: String): String = UiText.tr(zh, isJapanese = true)
+    private fun ko(zh: String): String = UiText.tr(zh, AppLanguage.KO)
 
     @Test
     fun roomMemberCountRulesPreferSpecificPatternsOverGenericFallback() {
@@ -51,5 +52,71 @@ class UiTextTest {
     fun nonJapaneseLocaleKeepsChineseSource() {
         assertEquals("离线 · 3 位成员", UiText.tr("离线 · 3 位成员", isJapanese = false))
         assertEquals("决策收件箱", UiText.tr("决策收件箱", isJapanese = false))
+    }
+
+    @Test
+    fun roomMemberCountRulesTranslateToKorean() {
+        assertEquals("턴 2/5 · 멤버 3명", ko("第 2/5 轮 · 3 位成员"))
+        assertEquals("MacBook Pro · 멤버 4명", ko("MacBook Pro · 4 位成员"))
+        assertEquals("오프라인 · 멤버 3명", ko("离线 · 3 位成员"))
+        assertEquals(
+            "멤버 ${CreateRoomRequest.MIN_MEMBERS}–${CreateRoomRequest.MAX_MEMBERS}명 선택",
+            ko("选择 ${CreateRoomRequest.MIN_MEMBERS}–${CreateRoomRequest.MAX_MEMBERS} 位成员")
+        )
+        assertEquals("멤버 2–4명을 선택해 주세요", ko("请选择 2–4 位成员"))
+        assertEquals("멤버 2–6명을 선택해 주세요", ko("请选择 2–6 位成员"))
+        assertEquals("멤버 3명", ko("3 位成员"))
+    }
+
+    @Test
+    fun decisionInboxAndApprovalStringsTranslateToKorean() {
+        assertEquals("결정 보관함", ko("决策收件箱"))
+        assertEquals("대기 중인 결정이 없어요", ko("暂无待处理决策"))
+        assertEquals("이미 처리됨", ko("已被处理"))
+        assertEquals("만료됨", ko("已过期"))
+        assertEquals("방금", ko("刚刚"))
+        assertEquals("5분 전", ko("5 分钟前"))
+        assertEquals("2시간 전", ko("2 小时前"))
+        assertEquals("1일 전", ko("1 天前"))
+        assertEquals("한 번만 허용", ko("允许一次"))
+        assertEquals("이 작업에 허용", ko("本次任务允许"))
+        assertEquals("항상 허용", ko("始终允许"))
+        assertEquals("항상 거부", ko("始终拒绝"))
+        assertEquals("확인", ko("确认"))
+        assertEquals("결정을 제출하지 못했어요(HTTP 500)", ko("决策提交失败（HTTP 500）"))
+        assertEquals("처리됨 · 한 번만 허용", ko("已处理 · 한 번만 허용"))
+        assertEquals("대화방", ko("协作群"))
+        assertEquals("승인", ko("审批"))
+        assertEquals("스캔하여 페어링", ko("扫码配对"))
+    }
+
+    @Test
+    fun koreanAndJapaneseCoverTheSameSourceKeys() {
+        val samples = listOf(
+            "协作群", "审批", "同步", "对话", "关闭", "取消", "允许一次",
+            "决策收件箱", "管理员调度", "扫码配对", "个人智能体", "离线只读"
+        )
+        for (zh in samples) {
+            val japanese = ja(zh)
+            val korean = ko(zh)
+            assertEquals("Japanese should translate $zh", true, japanese != zh)
+            assertEquals("Korean should translate $zh", true, korean != zh)
+            assertEquals("Korean should not keep Japanese $zh", true, korean != japanese)
+        }
+    }
+
+    @Test
+    fun detectAppLanguageMapsJapaneseAndKoreanTags() {
+        assertEquals(AppLanguage.JA, detectAppLanguage(java.util.Locale.JAPAN))
+        assertEquals(AppLanguage.KO, detectAppLanguage(java.util.Locale.KOREA))
+        assertEquals(AppLanguage.KO, detectAppLanguage(java.util.Locale.forLanguageTag("ko-KR")))
+        assertEquals(AppLanguage.ZH, detectAppLanguage(java.util.Locale.SIMPLIFIED_CHINESE))
+        assertEquals(AppLanguage.ZH, detectAppLanguage(java.util.Locale.US))
+    }
+
+    @Test
+    fun chineseAndUnknownLocalesKeepSourceCopy() {
+        assertEquals("离线 · 3 位成员", UiText.tr("离线 · 3 位成员", AppLanguage.ZH))
+        assertEquals("决策收件箱", UiText.tr("决策收件箱", AppLanguage.ZH))
     }
 }

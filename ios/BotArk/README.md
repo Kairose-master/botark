@@ -74,11 +74,11 @@ xcodebuild test \
 ### Localization
 
 BotArk's iOS interface follows the app language selected by iOS. English is the
-development language and fallback; Simplified Chinese is bundled alongside it.
-Third-party web pages, agent output and server-provided messages retain their
-original language.
+development language and fallback; Simplified Chinese and Korean are bundled
+alongside it. Third-party web pages, agent output and server-provided messages
+retain their original language.
 
 For app-owned copy, use `String(localized:)` and update the corresponding
-`Resources/en.lproj` and `Resources/zh-Hans.lproj` entries. Keep format
-placeholders consistent across languages. Camera and local-network prompts use
-the `InfoPlist.strings` tables.
+`Resources/en.lproj`, `Resources/zh-Hans.lproj` and `Resources/ko.lproj`
+entries. Keep format placeholders consistent across languages. Camera and
+local-network prompts use the `InfoPlist.strings` tables.

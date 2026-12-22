@@ -1,0 +1,2 @@
+"NSCameraUsageDescription" = "컴퓨터의 BotArk에서 QR 코드를 스캔해 이 기기를 페어링해요.";
+"NSLocalNetworkUsageDescription" = "BotArk는 페어링된 컴퓨터에 연결하기 위해 로컬 네트워크를 사용해요.";

@@ -48,8 +48,10 @@
 /* Begin PBXFileReference section */
 		5A946DAD022645259F6F5303 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		5A946DAD022645259F6F5304 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = zh-Hans; path = zh-Hans.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		5A946DAD022645259F6F5305 /* ko */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ko; path = ko.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		5A946DAD022645259F6F5313 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
 		5A946DAD022645259F6F5314 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = zh-Hans; path = zh-Hans.lproj/Localizable.strings; sourceTree = "<group>"; };
+		5A946DAD022645259F6F5315 /* ko */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ko; path = ko.lproj/Localizable.strings; sourceTree = "<group>"; };
 		063FAFCB0FC48429332792E7 /* SyncProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncProtocolTests.swift; sourceTree = "<group>"; };
 		0D421E4D33505238D2C84C35 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		11B3C531B4746FC539D17EC1 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -236,6 +238,7 @@
 				Base,
 				en,
 				"zh-Hans",
+				ko,
 			);
 			mainGroup = 3D22DBBEE742E79C76B7206A;
 			minimizedProjectReferenceProxies = 1;
@@ -317,6 +320,7 @@
 			children = (
 				5A946DAD022645259F6F5303 /* en */,
 				5A946DAD022645259F6F5304 /* zh-Hans */,
+				5A946DAD022645259F6F5305 /* ko */,
 			);
 			name = InfoPlist.strings;
 			sourceTree = "<group>";
@@ -326,6 +330,7 @@
 			children = (
 				5A946DAD022645259F6F5313 /* en */,
 				5A946DAD022645259F6F5314 /* zh-Hans */,
+				5A946DAD022645259F6F5315 /* ko */,
 			);
 			name = Localizable.strings;
 			sourceTree = "<group>";

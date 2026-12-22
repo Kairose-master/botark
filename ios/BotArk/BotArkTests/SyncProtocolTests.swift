@@ -10,27 +10,41 @@ final class SyncProtocolTests: XCTestCase {
 
         let english = try localization("en")
         let chinese = try localization("zh-Hans")
+        let korean = try localization("ko")
         XCTAssertEqual(english.localizedString(forKey: "Scan to Pair", value: nil, table: nil), "Scan to Pair")
         XCTAssertEqual(chinese.localizedString(forKey: "Scan to Pair", value: nil, table: nil), "扫码配对")
+        XCTAssertEqual(korean.localizedString(forKey: "Scan to Pair", value: nil, table: nil), "스캔하여 페어링")
+        XCTAssertEqual(korean.localizedString(forKey: "Rooms", value: nil, table: nil), "대화방")
+        XCTAssertEqual(korean.localizedString(forKey: "Decision Inbox", value: nil, table: nil), "결정 보관함")
 
         let format = chinese.localizedString(forKey: "Agents Imported: %lld", value: nil, table: nil)
         XCTAssertEqual(String.localizedStringWithFormat(format, 4), "已导入 4 个智能体")
+        let koreanFormat = korean.localizedString(forKey: "Agents Imported: %lld", value: nil, table: nil)
+        XCTAssertEqual(String.localizedStringWithFormat(koreanFormat, 4), "에이전트 4개를 가져왔어요")
         XCTAssertEqual(
             chinese.localizedString(forKey: "NSCameraUsageDescription", value: nil, table: "InfoPlist"),
             "扫描 BotArk 电脑端二维码以配对设备。"
+        )
+        XCTAssertEqual(
+            korean.localizedString(forKey: "NSCameraUsageDescription", value: nil, table: "InfoPlist"),
+            "컴퓨터의 BotArk에서 QR 코드를 스캔해 이 기기를 페어링해요."
         )
     }
 
     func testStandaloneGroupFollowsLanguageWithoutRenamingUserGroups() throws {
         let en = try XCTUnwrap(Bundle(path: XCTUnwrap(Bundle.main.path(forResource: "en", ofType: "lproj"))))
         let zh = try XCTUnwrap(Bundle(path: XCTUnwrap(Bundle.main.path(forResource: "zh-Hans", ofType: "lproj"))))
-        for savedName in ["Personal Agents", "个人智能体"] {
+        let ko = try XCTUnwrap(Bundle(path: XCTUnwrap(Bundle.main.path(forResource: "ko", ofType: "lproj"))))
+        for savedName in ["Personal Agents", "个人智能体", "개인 에이전트"] {
             let saved = SyncedGroup(id: SyncedGroup.standaloneDefault.id, name: savedName)
             XCTAssertEqual(saved.displayName(in: en), "Personal Agents")
             XCTAssertEqual(saved.displayName(in: zh), "个人智能体")
+            XCTAssertEqual(saved.displayName(in: ko), "개인 에이전트")
         }
         XCTAssertEqual(SyncedGroup(id: "desktop-group", name: "Personal Agents").displayName(in: zh), "Personal Agents")
         XCTAssertEqual(SyncedGroup(id: SyncedGroup.standaloneDefault.id, name: "My team").displayName(in: zh), "My team")
+        XCTAssertEqual(SyncedGroup(id: "desktop-group", name: "Personal Agents").displayName(in: ko), "Personal Agents")
+        XCTAssertEqual(SyncedGroup(id: SyncedGroup.standaloneDefault.id, name: "My team").displayName(in: ko), "My team")
     }
 
     func testDesktopSnapshotReconcilesOptimisticSendByID() {
