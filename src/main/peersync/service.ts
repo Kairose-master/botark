@@ -152,7 +152,7 @@ export class PeerSyncService {
       flushDelayMs: options.flushDelayMs
     })
     this.admission = new HandshakeAdmission(this.now, IP_ATTEMPT_LIMIT, IP_ATTEMPT_WINDOW_MS, MAX_CONCURRENT_HANDSHAKES)
-    this.certs = new BotCertStore(options.directory)
+    this.certs = new BotCertStore(options.directory, { now: this.now, flushDelayMs: options.flushDelayMs })
     this.guardrails = new BotGuardrails(options.directory, { now: this.now, flushDelayMs: options.flushDelayMs })
     this.approvals = new OutboundApprovalGate(this.now)
     this.rooms = new RoomHub(options.directory, {
@@ -171,7 +171,7 @@ export class PeerSyncService {
       supportsBots: (peerId) => this.files.caps(peerId)?.includes('bot.v1') === true,
       lookupCert: (certId) => this.certs.getPublic(certId),
       listCerts: () => this.certs.listPublic(),
-      saveCert: (cert, sig, ownerSignPub) => this.certs.saveRemote(cert, sig, ownerSignPub),
+      saveCert: (cert, sig, ownerSignPub, keep) => this.certs.saveRemote(cert, sig, ownerSignPub, keep),
       label: (peerId) => {
         const label = this.store.getPeer(peerId)?.label
         return label ? label : null
@@ -237,9 +237,9 @@ export class PeerSyncService {
         botRef: bot.botRef,
         displayName: bot.cert.displayName
       })),
-      pendingBots: this.certs.listRemote().filter((bot) => {
+      pendingBots: this.certs.listPublic().filter((bot) => {
         const room = rooms.rooms.find((item) => item.roomId === bot.cert.roomId)
-        return Boolean(room && !room.bots.some((listed) => listed.certId === bot.cert.certId))
+        return Boolean(room && this.rooms.certAdmissible(bot.cert) && !room.bots.some((listed) => listed.certId === bot.cert.certId))
       }).map((bot) => ({
         certId: bot.cert.certId,
         roomId: bot.cert.roomId,
@@ -473,6 +473,7 @@ export class PeerSyncService {
   attachBot(roomId: string, displayName: string, accountId: string): { certId: string; botRef: string; admitted: boolean } {
     const view = this.rooms.snapshot().rooms.find((room) => room.roomId === roomId)
     if (!view || view.left || view.conflict) throw new PeerSyncError('room-forbidden', 'That room cannot take a bot')
+    this.rooms.assertBotSlot(roomId, this.options.identity.peerId)
     const issued = this.certs.issue({
       roomId,
       ownerPeerId: this.options.identity.peerId,
@@ -539,12 +540,16 @@ export class PeerSyncService {
   }
 
   approveBot(binding: ApprovalBinding): { id: string } {
+    // Several replies may be waiting, and people may have spoken since. Count
+    // hops now, and refuse before the single-use approval is spent.
+    const hop = this.rooms.nextBotHop(binding.roomId)
+    this.guardrails.assert(binding.roomId, binding.certId, hop, Buffer.byteLength(binding.body, 'utf8'))
     const id = releaseApprovedReply(
       this.approvals,
       binding,
       (approved) => {
         try {
-          this.guardrails.assert(approved.roomId, approved.certId, approved.hop, Buffer.byteLength(approved.body, 'utf8'))
+          this.guardrails.assert(approved.roomId, approved.certId, hop, Buffer.byteLength(approved.body, 'utf8'))
           return true
         } catch {
           return false
@@ -557,7 +562,7 @@ export class PeerSyncService {
         return this.rooms.publishBotReply({
           roomId: approved.roomId,
           body: approved.body,
-          hop: approved.hop,
+          hop,
           cert: local.cert,
           certSig: local.sig,
           botKey,
@@ -1125,7 +1130,11 @@ export class PeerSyncService {
         this.pump(peerId)
         return
       }
-      if (isBotFrame(roomFrame) && !caps.includes('bot.v1')) {
+      const bots = caps.includes('bot.v1')
+      // A room.v1 peer cannot parse a roster with revocations and never acks it.
+      // Dropping it leaves `rosterAck` alone, so a resync sends it after an upgrade.
+      const unreadable = !bots && (isBotFrame(roomFrame) || (roomFrame.type === 'room.roster' && roomFrame.revokedCertIds !== undefined))
+      if (unreadable || !this.rooms.botFrameLive(roomFrame)) {
         this.files.acknowledge(peerId, next.id)
         this.pump(peerId)
         return
@@ -1144,8 +1153,8 @@ export class PeerSyncService {
   private scheduleRetry(peerId: string, id: string): void {
     const timer = setTimeout(() => {
       this.timers.delete(timer)
-      if (!this.files.listOutbox().some((item) => item.id === id)) return
-      this.files.clearInflight(peerId)
+      if (!this.files.listOutbox().some((item) => item.peerId === peerId && item.id === id)) return
+      this.files.deferInflight(peerId, id)
       this.pump(peerId)
     }, 200)
     this.timers.add(timer)

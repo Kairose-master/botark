@@ -6,6 +6,7 @@
  */
 import { randomBytes, type KeyObject } from 'node:crypto'
 import { acceptInboundBot, certArrival, certUsable, verifyBotCert, type BotCert } from './bot-cert'
+import { MAX_REMOTE_CERTS_PER_OWNER } from './bot-cert-store'
 import { BOT_HOP_LIMIT } from './bot-guardrails'
 import { hasLoneSurrogate, isBotFrame, MAX_REVOKED_CERT_IDS, type PeerFrame } from './envelope'
 import type { PeerRoomMessageView, PeerRoomView } from '@shared/peerSync'
@@ -53,7 +54,8 @@ export interface RoomIo {
   supportsBots: (peerId: string) => boolean
   lookupCert: (certId: string) => { cert: BotCert; sig: string } | null
   listCerts: () => readonly { cert: BotCert; sig: string }[]
-  saveCert: (cert: BotCert, sig: string, ownerSignPub: string) => void
+  /** `keep` marks certificates that must not be evicted to make room. */
+  saveCert: (cert: BotCert, sig: string, ownerSignPub: string, keep: (certId: string) => boolean) => void
   label: (peerId: string) => string | null
   enqueue: (peerId: string, frame: PeerFrame) => void
   /** Roster epochs for one room that are still queued for a peer. */
@@ -77,6 +79,8 @@ export interface RoomIngest {
 const APPLIED: RoomIngest = { disposition: 'applied' }
 const PERMANENT: RoomIngest = { disposition: 'permanent' }
 const RETRY: RoomIngest = { disposition: 'retry' }
+/** Newest room text one bot prompt may carry. */
+const PROMPT_BYTES = 64 * 1024
 
 export interface RoomHubOptions {
   flushDelayMs?: number
@@ -206,6 +210,7 @@ export class RoomHub {
       bots: current.bots
     })
     this.fanoutRoster(next, [peerId])
+    this.sendCerts(this.requireRoom(roomId), peerId)
   }
 
   rename(roomId: string, title: string): void {
@@ -308,6 +313,7 @@ export class RoomHub {
     }
     const sig = signRoomMessage(this.io.signingKey(), message)
     room.lamport = lamport
+    room.botHop = 0
     room.messages.push({
       id,
       roomId,
@@ -370,9 +376,12 @@ export class RoomHub {
     if (roster.epoch > current.epoch + 1) {
       if (room.left && this.reanchorOk(room, linkPeerId, roster, frame.sig)) return this.reanchor(room, frame, roster)
       const admin = oneAdmin(current.roster)
-      if (!admin || linkPeerId !== admin.peerId) return PERMANENT
-      if (!verifyRosterSignature(admin.signPub, roster, frame.sig)) return PERMANENT
-      return RETRY
+      if (admin && linkPeerId === admin.peerId) {
+        return verifyRosterSignature(admin.signPub, roster, frame.sig) ? RETRY : PERMANENT
+      }
+      // A new admin's roster can overtake the handoff that names them. An ack
+      // here would tell them it was delivered, and it would never be sent again.
+      return this.maybeSuccessor(linkPeerId, roster, frame.sig) ? RETRY : PERMANENT
     }
     return this.acceptNext(room, linkPeerId, frame, roster, current.roster)
   }
@@ -427,7 +436,10 @@ export class RoomHub {
   ): RoomIngest {
     if (room.conflict) return PERMANENT
     const signer = oneAdmin(parent)
-    if (!signer || linkPeerId !== signer.peerId) return PERMANENT
+    if (!signer) return PERMANENT
+    // The old admin may go offline right after a handoff, so the new admin may
+    // carry it. The parent admin's signature below is still what authorizes it.
+    if (linkPeerId !== signer.peerId && oneAdmin(roster)?.peerId !== linkPeerId) return PERMANENT
     if (this.io.isRevoked(signer.peerId)) return PERMANENT
     if (!verifyRosterSignature(signer.signPub, roster, frame.sig)) return PERMANENT
     if (!successionOk(parent, roster)) return PERMANENT
@@ -441,7 +453,15 @@ export class RoomHub {
       room.left = true
     }
     this.store.save(room, frame.id)
+    if (self?.role === 'admin' && signer.peerId !== this.io.selfId) this.fanoutRoster(roster)
     return APPLIED
+  }
+
+  /** `linkPeerId` signed this roster and names itself admin. Not yet proof that it is one. */
+  private maybeSuccessor(linkPeerId: string, roster: RoomRoster, signature: string): boolean {
+    if (oneAdmin(roster)?.peerId !== linkPeerId) return false
+    const pinned = this.io.pinnedSignPub(linkPeerId)
+    return pinned !== null && verifyRosterSignature(pinned, roster, signature)
   }
 
   private equivocate(
@@ -544,6 +564,7 @@ export class RoomHub {
       direction: 'in'
     })
     if (frame.lamport > room.lamport) room.lamport = frame.lamport
+    room.botHop = 0
     this.store.noteMessage(room, frame.id)
     if (admin.peerId === this.io.selfId && frame.directTo === undefined && frame.from !== this.io.selfId) {
       this.fanoutForward(frame)
@@ -568,6 +589,8 @@ export class RoomHub {
     if (!admin) return PERMANENT
     const author = epoch.roster.members.find((member) => member.peerId === frame.from)
     if (!author) return PERMANENT
+    // An older epoch may still list an owner who has since left.
+    if (!latest.roster.members.some((member) => member.peerId === frame.from)) return PERMANENT
     const cutoff = Math.max(room.joinedEpoch, room.anchorEpoch, author.joinedEpoch)
     if (frame.epoch < cutoff) return PERMANENT
     if (!this.lamportOk(room, linkPeerId, admin.peerId, frame.lamport)) return PERMANENT
@@ -644,6 +667,7 @@ export class RoomHub {
     if (arrival === 'retry') return RETRY
     const room = this.store.get(cert.roomId)
     if (!room || room.conflict || room.left) return PERMANENT
+    if (currentEpoch(room).roster.revokedCertIds?.includes(cert.certId)) return PERMANENT
     const ownerSignPub = this.ownerSignPub(frame.ownerPeerId, room)
     if (!ownerSignPub) return RETRY
     if (!verifyBotCert(ownerSignPub, cert, frame.sig)) return PERMANENT
@@ -657,10 +681,12 @@ export class RoomHub {
     const roster = currentEpoch(room).roster
     if (!roster.members.some((member) => member.peerId === frame.ownerPeerId)) {
       // The roster that admits this owner may still be in flight. Do not store the cert yet.
-      return RETRY
+      // An owner this room already saw leave is not on the way in.
+      const departed = room.epochs.some((epoch) => epoch.roster.members.some((member) => member.peerId === frame.ownerPeerId))
+      return departed ? PERMANENT : RETRY
     }
     try {
-      this.io.saveCert(cert, frame.sig, ownerSignPub)
+      this.io.saveCert(cert, frame.sig, ownerSignPub, rosteredCerts(roster))
     } catch {
       return PERMANENT
     }
@@ -762,9 +788,13 @@ export class RoomHub {
       if (room.conflict) continue
       const current = currentEpoch(room)
       const self = current.roster.members.find((member) => member.peerId === this.io.selfId)
-      if (!self || self.role !== 'admin') continue
       const member = current.roster.members.find((item) => item.peerId === peerId)
-      if (!member) continue
+      if (!self || !member || room.left) continue
+      if (self.role !== 'admin') {
+        // The admin may not have taken bot frames when this owner first attached.
+        if (member.role === 'admin') this.sendCerts(room, peerId)
+        continue
+      }
       const acked = room.rosterAck[peerId] ?? member.joinedEpoch - 1
       const start = Math.max(acked + 1, member.joinedEpoch)
       const queued = this.io.queuedRosterEpochs?.(peerId, room.roomId) ?? new Set<number>()
@@ -772,16 +802,52 @@ export class RoomHub {
         if (epoch.epoch < start || epoch.epoch > current.epoch || queued.has(epoch.epoch)) continue
         if (!this.enqueueRosterInOrder(peerId, rosterWire(epoch))) failed = true
       }
-      if (this.io.supportsBots(peerId)) {
-        for (const known of this.io.listCerts()) {
-          if (known.cert.roomId !== room.roomId) continue
-          const directTo = known.cert.ownerPeerId === this.io.selfId ? undefined : peerId
-          this.tryEnqueue(peerId, certWire(known.cert, known.sig, directTo))
-        }
-      }
+      this.sendCerts(room, peerId)
     }
     if (failed) this.needsResync.add(peerId)
     else this.needsResync.delete(peerId)
+  }
+
+  /**
+   * Certificates one peer needs for this room: all usable ones from the admin,
+   * and only its own from any other owner.
+   */
+  private sendCerts(room: StoredRoom, peerId: string): void {
+    if (!this.canDeliver(peerId) || !this.io.supportsBots(peerId)) return
+    const relays = oneAdmin(currentEpoch(room).roster)?.peerId === this.io.selfId
+    for (const known of this.io.listCerts()) {
+      const owner = known.cert.ownerPeerId
+      if (owner === peerId || (owner !== this.io.selfId && !relays)) continue
+      if (known.cert.roomId !== room.roomId || !this.certAdmissible(known.cert)) continue
+      this.tryEnqueue(peerId, certWire(known.cert, known.sig, owner === this.io.selfId ? undefined : peerId))
+    }
+  }
+
+  /** Unexpired, not revoked, and owned by someone still in the room. */
+  certAdmissible(cert: BotCert): boolean {
+    const room = this.store.get(cert.roomId)
+    if (!room || room.left || room.conflict || this.io.now() >= cert.exp) return false
+    const roster = currentEpoch(room).roster
+    return !roster.revokedCertIds?.includes(cert.certId)
+      && roster.members.some((member) => member.peerId === cert.ownerPeerId)
+  }
+
+  /**
+   * False once a queued bot frame can never be accepted. A receiver that lacks
+   * the certificate cannot tell, so it would ask for a retry forever.
+   */
+  botFrameLive(frame: PeerFrame): boolean {
+    if (!isBotFrame(frame) || (frame.type !== 'bot.cert' && frame.type !== 'room.msg') || frame.certId === undefined) return true
+    const known = this.io.lookupCert(frame.certId)
+    return known !== null && this.certAdmissible(known.cert)
+  }
+
+  /** Every member has to be able to store an admitted bot's certificate. */
+  assertBotSlot(roomId: string, ownerPeerId: string): void {
+    const bots = currentEpoch(this.requireRoom(roomId)).roster.bots
+    if (bots.filter((bot) => bot.ownerPeerId === ownerPeerId).length >= MAX_REMOTE_CERTS_PER_OWNER) {
+      throw new PeerSyncError('room-full', `One owner can have at most ${MAX_REMOTE_CERTS_PER_OWNER} bots in a room`)
+    }
   }
 
   /** Retry a resync that could not queue every epoch, once outbox space frees up. */
@@ -878,7 +944,7 @@ export class RoomHub {
     if (!verifyBotCert(this.io.signPub, cert, sig)) {
       throw new PeerSyncError('room-signature', 'Bot certificate signature is invalid')
     }
-    this.io.saveCert(cert, sig, this.io.signPub)
+    this.io.saveCert(cert, sig, this.io.signPub, rosteredCerts(currentEpoch(room).roster))
     this.fanoutCert(cert, sig)
   }
 
@@ -898,6 +964,7 @@ export class RoomHub {
       throw new PeerSyncError('room-signature', 'Bot certificate signature is invalid')
     }
     if (!/^[A-Za-z0-9_-]{8,64}$/.test(botRef)) throw new PeerSyncError('room-invalid', 'Bot ref is invalid')
+    this.assertBotSlot(roomId, owner.peerId)
     const next = this.succeed(current, {
       ...current,
       bots: [...current.bots, {
@@ -940,7 +1007,10 @@ export class RoomHub {
     this.fanoutRoster(next)
   }
 
-  /** Highest bot hop in this room, plus one. Survives transcript eviction. Remote text does not call this. */
+  /**
+   * Bot replies since the last human message, plus one. Survives transcript
+   * eviction. A human message only resets the count; it never starts a run.
+   */
   nextBotHop(roomId: string): number {
     const room = this.requireRoom(roomId)
     return (room.botHop ?? 0) + 1
@@ -964,10 +1034,17 @@ export class RoomHub {
     return { epoch: current.epoch, hop: (room.botHop ?? 0) + 1 }
   }
 
-  /** Visible messages for this room only. */
+  /** Newest visible messages for this room only, oldest first, within `PROMPT_BYTES`. */
   promptMessages(roomId: string): { roomId: string; from: string; body: string }[] {
     const room = this.requireRoom(roomId)
-    return room.messages.map((message) => ({ roomId: room.roomId, from: message.from, body: message.body }))
+    const kept: { roomId: string; from: string; body: string }[] = []
+    let bytes = 0
+    for (const message of [...room.messages].sort(compareRoomOrder).slice(-VIEW_MAX).reverse()) {
+      bytes += Buffer.byteLength(message.body, 'utf8')
+      if (bytes > PROMPT_BYTES) break
+      kept.push({ roomId: room.roomId, from: message.from, body: message.body })
+    }
+    return kept.reverse()
   }
 
   /**
@@ -1125,7 +1202,8 @@ function certWire(cert: BotCert, sig: string, directTo?: string): PeerFrame {
   return {
     v: 1,
     type: 'bot.cert',
-    id: newId(),
+    // Stable, so a reconnect does not queue the same certificate twice.
+    id: cert.certId,
     certId: cert.certId,
     roomId: cert.roomId,
     ownerPeerId: cert.ownerPeerId,
@@ -1178,6 +1256,11 @@ function hopAllows(linkPeerId: string, selfId: string, adminPeerId: string, from
     return directTo === selfId && linkPeerId === adminPeerId && from !== linkPeerId
   }
   return from === linkPeerId
+}
+
+function rosteredCerts(roster: RoomRoster): (certId: string) => boolean {
+  const listed = new Set(roster.bots.map((bot) => bot.certId))
+  return (certId) => listed.has(certId)
 }
 
 function rosterShapeOk(roster: RoomRoster): boolean {

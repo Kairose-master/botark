@@ -26,7 +26,6 @@ interface PendingApproval {
   hash: string
   hop: number
   expiresAt: number
-  state: 'pending' | 'used' | 'denied'
 }
 
 export interface ApprovedReply {
@@ -38,6 +37,7 @@ export interface ApprovedReply {
   displayName: string
 }
 
+/** Holds only replies still waiting for a decision. A settled reply is forgotten. */
 export class OutboundApprovalGate {
   private readonly pending = new Map<string, PendingApproval>()
 
@@ -64,22 +64,23 @@ export class OutboundApprovalGate {
       body: input.body,
       hash: hashBody(input.body),
       hop: input.hop,
-      expiresAt: this.now() + this.ttlMs,
-      state: 'pending'
+      expiresAt: this.now() + this.ttlMs
     }
     this.pending.set(approval.approvalId, approval)
     return viewOf(approval)
   }
 
+  get size(): number {
+    return this.pending.size
+  }
+
   list(): PeerBotApprovalView[] {
     this.expireDue()
-    return [...this.pending.values()].filter((item) => item.state === 'pending').map(viewOf)
+    return [...this.pending.values()].map(viewOf)
   }
 
   deny(approvalId: string): void {
-    const found = this.pending.get(approvalId)
-    if (!found || found.state !== 'pending') return
-    found.state = 'denied'
+    this.pending.delete(approvalId)
   }
 
   /**
@@ -89,11 +90,7 @@ export class OutboundApprovalGate {
   take(binding: ApprovalBinding): ApprovedReply | null {
     this.expireDue()
     const found = this.pending.get(binding.approvalId)
-    if (!found || found.state !== 'pending') return null
-    if (this.now() >= found.expiresAt) {
-      found.state = 'denied'
-      return null
-    }
+    if (!found) return null
     if (
       found.nonce !== binding.nonce
       || found.roomId !== binding.roomId
@@ -103,7 +100,7 @@ export class OutboundApprovalGate {
     ) {
       return null
     }
-    found.state = 'used'
+    this.pending.delete(found.approvalId)
     return {
       body: found.body,
       roomId: found.roomId,
@@ -117,7 +114,7 @@ export class OutboundApprovalGate {
   private expireDue(): void {
     const now = this.now()
     for (const item of this.pending.values()) {
-      if (item.state === 'pending' && now >= item.expiresAt) item.state = 'denied'
+      if (now >= item.expiresAt) this.pending.delete(item.approvalId)
     }
   }
 }

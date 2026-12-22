@@ -2,7 +2,7 @@
  * PR 3b bot gates: certificate domain, recall versus revocation, isolated
  * dispatch, the approval gate, and guardrails. Kept to the failing cases.
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomBytes, type KeyObject } from 'node:crypto'
@@ -602,9 +602,13 @@ describe('PR 3b bot gates', () => {
       botKey: net.store('alice').signingKey(issued.cert.certId)!,
       approvalEpoch: net.hub('alice').snapshot().rooms[0]!.epoch
     })
-    for (let index = 0; index < 2000; index += 1) net.hub('alice').send(roomId, `m${index}`)
     net.hub('alice').flush()
-    expect(net.hub('alice').nextBotHop(roomId)).toBe(2)
+    // The count is stored on its own, so losing the transcript rows does not reset it.
+    const file = join(net.dir('alice'), 'rooms', `${roomId}.json`)
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as { room: { messages: unknown[] } }
+    saved.room.messages = []
+    writeFileSync(file, JSON.stringify(saved))
+    expect(new RoomHub(net.dir('alice'), net.io('alice')).nextBotHop(roomId)).toBe(2)
 
     const dir = mkdtempSync(join(tmpdir(), 'peersync-dispatch-'))
     scratch.push(() => rmSync(dir, { recursive: true, force: true }))
@@ -709,6 +713,7 @@ interface Net {
   dir: (name: string) => string
   key: (name: string) => KeyObject
   signPub: (name: string) => string
+  io: (name: string) => RoomIo
   store: (name: string) => BotCertStore
   link: (left: string, right: string) => void
   noBots: (name: string, peerId: string) => void
@@ -780,6 +785,7 @@ function network(names: string[]): Net {
     dir: (name) => dirs.get(name)!,
     key: (name) => identities.get(name)!.signingKeyObject(),
     signPub: (name) => pubs.get(identities.get(name)!.peerId)!,
+    io: ioFor,
     store: (name) => stores.get(name)!,
     link: (left, right) => {
       allow(left, identities.get(right)!.peerId, pubs.get(identities.get(right)!.peerId)!)

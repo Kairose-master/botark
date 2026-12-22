@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { writeJsonAtomic } from '../jsonFile'
 import {
   assertCertShape,
+  canonicalBotCert,
   signBotCert,
   verifyBotCert,
   type BotCert
@@ -109,24 +110,27 @@ export class BotCertStore {
     return ed25519KeyObjectFromSeed(seed)
   }
 
-  saveRemote(cert: BotCert, sig: string, ownerSignPub: string): void {
+  /**
+   * Store a certificate signed by its owner. The first certificate for an id
+   * wins, so another member cannot replace one by reusing its id. When a cap is
+   * reached, the oldest certificate `keep` does not claim makes room.
+   */
+  saveRemote(cert: BotCert, sig: string, ownerSignPub: string, keep: (certId: string) => boolean = () => true): void {
     if (!verifyBotCert(ownerSignPub, cert, sig)) {
       throw new PeerSyncError('room-signature', 'Bot certificate signature is invalid')
     }
     this.evictExpired()
     if (cert.exp <= this.now()) throw new PeerSyncError('room-forbidden', 'Bot certificate is expired')
-    const next = { cert, sig }
-    const index = this.remote.findIndex((item) => item.cert.certId === cert.certId)
-    if (index >= 0) {
-      this.remote[index] = next
-    } else {
-      const inRoom = this.remote.filter((item) => item.cert.roomId === cert.roomId).length
-      const byOwner = this.remote.filter((item) => item.cert.roomId === cert.roomId && item.cert.ownerPeerId === cert.ownerPeerId).length
-      if (inRoom >= MAX_REMOTE_CERTS_PER_ROOM || byOwner >= MAX_REMOTE_CERTS_PER_OWNER) {
-        throw new PeerSyncError('room-full', 'Bot certificate store is full')
-      }
-      this.remote.push(next)
+    const known = this.getPublic(cert.certId)
+    if (known) {
+      if (canonicalBotCert(known.cert) === canonicalBotCert(cert)) return
+      throw new PeerSyncError('room-forbidden', 'Bot certificate id is already in use')
     }
+    const room = this.remote.filter((item) => item.cert.roomId === cert.roomId)
+    const owned = room.filter((item) => item.cert.ownerPeerId === cert.ownerPeerId)
+    if (owned.length >= MAX_REMOTE_CERTS_PER_OWNER) this.evictOne(owned, keep)
+    else if (room.length >= MAX_REMOTE_CERTS_PER_ROOM) this.evictOne(room, keep)
+    this.remote.push({ cert, sig })
     this.dirty = true
     if (this.flushDelayMs === 0) this.flush()
     else this.schedule()
@@ -181,6 +185,12 @@ export class BotCertStore {
     }
     this.local = raw.local.map((item) => parseLocal(item))
     this.remote = raw.remote.map((item) => parsePublic(item))
+  }
+
+  private evictOne(from: readonly PublicBotCert[], keep: (certId: string) => boolean): void {
+    const oldest = from.find((item) => !keep(item.cert.certId))
+    if (!oldest) throw new PeerSyncError('room-full', 'Bot certificate store is full')
+    this.remote = this.remote.filter((item) => item !== oldest)
   }
 
   private evictExpired(): void {
