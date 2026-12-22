@@ -14,7 +14,7 @@ HOST=127.0.0.1 PORT=38472 npm run peer-sync-relay
 | --- | --- | --- |
 | `HOST` | `127.0.0.1` | Bind address |
 | `PORT` | `38472` | Bind port |
-| `RELAY_MAX_PAYLOAD` | `65600` | WebSocket `maxPayload`, set before any frame is buffered |
+| `RELAY_MAX_PAYLOAD` | `65580` | WebSocket `maxPayload`, set before any frame is buffered |
 | `RELAY_RECIPIENT_FRAME_CAP` | `60` | Frames per recipient per 10s window |
 | `RELAY_RECIPIENT_BYTE_CAP` | `524288` | Bytes per recipient per 10s window |
 | `RELAY_SENDER_FRAME_CAP` | `60` | Frames per sender per 10s window |
@@ -23,7 +23,7 @@ HOST=127.0.0.1 PORT=38472 npm run peer-sync-relay
 | `RELAY_HANDSHAKE_TIMEOUT_MS` | `10000` | Registration timeout |
 | `RELAY_IDLE_TIMEOUT_MS` | `120000` | Idle disconnect |
 
-`--host` and `--port` override the environment. `--help` prints this list. The npm script loads the TypeScript sources through Node's type transform so the relay can run without a separate compile step.
+`--host` and `--port` override the environment. `--help` prints this list. The npm script loads the TypeScript sources through Node's strip-only TypeScript support so the relay can run without a separate compile step.
 
 Put TLS in front of a remote relay (`wss://`). Plain `ws://` is accepted by the desktop only for loopback, RFC1918 LAN, and Tailscale CGNAT.
 

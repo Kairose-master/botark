@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -23,5 +23,14 @@ describe('relay config persistence', () => {
     expect(() => store.save(true, 'ws://8.8.8.8:38472/peer-sync-relay/v1')).toThrow(/ws:/i)
     store.clear()
     expect(store.get().enabled).toBe(false)
+  })
+
+  it('quarantines a corrupt relay.json and falls back to relay-off', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'peersync-relay-cfg-'))
+    dirs.push(dir)
+    writeFileSync(join(dir, RELAY_CONFIG_FILE_NAME), '{not json', 'utf8')
+    const store = new RelayConfigStore(dir)
+    expect(store.get()).toEqual({ enabled: false, url: null })
+    expect(readdirSync(dir).some((name) => name.startsWith('relay.json.corrupt-'))).toBe(true)
   })
 })

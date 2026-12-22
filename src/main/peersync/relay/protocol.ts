@@ -21,6 +21,8 @@ import { RELAY_CHALLENGE_BYTES, RELAY_HEADER_BYTES, RELAY_IAT_SKEW_MS, RELAY_REG
 export const RELAY_REGISTER_DOMAIN = 'botark/peer-sync/relay-register/v1\0'
 export const RELAY_SEND = 0x01
 export const RELAY_RECV = 0x02
+export const RELAY_CLOSE = 0x03
+export const RELAY_CLOSE_RECV = 0x04
 export const PEER_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/
 
 const textDecoder = new TextDecoder('utf-8', { fatal: true })
@@ -205,12 +207,28 @@ export function encodeRelayFrame(kind: typeof RELAY_SEND | typeof RELAY_RECV, pe
   return out
 }
 
+/** Header-only close/reset. The relay forwards it so the remote virtual socket drops too. */
+export function encodeRelayClose(kind: typeof RELAY_CLOSE | typeof RELAY_CLOSE_RECV, peerId: string): Uint8Array {
+  if (!PEER_ID_PATTERN.test(peerId)) throw new PeerSyncError('peer-invalid', 'Peer id is not canonical')
+  const out = new Uint8Array(RELAY_HEADER_BYTES)
+  out[0] = kind
+  out.set(Buffer.from(peerId, 'ascii'), 1)
+  return out
+}
+
 export function decodeRelayFrame(bytes: Uint8Array): { kind: number; peerId: string; payload: Uint8Array } {
-  if (!(bytes instanceof Uint8Array) || bytes.byteLength <= RELAY_HEADER_BYTES) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < RELAY_HEADER_BYTES) {
     throw new PeerSyncError('handshake', 'Relay frame is invalid')
   }
   const kind = bytes[0]!
-  if (kind !== RELAY_SEND && kind !== RELAY_RECV) {
+  const close = kind === RELAY_CLOSE || kind === RELAY_CLOSE_RECV
+  if (kind !== RELAY_SEND && kind !== RELAY_RECV && !close) {
+    throw new PeerSyncError('handshake', 'Relay frame is invalid')
+  }
+  if (close && bytes.byteLength !== RELAY_HEADER_BYTES) {
+    throw new PeerSyncError('handshake', 'Relay frame is invalid')
+  }
+  if (!close && bytes.byteLength <= RELAY_HEADER_BYTES) {
     throw new PeerSyncError('handshake', 'Relay frame is invalid')
   }
   const peerId = Buffer.from(bytes.subarray(1, RELAY_HEADER_BYTES)).toString('ascii')

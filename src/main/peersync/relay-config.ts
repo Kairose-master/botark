@@ -1,10 +1,12 @@
 /**
  * Optional self-hosted relay settings. Disabled by default.
  * Written with `writeJsonAtomic` at mode 0600 under the PeerSync directory.
+ * A corrupt file is moved aside and treated as relay-off so direct PeerSync
+ * stays available.
  */
-import { readFileSync } from 'node:fs'
+import { renameSync } from 'node:fs'
 import { join } from 'node:path'
-import { writeJsonAtomic } from '../jsonFile'
+import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 import { PeerSyncError } from './errors'
 import { normalizeRelayUrl } from './relay/url'
 
@@ -25,6 +27,7 @@ export interface RelayStateView {
 }
 
 const FILE_VERSION = 1
+const DEFAULT_CONFIG: RelayConfig = { enabled: false, url: null }
 
 export class RelayConfigStore {
   private readonly path: string
@@ -59,30 +62,33 @@ export class RelayConfigStore {
   }
 
   private load(): void {
-    let text: string
-    try {
-      text = readFileSync(this.path, 'utf8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-      throw new PeerSyncError('store-unreadable', 'Relay config is unreadable', { cause: error })
-    }
-    let raw: unknown
-    try {
-      raw = JSON.parse(text) as unknown
-    } catch {
-      throw new PeerSyncError('store-corrupt', 'Relay config is not valid JSON')
-    }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new PeerSyncError('store-corrupt', 'Relay config is invalid')
+    const raw = readJsonFile<unknown>(this.path, null, isRelayDocument)
+    if (raw === null) {
+      this.config = { ...DEFAULT_CONFIG }
+      return
     }
     const record = raw as Record<string, unknown>
-    if (record.version !== FILE_VERSION || typeof record.enabled !== 'boolean') {
-      throw new PeerSyncError('store-corrupt', 'Relay config is invalid')
+    try {
+      const url = typeof record.url === 'string' && record.url !== '' ? normalizeRelayUrl(record.url).href : null
+      this.config = { enabled: record.enabled === true && url !== null, url }
+    } catch {
+      quarantine(this.path)
+      this.config = { ...DEFAULT_CONFIG }
     }
-    if (record.url !== null && typeof record.url !== 'string') {
-      throw new PeerSyncError('store-corrupt', 'Relay config is invalid')
-    }
-    const url = typeof record.url === 'string' && record.url !== '' ? normalizeRelayUrl(record.url).href : null
-    this.config = { enabled: record.enabled === true && url !== null, url }
+  }
+}
+
+function isRelayDocument(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const record = raw as Record<string, unknown>
+  if (record.version !== FILE_VERSION || typeof record.enabled !== 'boolean') return false
+  return record.url === null || typeof record.url === 'string'
+}
+
+function quarantine(path: string): void {
+  try {
+    renameSync(path, `${path}.corrupt-${Date.now()}`)
+  } catch {
+    /* best effort */
   }
 }

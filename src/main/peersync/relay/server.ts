@@ -12,6 +12,7 @@ import { PeerSyncError } from '../errors'
 import { PEER_SYNC_MAX_PAYLOAD } from '../limits'
 import {
   RELAY_PATH,
+  bucketRelayIp,
   resolveRelayLimits,
   RollingBytes,
   RollingWindow,
@@ -23,8 +24,11 @@ import {
   decodeRelayFrame,
   encodeChallenge,
   encodeOk,
+  encodeRelayClose,
   encodeRelayFrame,
   newChallengeNonce,
+  RELAY_CLOSE,
+  RELAY_CLOSE_RECV,
   RELAY_RECV,
   RELAY_SEND,
   verifyRegistration
@@ -45,6 +49,7 @@ interface Session {
   handshakeTimer: ReturnType<typeof setTimeout> | null
   idleTimer: ReturnType<typeof setTimeout> | null
   senderFrames: RollingWindow
+  strikes: number
 }
 
 export class OpaqueRelay {
@@ -55,6 +60,7 @@ export class OpaqueRelay {
   private http: HttpServer | null = null
   private wss: WebSocketServer | null = null
   private portValue: number | null = null
+  private sweepTimer: ReturnType<typeof setInterval> | null = null
   private readonly sessions = new Set<Session>()
   private readonly mailboxes = new Map<string, Session>()
   private readonly ipAttempts = new Map<string, number[]>()
@@ -62,9 +68,12 @@ export class OpaqueRelay {
   private readonly ipFrames = new Map<string, RollingWindow>()
   private readonly recipientFrames = new Map<string, RollingWindow>()
   private readonly recipientBytes = new Map<string, RollingBytes>()
+  private readonly pairFrames = new Map<string, RollingWindow>()
   /** Test observation. Always empty: a forwarded payload is not retained. */
   readonly retained: Uint8Array[] = []
   forwarded = 0
+  /** Test hook. Mutates the opaque payload before it is forwarded. */
+  tamperPayload: ((payload: Uint8Array, from: string, to: string) => Uint8Array) | null = null
 
   constructor(options: OpaqueRelayOptions = {}) {
     this.limits = resolveRelayLimits(options)
@@ -91,6 +100,17 @@ export class OpaqueRelay {
     return this.mailboxes.size
   }
 
+  mapSizes(): { ipAttempts: number; ipFrames: number; recipientFrames: number; recipientBytes: number; pairFrames: number } {
+    this.sweepMaps()
+    return {
+      ipAttempts: this.ipAttempts.size,
+      ipFrames: this.ipFrames.size,
+      recipientFrames: this.recipientFrames.size,
+      recipientBytes: this.recipientBytes.size,
+      pairFrames: this.pairFrames.size
+    }
+  }
+
   async start(): Promise<void> {
     if (this.http) return
     this.wss = new WebSocketServer({
@@ -106,9 +126,14 @@ export class OpaqueRelay {
     server.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head))
     this.http = server
     this.portValue = await listen(server, this.requestedPort, this.host)
+    this.sweepTimer = setInterval(() => this.sweepMaps(), Math.max(1000, this.limits.windowMs))
   }
 
   async stop(): Promise<void> {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer)
+      this.sweepTimer = null
+    }
     for (const session of [...this.sessions]) this.closeSession(session)
     this.sessions.clear()
     this.mailboxes.clear()
@@ -134,7 +159,7 @@ export class OpaqueRelay {
       socket.destroy()
       return
     }
-    const ip = remoteAddress(req.socket.remoteAddress)
+    const ip = bucketRelayIp(req.socket.remoteAddress ?? '')
     if (this.sessions.size >= this.limits.maxConnections) {
       socket.destroy()
       return
@@ -159,12 +184,15 @@ export class OpaqueRelay {
       registered: false,
       handshakeTimer: null,
       idleTimer: null,
-      senderFrames: new RollingWindow(this.now, this.limits.windowMs, this.limits.senderFrameCap)
+      senderFrames: new RollingWindow(this.now, this.limits.windowMs, this.limits.senderFrameCap),
+      strikes: 0
     }
     this.sessions.add(session)
     this.ipConnections.set(ip, (this.ipConnections.get(ip) ?? 0) + 1)
     session.handshakeTimer = setTimeout(() => this.closeSession(session), this.limits.handshakeTimeoutMs)
     ws.on('message', (data, isBinary) => this.onMessage(session, data, isBinary))
+    ws.on('ping', () => this.touchIdle(session))
+    ws.on('pong', () => this.touchIdle(session))
     ws.on('close', () => this.closeSession(session))
     ws.on('error', () => this.closeSession(session))
     try {
@@ -236,7 +264,21 @@ export class OpaqueRelay {
       this.closeSession(session)
       return
     }
-    if (frame.kind !== RELAY_SEND || !session.peerId) {
+    if (!session.peerId) {
+      this.closeSession(session)
+      return
+    }
+    if (frame.kind === RELAY_CLOSE) {
+      const dest = this.mailboxes.get(frame.peerId)
+      if (!dest || dest.ws.readyState !== WebSocket.OPEN) return
+      try {
+        dest.ws.send(Buffer.from(encodeRelayClose(RELAY_CLOSE_RECV, session.peerId)), { binary: true })
+      } catch {
+        this.closeSession(dest)
+      }
+      return
+    }
+    if (frame.kind !== RELAY_SEND) {
       this.closeSession(session)
       return
     }
@@ -246,12 +288,15 @@ export class OpaqueRelay {
     }
     const dest = this.mailboxes.get(frame.peerId)
     if (!dest || dest.ws.readyState !== WebSocket.OPEN) return
+    if (!this.hitPair(session, frame.peerId)) return
     if (!this.hitRecipient(frame.peerId, frame.payload.byteLength)) return
     if (dest.ws.bufferedAmount > this.limits.backpressureCap) {
       this.closeSession(dest)
       return
     }
-    const outbound = encodeRelayFrame(RELAY_RECV, session.peerId, frame.payload)
+    let payload = frame.payload
+    if (this.tamperPayload) payload = this.tamperPayload(payload, session.peerId, frame.peerId)
+    const outbound = encodeRelayFrame(RELAY_RECV, session.peerId, payload)
     try {
       dest.ws.send(Buffer.from(outbound), { binary: true })
       this.forwarded += 1
@@ -260,7 +305,21 @@ export class OpaqueRelay {
     }
   }
 
+  private hitPair(session: Session, recipient: string): boolean {
+    const key = `${session.peerId}\0${recipient}`
+    if (!this.pairFrames.has(key) && this.pairFrames.size >= this.limits.mapCap) this.sweepMaps()
+    if (!this.pairFrames.has(key) && this.pairFrames.size >= this.limits.mapCap) return false
+    const window = this.pairFrames.get(key) ?? new RollingWindow(this.now, this.limits.windowMs, this.limits.pairFrameCap)
+    this.pairFrames.set(key, window)
+    if (window.tryHit()) return true
+    session.strikes += 1
+    if (session.strikes >= this.limits.senderStrikeLimit) this.closeSession(session)
+    return false
+  }
+
   private hitRecipient(peerId: string, bytes: number): boolean {
+    if (!this.recipientFrames.has(peerId) && this.recipientFrames.size >= this.limits.mapCap) this.sweepMaps()
+    if (!this.recipientFrames.has(peerId) && this.recipientFrames.size >= this.limits.mapCap) return false
     const frames = this.recipientFrames.get(peerId) ?? new RollingWindow(this.now, this.limits.windowMs, this.limits.recipientFrameCap)
     const volume = this.recipientBytes.get(peerId) ?? new RollingBytes(this.now, this.limits.windowMs, this.limits.recipientByteCap)
     this.recipientFrames.set(peerId, frames)
@@ -269,28 +328,57 @@ export class OpaqueRelay {
   }
 
   private hitIp(ip: string): boolean {
+    if (!this.ipFrames.has(ip) && this.ipFrames.size >= this.limits.mapCap) this.sweepMaps()
+    if (!this.ipFrames.has(ip) && this.ipFrames.size >= this.limits.mapCap) return false
     const window = this.ipFrames.get(ip) ?? new RollingWindow(this.now, this.limits.windowMs, this.limits.ipFrameCap)
     this.ipFrames.set(ip, window)
     return window.tryHit()
   }
 
   private admitIp(ip: string): boolean {
+    this.expireAttempts()
     const now = this.now()
     const hits = (this.ipAttempts.get(ip) ?? []).filter((at) => now - at < this.limits.ipAttemptWindowMs)
     if (hits.length >= this.limits.ipAttemptLimit) {
       this.ipAttempts.set(ip, hits)
       return false
     }
+    if (!this.ipAttempts.has(ip) && this.ipAttempts.size >= this.limits.mapCap) {
+      this.expireAttempts()
+      if (this.ipAttempts.size >= this.limits.mapCap) return false
+    }
     hits.push(now)
     this.ipAttempts.set(ip, hits)
-    if (this.ipAttempts.size > 1024) {
-      const oldest = this.ipAttempts.keys().next().value
-      if (oldest) this.ipAttempts.delete(oldest)
-    }
     return true
   }
 
+  private expireAttempts(): void {
+    const now = this.now()
+    for (const [ip, hits] of this.ipAttempts) {
+      const live = hits.filter((at) => now - at < this.limits.ipAttemptWindowMs)
+      if (live.length === 0) this.ipAttempts.delete(ip)
+      else this.ipAttempts.set(ip, live)
+    }
+  }
+
+  sweepMaps(): void {
+    this.expireAttempts()
+    for (const [ip, window] of this.ipFrames) {
+      if (window.expired()) this.ipFrames.delete(ip)
+    }
+    for (const [peerId, window] of this.recipientFrames) {
+      if (window.expired()) this.recipientFrames.delete(peerId)
+    }
+    for (const [peerId, window] of this.recipientBytes) {
+      if (window.expired()) this.recipientBytes.delete(peerId)
+    }
+    for (const [key, window] of this.pairFrames) {
+      if (window.expired()) this.pairFrames.delete(key)
+    }
+  }
+
   private touchIdle(session: Session): void {
+    if (!session.registered) return
     if (session.idleTimer) clearTimeout(session.idleTimer)
     session.idleTimer = setTimeout(() => this.closeSession(session), this.limits.idleTimeoutMs)
   }
@@ -308,10 +396,18 @@ export class OpaqueRelay {
     }
     if (session.peerId && this.mailboxes.get(session.peerId) === session) {
       this.mailboxes.delete(session.peerId)
+      this.recipientFrames.delete(session.peerId)
+      this.recipientBytes.delete(session.peerId)
     }
     const count = (this.ipConnections.get(session.ip) ?? 1) - 1
-    if (count <= 0) this.ipConnections.delete(session.ip)
-    else this.ipConnections.set(session.ip, count)
+    if (count <= 0) {
+      this.ipConnections.delete(session.ip)
+      const frames = this.ipFrames.get(session.ip)
+      if (frames?.expired()) this.ipFrames.delete(session.ip)
+    } else {
+      this.ipConnections.set(session.ip, count)
+    }
+    this.sweepMaps()
     terminateQuietly(session.ws)
   }
 }
@@ -356,11 +452,6 @@ function upgradeHeadersAllow(req: IncomingMessage): boolean {
   if (typeof key !== 'string' || !WS_ACCEPT_KEY.test(key)) return false
   const version = req.headers['sec-websocket-version']
   return version === '13' || version === '8'
-}
-
-function remoteAddress(address: string | undefined): string {
-  if (!address) return 'unknown'
-  return address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
 }
 
 function toBytes(data: RawData): Uint8Array {

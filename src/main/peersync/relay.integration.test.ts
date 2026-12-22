@@ -135,6 +135,37 @@ describe('PeerSync over the optional micro-relay', () => {
     expect(bob.service.getState().peers).toHaveLength(1)
   })
 
+  it('re-handshakes both sides after a one-bit relay tamper', { timeout: 15000 }, async () => {
+    const relay = new OpaqueRelay({ host: '127.0.0.1', port: 0 })
+    relays.push(relay)
+    await relay.start()
+    const alice = await boot({ name: 'a.local', relayUrl: relay.url!, advertise: false })
+    const bob = await boot({ name: 'b.local', relayUrl: relay.url!, advertise: false })
+    await waitFor(() => alice.service.getState().relay.status === 'registered' && bob.service.getState().relay.status === 'registered')
+    await bob.service.pair(alice.service.rotateInvite().inviteToken!)
+    const alicePeer = bob.service.getState().peers[0]!
+    const bobPeer = alice.service.getState().peers[0]!
+    bob.service.accept(alicePeer.peerId)
+    alice.service.accept(bobPeer.peerId)
+    await waitFor(() => alice.service.getState().peers[0]?.remoteAccepted === true && bob.service.getState().peers[0]?.remoteAccepted === true)
+    let flipped = false
+    relay.tamperPayload = (payload, from) => {
+      if (flipped || from !== bob.identity.peerId) return payload
+      flipped = true
+      const copy = new Uint8Array(payload)
+      copy[0] = copy[0]! ^ 0xff
+      return copy
+    }
+    bob.service.send(alicePeer.peerId, 'tampered in flight')
+    await waitFor(() => flipped)
+    await waitFor(() => alice.service.getState().peers[0]?.connected === true && bob.service.getState().peers[0]?.connected === true, 8000)
+    await waitFor(() => alice.service.getState().peers[0]?.remoteAccepted === true && bob.service.getState().peers[0]?.remoteAccepted === true, 8000)
+    relay.tamperPayload = null
+    const sent = bob.service.send(alicePeer.peerId, 'after rehandshake')
+    await waitFor(() => alice.service.getState().transcripts[bobPeer.peerId]?.some((message) => message.id === sent.id) === true, 8000)
+    expect(alice.service.getState().transcripts[bobPeer.peerId]?.some((message) => message.body === 'after rehandshake')).toBe(true)
+  })
+
   it('rejects a tampered Noise frame after the relay would have forwarded it', () => {
     const initiator = PeerSyncIdentity.generate()
     const responder = PeerSyncIdentity.generate()

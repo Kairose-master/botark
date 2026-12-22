@@ -1480,7 +1480,8 @@ export class PeerSyncService {
         this.publish()
         if (status === 'registered') this.redialRelayPeers()
       },
-      onFrame: (from, payload) => this.onRelayFrame(from, payload)
+      onFrame: (from, payload) => this.onRelayFrame(from, payload),
+      onPeerClose: (from) => this.onRelayPeerClose(from)
     })
     this.relay = client
     try {
@@ -1533,6 +1534,19 @@ export class PeerSyncService {
     void this.handshake(socket, frames, 'relay').finally(() => {
       if (this.relayInbound.get(from) === socket) this.relayInbound.delete(from)
     })
+  }
+
+  private onRelayPeerClose(from: string): void {
+    const inbound = this.relayInbound.get(from)
+    if (inbound) {
+      this.relayInbound.delete(from)
+      inbound.close()
+    }
+    const live = this.links.get(from)
+    if (live?.via === 'relay') {
+      this.dropLink(from, live.socket)
+      this.scheduleRedial(from)
+    }
   }
 
   private maybeSendRelayHint(link: Link): void {

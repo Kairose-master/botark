@@ -9,18 +9,21 @@ import { PeerSyncError } from '../errors'
 import { PeerSyncIdentity } from '../identity'
 import { CONNECT_TIMEOUT_MS } from '../limits'
 import { PEER_SOCKET_OPEN, type PeerSocket } from '../socket'
-import { RELAY_MAX_PAYLOAD } from './limits'
+import { RELAY_KEEPALIVE_MS, RELAY_MAX_PAYLOAD, relayReconnectDelayMs } from './limits'
 import {
   decodeChallenge,
   decodeOk,
   decodeRelayFrame,
   encodeRegister,
+  encodeRelayClose,
   encodeRelayFrame,
+  RELAY_CLOSE,
+  RELAY_CLOSE_RECV,
   RELAY_RECV,
   RELAY_SEND,
   signRelayRegister
 } from './protocol'
-import { resolveRelayUrl } from './url'
+import { formatRelayHostHeader, resolveRelayUrl } from './url'
 
 export type RelayClientStatus = 'off' | 'connecting' | 'registered' | 'error'
 
@@ -31,22 +34,31 @@ export interface RelayClientOptions {
   allowLoopback?: boolean
   resolveHost?: (host: string) => Promise<readonly string[]>
   connectTimeoutMs?: number
+  keepaliveMs?: number
+  random?: () => number
   onStatus?: (status: RelayClientStatus, error: string | null) => void
   onFrame?: (from: string, payload: Uint8Array) => void
+  onPeerClose?: (from: string) => void
 }
 
 export class RelayClient {
   private readonly now: () => number
+  private readonly random: () => number
   private ws: WebSocket | null = null
   private statusValue: RelayClientStatus = 'off'
   private errorValue: string | null = null
   private closed = false
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null
+  private reconnectAttempt = 0
   private readonly sockets = new Map<string, RelayPeerSocket>()
   private opening: Promise<void> | null = null
+  private readonly options: RelayClientOptions
 
-  constructor(private readonly options: RelayClientOptions) {
+  constructor(options: RelayClientOptions) {
+    this.options = options
     this.now = options.now ?? Date.now
+    this.random = options.random ?? Math.random
   }
 
   get status(): RelayClientStatus {
@@ -76,6 +88,7 @@ export class RelayClient {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
+    this.stopKeepalive()
     this.dropSockets()
     this.teardownSocket()
     this.setStatus('off', null)
@@ -85,6 +98,15 @@ export class RelayClient {
     if (!this.ready || !this.ws) throw new PeerSyncError('dial', 'Relay is not connected')
     const frame = encodeRelayFrame(RELAY_SEND, peerId, payload)
     this.ws.send(Buffer.from(frame), { binary: true })
+  }
+
+  sendClose(peerId: string): void {
+    if (!this.ready || !this.ws) return
+    try {
+      this.ws.send(Buffer.from(encodeRelayClose(RELAY_CLOSE, peerId)), { binary: true })
+    } catch {
+      /* the relay socket is already gone */
+    }
   }
 
   openPeerSocket(peerId: string): RelayPeerSocket {
@@ -102,6 +124,12 @@ export class RelayClient {
       return
     }
     this.options.onFrame?.(from, payload)
+  }
+
+  remoteClose(from: string): void {
+    const socket = this.sockets.get(from)
+    if (socket) socket.fail(false)
+    this.options.onPeerClose?.(from)
   }
 
   release(peerId: string, socket: RelayPeerSocket): void {
@@ -124,7 +152,13 @@ export class RelayClient {
         resolveHost: this.options.resolveHost,
         allowLoopback: this.options.allowLoopback !== false
       })
-      const handle = await openRelaySocket(target.connectUrl, this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS, target.parsed.host)
+      const hostHeader = formatRelayHostHeader(target.parsed.host, target.parsed.port, target.parsed.protocol)
+      const handle = await openRelaySocket(
+        target.connectUrl,
+        this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
+        target.parsed.host,
+        hostHeader
+      )
       const ws = handle.ws
       if (this.closed) {
         terminateQuietly(ws)
@@ -152,6 +186,8 @@ export class RelayClient {
       ws.on('message', (data, isBinary) => this.onMessage(data, isBinary))
       ws.on('close', () => this.onDrop())
       ws.on('error', () => this.onDrop())
+      this.reconnectAttempt = 0
+      this.startKeepalive()
       this.setStatus('registered', null)
     } catch (error) {
       this.teardownSocket()
@@ -169,6 +205,10 @@ export class RelayClient {
     }
     try {
       const frame = decodeRelayFrame(toBytes(data))
+      if (frame.kind === RELAY_CLOSE_RECV) {
+        this.remoteClose(frame.peerId)
+        return
+      }
       if (frame.kind !== RELAY_RECV) {
         this.onDrop()
         return
@@ -181,6 +221,7 @@ export class RelayClient {
 
   private onDrop(): void {
     if (this.closed) return
+    this.stopKeepalive()
     this.dropSockets()
     this.teardownSocket()
     this.setStatus('error', 'Relay connection closed')
@@ -189,18 +230,40 @@ export class RelayClient {
 
   private scheduleReconnect(): void {
     if (this.closed || this.reconnectTimer) return
+    const delay = relayReconnectDelayMs(this.reconnectAttempt, this.random)
+    this.reconnectAttempt += 1
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       void this.connect().catch(() => undefined)
-    }, 1000)
+    }, delay)
+  }
+
+  private startKeepalive(): void {
+    this.stopKeepalive()
+    const interval = this.options.keepaliveMs ?? RELAY_KEEPALIVE_MS
+    this.keepaliveTimer = setInterval(() => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
+      try {
+        this.ws.ping()
+      } catch {
+        /* drop handler will reconnect */
+      }
+    }, interval)
+  }
+
+  private stopKeepalive(): void {
+    if (!this.keepaliveTimer) return
+    clearInterval(this.keepaliveTimer)
+    this.keepaliveTimer = null
   }
 
   private dropSockets(): void {
-    for (const socket of this.sockets.values()) socket.fail()
+    for (const socket of this.sockets.values()) socket.fail(false)
     this.sockets.clear()
   }
 
   private teardownSocket(): void {
+    this.stopKeepalive()
     if (!this.ws) return
     terminateQuietly(this.ws)
     this.ws = null
@@ -215,12 +278,13 @@ export class RelayClient {
 
 export class RelayPeerSocket extends EventEmitter implements PeerSocket {
   readyState = PEER_SOCKET_OPEN
+  private readonly client: RelayClient
+  readonly peerId: string
 
-  constructor(
-    private readonly client: RelayClient,
-    readonly peerId: string
-  ) {
+  constructor(client: RelayClient, peerId: string) {
     super()
+    this.client = client
+    this.peerId = peerId
   }
 
   get bufferedAmount(): number {
@@ -234,11 +298,11 @@ export class RelayPeerSocket extends EventEmitter implements PeerSocket {
   }
 
   close(): void {
-    this.fail()
+    this.fail(true)
   }
 
   terminate(): void {
-    this.fail()
+    this.fail(true)
   }
 
   deliver(payload: Uint8Array): void {
@@ -246,9 +310,10 @@ export class RelayPeerSocket extends EventEmitter implements PeerSocket {
     this.emit('message', payload, true)
   }
 
-  fail(): void {
+  fail(notifyRemote = true): void {
     if (this.readyState !== PEER_SOCKET_OPEN) return
     this.readyState = 3
+    if (notifyRemote) this.client.sendClose(this.peerId)
     this.client.release(this.peerId, this)
     this.emit('close')
   }
@@ -260,17 +325,26 @@ interface RelaySocketHandle {
   detachEarly: () => void
 }
 
-function openRelaySocket(url: string, timeoutMs: number, servername: string): Promise<RelaySocketHandle> {
+function openRelaySocket(
+  url: string,
+  timeoutMs: number,
+  servername: string,
+  hostHeader: string
+): Promise<RelaySocketHandle> {
   return new Promise((resolve, reject) => {
     const pending: string[] = []
     const waiters: Array<{ resolve: (text: string) => void; reject: (error: Error) => void }> = []
+    let settled = false
     const ws = new WebSocket(url, {
       maxPayload: RELAY_MAX_PAYLOAD,
       perMessageDeflate: false,
       handshakeTimeout: timeoutMs,
-      headers: { Host: servername },
+      headers: { Host: hostHeader },
       ...(servername.includes(':') ? {} : { servername })
     })
+    const rejectWaiters = (error: Error) => {
+      for (const waiter of waiters.splice(0)) waiter.reject(error)
+    }
     const onEarlyMessage = (data: RawData, isBinary: boolean) => {
       if (isBinary) return
       const text = Buffer.from(toBytes(data)).toString('utf8')
@@ -278,23 +352,52 @@ function openRelaySocket(url: string, timeoutMs: number, servername: string): Pr
       if (waiter) waiter.resolve(text)
       else pending.push(text)
     }
+    const onError = (error: Error) => {
+      rejectWaiters(error instanceof Error ? error : new PeerSyncError('dial', 'Relay socket error'))
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        reject(error)
+      }
+    }
+    const onClose = () => {
+      const error = new PeerSyncError('handshake', 'Relay closed during registration')
+      rejectWaiters(error)
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        reject(error)
+      }
+    }
     ws.on('message', onEarlyMessage)
+    ws.on('error', onError)
+    ws.on('close', onClose)
     const timer = setTimeout(() => {
-      cleanup()
+      if (settled) return
+      settled = true
       terminateQuietly(ws)
       reject(new PeerSyncError('dial', 'Relay dial timed out'))
     }, timeoutMs)
     const onOpen = () => {
-      cleanup()
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      ws.off('open', onOpen)
       resolve({
         ws,
         detachEarly: () => {
           ws.off('message', onEarlyMessage)
+          ws.off('error', onError)
+          ws.off('close', onClose)
         },
         nextText: (waitMs) => new Promise((resolveText, rejectText) => {
           const queued = pending.shift()
           if (queued) {
             resolveText(queued)
+            return
+          }
+          if (ws.readyState !== WebSocket.OPEN) {
+            rejectText(new PeerSyncError('handshake', 'Relay closed during registration'))
             return
           }
           const waiter = { resolve: resolveText, reject: rejectText }
@@ -313,17 +416,7 @@ function openRelaySocket(url: string, timeoutMs: number, servername: string): Pr
         })
       })
     }
-    const onError = (error: Error) => {
-      cleanup()
-      reject(error)
-    }
-    function cleanup(): void {
-      clearTimeout(timer)
-      ws.off('open', onOpen)
-      ws.off('error', onError)
-    }
     ws.on('open', onOpen)
-    ws.on('error', onError)
   })
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeRelayUrl, resolveRelayUrl } from './url'
+import { formatRelayHostHeader, normalizeRelayUrl, resolveRelayUrl } from './url'
 
 describe('relay URL hygiene', () => {
   it('requires wss for remote hosts and allows ws only on private hosts', () => {
@@ -26,5 +26,12 @@ describe('relay URL hygiene', () => {
     await expect(resolveRelayUrl('wss://relay.example:38472/peer-sync-relay/v1', {
       resolveHost: async () => ['1.2.3.4', '169.254.169.254']
     })).rejects.toThrow(/metadata/i)
+  })
+
+  it('formats Host headers for default ports, non-default ports, and IPv6 literals', () => {
+    expect(formatRelayHostHeader('relay.example', 443, 'wss:')).toBe('relay.example')
+    expect(formatRelayHostHeader('10.0.0.8', 38472, 'ws:')).toBe('10.0.0.8:38472')
+    expect(formatRelayHostHeader('::1', 8443, 'wss:')).toBe('[::1]:8443')
+    expect(formatRelayHostHeader('[::1]', 443, 'wss:')).toBe('[::1]')
   })
 })

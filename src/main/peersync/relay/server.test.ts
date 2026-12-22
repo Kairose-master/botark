@@ -166,4 +166,99 @@ describe('opaque micro-relay', () => {
     ])
     first.close()
   })
+
+  it('prunes expired recipient and IP buckets after churn', async () => {
+    const relay = await startRelay({ windowMs: 40, ipAttemptWindowMs: 40, mapCap: 64 })
+    for (let i = 0; i < 6; i += 1) {
+      const sender = PeerSyncIdentity.generate()
+      const recipient = PeerSyncIdentity.generate()
+      const a = await connect(relay)
+      const b = await connect(relay)
+      await register(a, sender)
+      await register(b, recipient)
+      a.send(Buffer.from(encodeRelayFrame(RELAY_SEND, recipient.peerId, Buffer.from('x'))), { binary: true })
+      await nextMessage(b)
+      a.close()
+      b.close()
+      sender.destroy()
+      recipient.destroy()
+    }
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    relay.sweepMaps()
+    expect(relay.mapSizes()).toEqual({
+      ipAttempts: 0,
+      ipFrames: 0,
+      recipientFrames: 0,
+      recipientBytes: 0,
+      pairFrames: 0
+    })
+  })
+
+  it('does not evict an active rate-limited IP bucket when the map is full', async () => {
+    const relay = await startRelay({ ipAttemptLimit: 2, mapCap: 1, ipAttemptWindowMs: 60_000 })
+    const first = await connect(relay)
+    first.close()
+    await once(first, 'close')
+    const second = await connect(relay)
+    second.close()
+    await once(second, 'close')
+    const blocked = new WebSocket(relay.url!, { perMessageDeflate: false })
+    await Promise.race([
+      once(blocked, 'open').then(() => once(blocked, 'close')),
+      once(blocked, 'error'),
+      once(blocked, 'close')
+    ])
+    expect(relay.connectionCount).toBe(0)
+  })
+
+  it('strikes a flooding sender so a legitimate sender can still reach the recipient', async () => {
+    const relay = await startRelay({
+      recipientFrameCap: 4,
+      pairFrameCap: 2,
+      senderStrikeLimit: 1,
+      senderFrameCap: 20,
+      ipFrameCap: 40
+    })
+    const attacker = PeerSyncIdentity.generate()
+    const honest = PeerSyncIdentity.generate()
+    const victim = PeerSyncIdentity.generate()
+    const a = await connect(relay)
+    const h = await connect(relay)
+    const v = await connect(relay)
+    await register(a, attacker)
+    await register(h, honest)
+    await register(v, victim)
+    const payload = Buffer.from('n')
+    a.send(Buffer.from(encodeRelayFrame(RELAY_SEND, victim.peerId, payload)), { binary: true })
+    await nextMessage(v)
+    a.send(Buffer.from(encodeRelayFrame(RELAY_SEND, victim.peerId, payload)), { binary: true })
+    await nextMessage(v)
+    a.send(Buffer.from(encodeRelayFrame(RELAY_SEND, victim.peerId, payload)), { binary: true })
+    await once(a, 'close')
+    h.send(Buffer.from(encodeRelayFrame(RELAY_SEND, victim.peerId, Buffer.from('ok'))), { binary: true })
+    const delivered = await nextMessage(v)
+    const frame = decodeRelayFrame(new Uint8Array(delivered as Buffer))
+    expect(Buffer.from(frame.payload).toString()).toBe('ok')
+    h.close()
+    v.close()
+    attacker.destroy()
+    honest.destroy()
+    victim.destroy()
+  })
+
+  it('keeps a registered socket alive when the client sends ping frames', async () => {
+    const relay = await startRelay({ idleTimeoutMs: 250 })
+    const peer = PeerSyncIdentity.generate()
+    const ws = await connect(relay)
+    await register(ws, peer)
+    const started = Date.now()
+    while (Date.now() - started < 450) {
+      ws.ping()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    expect(ws.readyState).toBe(WebSocket.OPEN)
+    expect(relay.mailboxCount()).toBe(1)
+    ws.close()
+    peer.destroy()
+  })
 })

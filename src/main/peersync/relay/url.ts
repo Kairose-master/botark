@@ -18,6 +18,14 @@ export interface ParsedRelayUrl {
   path: string
 }
 
+/** RFC 7230 §5.4 Host header: bracket IPv6 and include a non-default port. */
+export function formatRelayHostHeader(host: string, port: number, protocol: 'ws:' | 'wss:'): string {
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+  const bracketed = bare.includes(':') ? `[${bare}]` : bare
+  const defaultPort = protocol === 'wss:' ? 443 : 80
+  return port === defaultPort ? bracketed : `${bracketed}:${port}`
+}
+
 export function normalizeRelayUrl(raw: string): ParsedRelayUrl {
   if (typeof raw !== 'string' || raw.length === 0 || raw !== raw.trim()) {
     throw new PeerSyncError('dial', 'Relay URL is invalid')
