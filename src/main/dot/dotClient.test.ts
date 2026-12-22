@@ -1,9 +1,9 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { proxyFetch } from '../proxyTransport'
-import { upsertDotCredentials } from './dotAuth'
+import { clearAllStoredDotAccounts, upsertDotCredentials } from './dotAuth'
 import {
   closeCelsiusWatcher,
   createDot,
@@ -143,6 +143,7 @@ beforeEach(() => {
 afterEach(() => {
   closeCelsiusWatcher('*')
   vi.useRealTimers()
+  clearAllStoredDotAccounts()
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -154,6 +155,14 @@ function seedAccount(accountId: string, refreshToken?: string) {
     mode: 'dot'
   })
 }
+
+describe('Dot account store isolation', () => {
+  it('writes seeded fixture accounts only inside the mkdtemp userData directory', () => {
+    seedAccount('dot_isolated_store')
+    expect(dir.startsWith(tmpdir())).toBe(true)
+    expect(existsSync(join(dir, 'dot-accounts.json'))).toBe(true)
+  })
+})
 
 describe('Dot room attachment upload', () => {
   it('registers the picture in its destination room before sending a file reference', async () => {

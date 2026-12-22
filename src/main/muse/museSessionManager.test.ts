@@ -331,4 +331,49 @@ describe('Muse session lifecycle', () => {
     expect(mocks.fetch).not.toHaveBeenCalled()
     expect(mocks.removeCookie).not.toHaveBeenCalled()
   })
+
+  it('applies ranged delta.text_replace offsets in passive chat watch (#255 review)', async () => {
+    await manager.ensure('direct-bot', 'account')
+    const internals = manager as unknown as {
+      sessions: Map<string, { activeSessionId?: string }>
+      onChatWatchEvent(accountId: string, event: { name: string; payload: object }): void
+    }
+    internals.sessions.get('account')!.activeSessionId = 'direct'
+    const listener = vi.fn()
+    manager.onEvent(listener)
+
+    internals.onChatWatchEvent('account', {
+      name: 'delta.text_append', payload: { session_id: 'direct', message_id: 'web-r1', user_message_id: 'u1', text: 'Hello world' }
+    })
+    internals.onChatWatchEvent('account', {
+      name: 'delta.text_replace', payload: { session_id: 'direct', message_id: 'web-r1', user_message_id: 'u1', start: 6, end: 11, text: 'Muse' }
+    })
+    expect(listener).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: 'stream', messageId: 'muse_native_web-r1', text: 'Hello Muse'
+    }))
+  })
+
+  it('sends a stable UUID node_id instead of accountId on the hook fallback (#255 review)', async () => {
+    vi.stubEnv('BOTHUB_MUSE_TRANSPORT', 'hook')
+    mocks.getCookies.mockResolvedValue([hatch('signed-in')])
+    execute.mockResolvedValue({ ready: true, hook: 'sendRequest' })
+    await manager.ensure('direct-bot', 'account')
+    execute.mockImplementation(async (script: string) => {
+      if (script.includes('"chat.stream"')) {
+        return { message_id: 'u1', session_id: 'sess_hook' }
+      }
+      if (script.includes('"chat.history"')) {
+        return { events: [
+          { event: 'message.user', message_id: 'u1', occurred_at_ms: Date.now(), payload: { display_text: 'hi' } },
+          { event: 'message.assistant', message_id: 'a1', user_message_id: 'u1', occurred_at_ms: Date.now(), display_text: 'done', payload: { status: 'completed' } }
+        ] }
+      }
+      return { ready: true, hook: 'sendRequest' }
+    })
+
+    await manager.rpc('account', 'chat.stream', { items: [{ type: 'text', text: 'hi' }] }, 'direct-bot', 'send-1')
+    const rpcScript = execute.mock.calls.map(([s]) => String(s)).find((s) => s.includes('"chat.stream"')) ?? ''
+    expect(rpcScript).not.toContain('"node_id":"account"')
+    expect(rpcScript).toMatch(/"node_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"/i)
+  })
 })

@@ -407,4 +407,23 @@ describe('MuseAdapter approvals', () => {
     await expect(adapter.selectOptionWidget(optionArgs)).rejects.toThrow('HTTP 502 Bad Gateway')
     expect(adapter.getStatus('acc_1')).toBe('online')
   })
+
+  it('passes the ACK-allocated sessionId to onAccepted immediately (#255 review)', async () => {
+    const adapter = new MuseAdapter()
+    await adapter.ensureSession('acc_1')
+    let rejectSend!: (err: unknown) => void
+    rpcMock.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectSend = reject }))
+    const onAccepted = vi.fn()
+
+    const sending = adapter.sendMessage({
+      conversationId: 'bot', accountId: 'acc_1', text: '几点了', onAccepted
+    })
+    await vi.waitFor(() => expect(rpcMock).toHaveBeenCalledOnce())
+    const { sendId } = rpcMock.mock.calls[0]![0] as { sendId: string }
+    mainEventListener?.({ type: 'sent', accountId: 'acc_1', conversationId: 'bot', sendId, sessionId: 'fresh_sess' })
+    expect(onAccepted).toHaveBeenCalledExactlyOnceWith('fresh_sess')
+
+    rejectSend(new Error('socket dropped'))
+    await expect(sending).rejects.toThrow('socket dropped')
+  })
 })

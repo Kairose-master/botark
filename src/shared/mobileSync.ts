@@ -132,8 +132,17 @@ export interface MobileSyncedRoomMemory {
   decisions: string[]
   artifacts: string[]
   digest: string[]
+  archivedDecisions?: string[]
   notes?: string
   updatedAtMs: number
+}
+
+export interface MobileSyncedRoomPromptBudget {
+  preset: 'compact' | 'default' | 'large' | 'custom'
+  maxChars?: number
+  memoryMaxChars?: number
+  recentWindow?: number
+  maxMessageChars?: number
 }
 
 export interface MobileSyncedRoom {
@@ -155,6 +164,7 @@ export interface MobileSyncedRoom {
   messages: MobileSyncedRoomMessage[]
   liveReply?: MobileSyncedRoomMessage
   memory?: MobileSyncedRoomMemory
+  promptBudget?: MobileSyncedRoomPromptBudget
   updatedAtMs: number
 }
 
@@ -488,7 +498,7 @@ export function stripDecisionsFromMobileSnapshotPatch(
   }
 }
 
-const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory'] as const
+const OPTIONAL_ROOM_KEYS = ['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget'] as const
 const ROOM_PATCH_KEYS = [
   'title',
   'pinned',
@@ -507,6 +517,7 @@ const ROOM_PATCH_KEYS = [
   'messages',
   'liveReply',
   'memory',
+  'promptBudget',
   'updatedAtMs'
 ] as const
 

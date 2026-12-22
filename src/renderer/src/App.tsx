@@ -17,8 +17,13 @@ import { startMcpAutoStart } from '@/services/mcpAutoStart'
 import { useRooms } from '@/rooms/roomStore'
 import { applySlackConnection } from '@/rooms/slackRooms'
 import { startAdapterBridge } from '@/services/adapterBridge'
+import { startDesktopNotifications } from '@/services/desktopNotifications'
 import { startMobileSyncBridge } from '@/services/mobileSyncBridge'
+import { startSchedulesBridge } from '@/services/schedulesBridge'
+import { startOutboxBridge } from '@/services/outboxBridge'
+import { startTurnWatch } from '@/services/turnWatch'
 import { useBotStore } from '@/store/botStore'
+import { useOutboxStore } from '@/store/outboxStore'
 import { startPrefsSync, usePrefsStore } from '@/store/prefsStore'
 import { usePromptStore } from '@/store/promptStore'
 
@@ -75,7 +80,11 @@ export default function App() {
 
   useEffect(() => {
     const stop = startAdapterBridge()
+    const stopNotifications = startDesktopNotifications()
     const stopMobileSync = startMobileSyncBridge()
+    const stopSchedules = startSchedulesBridge()
+    const stopOutbox = startOutboxBridge()
+    const stopWatch = startTurnWatch()
     // After reload the zustand status may still say online, but adapters have
     // no live session — reconnect Muse/Grok/Hark so send does not fail.
     const { accounts, connectAccount, addBot, removeAccountFromBot } = useBotStore.getState()
@@ -179,7 +188,11 @@ export default function App() {
         .catch(() => undefined)
     }
     return () => {
+      stopWatch()
+      stopOutbox()
+      stopSchedules()
       stopMobileSync()
+      stopNotifications()
       stop()
     }
   }, [])
@@ -258,6 +271,7 @@ export default function App() {
       __bothub: {
         store: useBotStore,
         rooms: useRooms,
+        outbox: useOutboxStore,
         prefs: usePrefsStore,
         adapterRegistry
       }

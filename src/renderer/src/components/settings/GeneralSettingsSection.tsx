@@ -4,6 +4,7 @@ import { Download, FolderPlus, RefreshCw, ShieldAlert, Sparkles, Trash2 } from '
 import { listGrokAuthAccountIds } from '@adapters/grokbot/tokenStore'
 import { adapterRegistry } from '@adapters/registry'
 import { SecurityVaultCenter } from '@/components/info/SecurityVaultCard'
+import { NotificationSettingsCard } from '@/components/settings/NotificationSettingsCard'
 import { Button } from '@/components/ui/Button'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { getBridge } from '@/lib/bridge'
@@ -430,6 +431,8 @@ export function GeneralSettingsSection({
           </Button>
         </div>
       </div>
+
+      <NotificationSettingsCard />
 
       {/* Sidebar Section / Group Management */}
       <div className="overflow-hidden rounded-2xl border border-line bg-surface shadow-soft">

@@ -26,6 +26,23 @@ describe('Muse generated image deduplication & card layout (#169)', () => {
     expect(getMessageMedia({ role: 'user', media, text: '' })).toEqual([])
   })
 
+  it('preserves video/audio kind when inline workspace markdown repeats an AV path', () => {
+    const merged = getMessageMedia({
+      role: 'bot',
+      media: [{ kind: 'file', path: 'workspace/video-projects/p1/clip.mp4', name: '橘猫', mimeType: 'video/mp4' }],
+      text: '做好了\n![橘猫](workspace/video-projects/p1/clip.mp4)'
+    })
+    expect(merged).toMatchObject([
+      { kind: 'file', path: 'workspace/video-projects/p1/clip.mp4', name: '橘猫', mimeType: 'video/mp4' }
+    ])
+
+    const markdownOnly = getMessageMedia({
+      role: 'bot',
+      text: '![音频](workspace/audio-projects/p1/voice.mp3)'
+    })
+    expect(markdownOnly).toMatchObject([{ kind: 'file', path: 'workspace/audio-projects/p1/voice.mp3' }])
+  })
+
   it('ignores markdown image syntax inside fenced code blocks and inline code spans', () => {
     const text = [
       'Inline example `![inline](workspace/inline.png)` and ``![double](workspace/double.png)``.',

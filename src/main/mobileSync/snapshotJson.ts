@@ -43,9 +43,10 @@ const CANONICAL_ROOM_KEYS = [
   'messages',
   'liveReply',
   'memory',
+  'promptBudget',
   'updatedAtMs'
 ] as const
-const OPTIONAL_ROOM_KEYS = new Set<string>(['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory'])
+const OPTIONAL_ROOM_KEYS = new Set<string>(['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget'])
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
@@ -202,6 +203,7 @@ export class MobileSnapshotJsonEncoder {
       (room.memory !== undefined
         ? `,"memory":${isPlainRecord(room.memory) ? this.encodeWeak(this.roomMemoryJson, room.memory) : JSON.stringify(room.memory)}`
         : '') +
+      (room.promptBudget !== undefined ? `,"promptBudget":${JSON.stringify(room.promptBudget)}` : '') +
       `,"updatedAtMs":${room.updatedAtMs}}`
     this.roomJson.set(room, json)
     return json

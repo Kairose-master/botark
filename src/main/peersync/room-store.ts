@@ -40,6 +40,9 @@ export interface StoredRoomMessage {
   body: string
   at: number
   direction: 'in' | 'out'
+  certId?: string
+  hop?: number
+  botName?: string
 }
 
 export interface StoredConflict {
@@ -54,6 +57,8 @@ export interface StoredRoom {
   anchorEpoch: number
   joinedEpoch: number
   lamport: number
+  /** Bot hops since the last human message. Survives transcript eviction. Absent on older files. */
+  botHop?: number
   muted: boolean
   archived: boolean
   left: boolean
@@ -253,6 +258,7 @@ function parseRoom(raw: Record<string, unknown>, roomId: string): StoredRoom {
     anchorEpoch: raw.anchorEpoch,
     joinedEpoch: raw.joinedEpoch,
     lamport: raw.lamport,
+    botHop: parseBotHop(raw.botHop, messages),
     muted: raw.muted,
     archived: raw.archived,
     left: raw.left,
@@ -307,20 +313,23 @@ function parseEpoch(raw: unknown, roomId: string): StoredEpoch {
 
 function parseRoster(raw: Record<string, unknown>, roomId: string): RoomRoster {
   const keys = Object.keys(raw)
-  const allowed = ['roomId', 'title', 'epoch', 'prevHash', 'members', 'bots']
-  if (keys.length !== allowed.length || keys.some((key) => !allowed.includes(key))) {
+  const allowed = ['roomId', 'title', 'epoch', 'prevHash', 'members', 'bots', 'revokedCertIds']
+  const required = ['roomId', 'title', 'epoch', 'prevHash', 'members', 'bots']
+  if (keys.some((key) => !allowed.includes(key)) || required.some((key) => !keys.includes(key))) {
     throw new PeerSyncError('store-corrupt', 'PeerSync room roster is invalid')
   }
   if (raw.roomId !== roomId || typeof raw.title !== 'string' || typeof raw.epoch !== 'number' || typeof raw.prevHash !== 'string' || !Array.isArray(raw.members) || !Array.isArray(raw.bots)) {
     throw new PeerSyncError('store-corrupt', 'PeerSync room roster is invalid')
   }
+  const revoked = raw.revokedCertIds === undefined ? undefined : parseRevokedIds(raw.revokedCertIds)
   return {
     roomId,
     title: raw.title,
     epoch: raw.epoch,
     prevHash: raw.prevHash,
     members: raw.members.map((member) => parseMember(member)),
-    bots: raw.bots.map((bot) => parseBot(bot))
+    bots: raw.bots.map((bot) => parseBot(bot)),
+    ...(revoked && revoked.length > 0 ? { revokedCertIds: revoked } : {})
   }
 }
 
@@ -339,7 +348,7 @@ function parseMember(raw: unknown): RoomMember {
 
 function parseBot(raw: unknown): RoomBot {
   if (!isRecord(raw)) throw new PeerSyncError('store-corrupt', 'PeerSync room bot is invalid')
-  if (Object.hasOwn(raw, 'sessionId') || Object.hasOwn(raw, 'hermesSessionKey') || Object.hasOwn(raw, 'accountId')) {
+  if (Object.hasOwn(raw, 'sessionId') || Object.hasOwn(raw, 'hermesSessionKey') || Object.hasOwn(raw, 'accountId') || Object.hasOwn(raw, 'botId')) {
     throw new PeerSyncError('store-corrupt', 'PeerSync room bot carries a forbidden field')
   }
   const keys = Object.keys(raw)
@@ -367,6 +376,15 @@ function parseMessage(raw: unknown, roomId: string): StoredRoomMessage {
   ) {
     throw new PeerSyncError('store-corrupt', 'PeerSync room transcript is invalid')
   }
+  if (raw.certId !== undefined && typeof raw.certId !== 'string') {
+    throw new PeerSyncError('store-corrupt', 'PeerSync room transcript is invalid')
+  }
+  if (raw.hop !== undefined && (typeof raw.hop !== 'number' || !Number.isSafeInteger(raw.hop))) {
+    throw new PeerSyncError('store-corrupt', 'PeerSync room transcript is invalid')
+  }
+  if (raw.botName !== undefined && typeof raw.botName !== 'string') {
+    throw new PeerSyncError('store-corrupt', 'PeerSync room transcript is invalid')
+  }
   return {
     id: raw.id,
     roomId,
@@ -375,8 +393,30 @@ function parseMessage(raw: unknown, roomId: string): StoredRoomMessage {
     from: raw.from,
     body: raw.body,
     at: raw.at,
-    direction: raw.direction
+    direction: raw.direction,
+    ...(typeof raw.certId === 'string' ? { certId: raw.certId } : {}),
+    ...(typeof raw.hop === 'number' ? { hop: raw.hop } : {}),
+    ...(typeof raw.botName === 'string' ? { botName: raw.botName } : {})
   }
+}
+
+function parseBotHop(raw: unknown, messages: StoredRoomMessage[]): number {
+  if (raw !== undefined && (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0)) {
+    throw new PeerSyncError('store-corrupt', 'PeerSync room bot hop is invalid')
+  }
+  if (typeof raw === 'number') return raw
+  let hop = 0
+  for (const message of messages) {
+    hop = message.hop === undefined ? 0 : Math.max(hop, message.hop)
+  }
+  return hop
+}
+
+function parseRevokedIds(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== 'string')) {
+    throw new PeerSyncError('store-corrupt', 'PeerSync room roster is invalid')
+  }
+  return [...raw]
 }
 
 function parseConflict(raw: unknown): StoredConflict | null {

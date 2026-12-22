@@ -5,6 +5,9 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { getPlatform } from '@adapters/platforms'
 import {
   ArrowUp,
+  Bell,
+  BellRing,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronRight,
@@ -16,6 +19,7 @@ import {
   X
 } from 'lucide-react'
 import { TranscriptSearchBar, TranscriptSearchButton } from '@/components/chat/TranscriptSearchBar'
+import { RoomOutboxPanel } from '@/components/outbox/OutboxPanel'
 import { revealTranscriptRow } from '@/lib/transcriptFocus'
 import { focusRoomMessage, ROOM_FOCUS_EVENT, takeRoomMessageFocus } from './roomFocus'
 import { MarkdownText } from '@/components/chat/MarkdownText'
@@ -47,6 +51,8 @@ import { cn } from '@/lib/cn'
 import { useLocale, useT } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
+import { selectIsWatched, useWatchStore } from '@/store/watchStore'
+import { toggleRoomWatch } from '@/services/turnWatch'
 import {
   isHumanRoomMessage,
   mentionStartPattern,
@@ -66,6 +72,7 @@ import { RoomGoalStrip } from './RoomGoalStrip'
 import { exportRoomJsonFile, exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
 import {
   addRoom,
+  continueRoom,
   retryRoomBrief,
   roomSlackDestination,
   stopRoom,
@@ -484,7 +491,7 @@ function ReferenceList({ references, onRemove }: {
   )
 }
 
-const RoomMessageRow = memo(function RoomMessageRow({
+export const RoomMessageRow = memo(function RoomMessageRow({
   members,
   message,
   finalDeliverable,
@@ -498,6 +505,7 @@ const RoomMessageRow = memo(function RoomMessageRow({
   onExport: (messageId: string) => void
 }) {
   useDesktopLocale()
+  const t = useT()
   const member = members.find((m) => message.authorBotId ? m.botId === message.authorBotId : m.name === message.author)
   const authorBotId = message.authorBotId ?? member?.botId
   const bot = useBotStore((s) => authorBotId ? s.bots.find((b) => b.id === authorBotId) : undefined)
@@ -518,6 +526,11 @@ const RoomMessageRow = memo(function RoomMessageRow({
         {fromSlack && (
           <span className="inline-flex items-center gap-1 px-1 text-[11px] text-ink-muted">
             <ArkSlackWeaveSvg className="size-3" /> {message.author.replace(/^Slack\s+/, '')}
+          </span>
+        )}
+        {message.scheduleId && (
+          <span className="inline-flex items-center gap-1 px-1 text-[11px] text-ink-muted" title={message.scheduleId}>
+            <CalendarClock className="size-3" aria-hidden /> {t('Scheduled')}
           </span>
         )}
         <div className="max-w-[76%] rounded-[20px] bg-bubble-user px-4 py-2.5 text-[14px] leading-[22px] whitespace-pre-wrap break-words text-main">
@@ -692,6 +705,21 @@ const RoomTranscript = memo(function RoomTranscript({
 const MAX_COMPOSER_HEIGHT = 200
 const trailingMention = new RegExp(`${mentionStartPattern}([^@＠\\r\\n]*)$`, 'u')
 
+export function RoomRoundLimitBanner({ roomId, rounds }: { roomId: string; rounds: number }) {
+  const t = useT()
+  return (
+    <button
+      type="button"
+      data-testid="room-continue-rounds"
+      onClick={() => void continueRoom(roomId)}
+      title={t('Resume from where the room paused without changing the brief')}
+      className="press rounded-full border border-accent-600/30 bg-accent-50 px-2.5 py-0.5 text-[11.5px] font-medium text-accent-600 hover:bg-accent-100"
+    >
+      {t('Continue for {count} more rounds', { count: rounds })}
+    </button>
+  )
+}
+
 export function RoomView({ id }: { id: string }) {
   useDesktopLocale()
   const t = useT()
@@ -701,10 +729,12 @@ export function RoomView({ id }: { id: string }) {
   const liveReply = useRooms((s) => s.liveReplies[id])
   const progress = useRooms((s) => s.turnProgress[id])
   const error = useRooms((s) => s.errors[id])
+  const roundLimitPause = useRooms((s) => s.roundLimitPauses[id])
   const audience = useRooms((s) => s.externalAudiences[id])
   const visibleMessages = useMemo(() => visibleRoomMessages(room?.messages ?? []), [room?.messages])
 
   const bots = useBotStore((s) => s.bots)
+  const roomWatched = useWatchStore(selectIsWatched(`room:${id}`))
   const infoOpen = useBotStore((s) => s.infoPanelOpen)
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
   const selectBot = useBotStore((s) => s.selectBot)
@@ -907,6 +937,14 @@ export function RoomView({ id }: { id: string }) {
 
         {/* Quiet Icon-Only Right Actions */}
         <div className="no-drag flex min-w-0 flex-1 items-center justify-end gap-1">
+          <IconButton
+            label={roomWatched ? t('Watching this turn') : t('Notify when finished')}
+            active={roomWatched}
+            disabled={!speaker && !roomWatched}
+            onClick={() => toggleRoomWatch(room)}
+          >
+            {roomWatched ? <BellRing aria-hidden /> : <Bell aria-hidden />}
+          </IconButton>
           <TranscriptSearchButton />
           {room.messages.length > 0 && (
             <Menu>
@@ -947,7 +985,9 @@ export function RoomView({ id }: { id: string }) {
           <p role="alert" className="text-[12.5px] text-status-error">
             {desktopNotice(error)}
           </p>
-          {!speaker && room.brief.trim() && (
+          {!speaker && roundLimitPause ? (
+            <RoomRoundLimitBanner roomId={id} rounds={room.limit} />
+          ) : !speaker && room.brief.trim() ? (
             <button
               type="button"
               onClick={() => void retryRoomBrief(id)}
@@ -955,7 +995,7 @@ export function RoomView({ id }: { id: string }) {
             >
               {desktopCopy("重试本轮", "Retry round")}
             </button>
-          )}
+          ) : null}
           {!room.coordinatorId && room.mode === 'manual' &&
             room.members.map((m) => (
               <button
@@ -1043,6 +1083,8 @@ export function RoomView({ id }: { id: string }) {
           </div>
         </div>
       )}
+
+      <RoomOutboxPanel roomId={id} />
 
       {/* Clean Grok Pill Composer */}
       <div className="shrink-0 px-6 pt-2 pb-5">

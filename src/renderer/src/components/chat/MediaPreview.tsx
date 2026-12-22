@@ -414,8 +414,10 @@ function extractWorkspaceMarkdownImages(text: string): ChatMediaPart[] {
       : raw.replace(/^\/?fs\/raw\//i, '').replace(/^\/+/, '')
     if (!normalized || seen.has(normalized)) continue
     seen.add(normalized)
+    const isAudioVideo =
+      looksLikeAudio({ kind: 'file', path: normalized }) || looksLikeVideo({ kind: 'file', path: normalized })
     out.push({
-      kind: 'image',
+      kind: isAudioVideo ? 'file' : 'image',
       path: normalized,
       name: alt || normalized.split('/').pop()?.split('?')[0] || normalized
     })
@@ -434,9 +436,10 @@ export function getMessageMedia({ role, media, text }: Pick<ChatMessage, 'role' 
       continue
     }
     const cur = out[idx]!
+    const isAudioVideo = looksLikeAudio(cur) || looksLikeVideo(cur)
     out[idx] = {
       ...cur,
-      kind: cur.kind === 'image' || part.kind === 'image' ? 'image' : cur.kind,
+      kind: isAudioVideo ? 'file' : cur.kind === 'image' || part.kind === 'image' ? 'image' : cur.kind,
       path: preferredMediaPath(cur.path, part.path || cur.path),
       name: cur.name || part.name,
       imageId: cur.imageId || part.imageId,

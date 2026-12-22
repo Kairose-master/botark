@@ -3,6 +3,32 @@ import type { Bot } from '@/types'
 
 let indexedBots: readonly Bot[] | undefined
 let botsById = new Map<string, Bot>()
+const MAX_TRACKED_TURN_BOTS = 256
+const activeTurnSessions = new Map<string, { accountId: string; sessions: Set<string> }>()
+
+/** Track server-allocated/rotated session ids for an in-flight turn so stream events are not dropped. */
+export function trackActiveTurnSession(botId: string, accountId: string, sessionId?: string): void {
+  if (!sessionId) return
+  let entry = activeTurnSessions.get(botId)
+  if (!entry || entry.accountId !== accountId) entry = { accountId, sessions: new Set() }
+  entry.sessions.add(sessionId)
+  activeTurnSessions.delete(botId)
+  activeTurnSessions.set(botId, entry)
+  if (activeTurnSessions.size > MAX_TRACKED_TURN_BOTS) {
+    const oldest = activeTurnSessions.keys().next().value
+    if (oldest !== undefined) activeTurnSessions.delete(oldest)
+  }
+}
+
+export function hasActiveTurnSession(botId: string, accountId: string, sessionId?: string): boolean {
+  if (!sessionId) return false
+  const entry = activeTurnSessions.get(botId)
+  return Boolean(entry && entry.accountId === accountId && entry.sessions.has(sessionId))
+}
+
+export function clearActiveTurnSessions(botId: string): void {
+  activeTurnSessions.delete(botId)
+}
 
 function botById(bots: readonly Bot[], id: string): Bot | undefined {
   if (indexedBots !== bots) {
@@ -21,7 +47,8 @@ export function getEventBot(
   if (conversationId?.startsWith('room-turn-')) return
   const matches = (bot: Bot) =>
     bot.activeAccountId === accountId &&
-    (bot.platformId === 'today' || !sessionId || !bot.activeSessionId || bot.activeSessionId === sessionId)
+    (bot.platformId === 'today' || !sessionId || !bot.activeSessionId || bot.activeSessionId === sessionId ||
+      hasActiveTurnSession(bot.id, accountId, sessionId))
   // Adapters use accountId only when there is no explicit bot ID.
   if (conversationId && conversationId !== accountId) {
     const bot = botById(bots, conversationId)

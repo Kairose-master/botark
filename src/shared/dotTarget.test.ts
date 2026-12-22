@@ -1,21 +1,26 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveDotTarget } from './dotTarget'
 
 const transport = vi.hoisted(() => vi.fn<(_proxy: string | undefined, _url: string, _opts?: RequestInit) => Promise<Response>>())
 const accountProxy = vi.hoisted(() => vi.fn<() => Promise<string | undefined>>())
+const electronState = vi.hoisted(() => ({ dir: '' }))
+vi.mock('electron', () => ({
+  app: { getPath: () => electronState.dir },
+  safeStorage: {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => 'gnome_libsecret',
+    encryptString: (value: string) => Buffer.from(value, 'utf8'),
+    decryptString: (buf: Buffer) => buf.toString('utf8')
+  }
+}))
 vi.mock('../main/proxyTransport', () => ({ proxyFetch: transport, proxyWsAgent: () => undefined }))
 vi.mock('../main/muse/accountProxy', () => ({
   loadAccountProxyUrl: accountProxy,
   applyProxyToPartition: async () => undefined,
   ProxyConfigUnreadableError: Error
-}))
-vi.mock('node:fs', async (importOriginal) => ({
-  ...await importOriginal<typeof import('node:fs')>(),
-  existsSync: () => false,
-  mkdirSync: () => undefined,
-  writeFileSync: () => undefined,
-  chmodSync: () => undefined,
-  renameSync: () => undefined
 }))
 
 const acc = { activeDotId: 'dot-new', roomId: 'room-new' }
@@ -51,6 +56,7 @@ describe('Dot target ownership and credentials', () => {
   const id = 'test-account'
 
   beforeEach(async () => {
+    electronState.dir = mkdtempSync(join(tmpdir(), 'dot-target-'))
     transport.mockReset()
     accountProxy.mockReset()
     accountProxy.mockResolvedValue(undefined)
@@ -62,7 +68,11 @@ describe('Dot target ownership and credentials', () => {
     dot.patchStoredDotAccount(id, { activeDotId: 'dot-1', roomId: 'room-1' })
   })
 
-  afterEach(() => dot.clearAllStoredDotAccounts())
+  afterEach(() => {
+    dot.closeCelsiusWatcher('*')
+    dot.clearAllStoredDotAccounts()
+    rmSync(electronState.dir, { recursive: true, force: true })
+  })
 
   it('strips credentials from cross-origin file redirects and prefers the current proxy', async () => {
     accountProxy.mockResolvedValue('http://current-proxy.invalid:8080')

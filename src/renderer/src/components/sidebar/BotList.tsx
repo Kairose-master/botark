@@ -200,7 +200,7 @@ export function BotList() {
   // Compact Rail Mode (Grok Bot `isCollapsed`)
   if (sidebarCollapsed) {
     return (
-      <div className="flex h-full min-h-0 w-full flex-col items-center overflow-y-auto" onKeyDown={moveBetweenBotRows}>
+      <div className="flex min-h-0 w-full flex-1 flex-col items-center overflow-y-auto" onKeyDown={moveBetweenBotRows}>
         <div className="flex flex-col items-center gap-1.5 py-1">
           {pinnedBots.map((bot) => (
             <BotRow key={bot.id} bot={bot} layout="collapsed" />
@@ -228,7 +228,7 @@ export function BotList() {
   return (
     <div
       className={cn(
-        'relative flex h-full min-h-0 flex-col rounded-xl transition-colors',
+        'relative flex min-h-24 flex-1 flex-col rounded-xl transition-colors',
         memberOver && 'bg-status-error/[0.06] ring-1 ring-status-error/40'
       )}
       onDragOver={(e) => {

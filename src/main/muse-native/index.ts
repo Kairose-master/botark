@@ -65,9 +65,10 @@ const sessionNodeIds = new Map<string, string>()
 
 /** Stable per-account device id (`node_id`), like the web client's deviceContext.local.deviceId. */
 export function nodeIdFor(accountId: string): string {
-  const file = join(app.getPath('userData'), DEVICE_FILE)
+  let file: string
   let map: Record<string, string>
   try {
+    file = join(app.getPath('userData'), DEVICE_FILE)
     map = readJsonFile<Record<string, string>>(file, {}, (r) => Boolean(r) && typeof r === 'object' && !Array.isArray(r))
   } catch {
     // Locked right now: use a session-only id rather than overwrite the file.

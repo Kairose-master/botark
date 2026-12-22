@@ -1,7 +1,9 @@
 package com.qybaihe.botark.ui.screens
 
+import com.qybaihe.botark.tr
 import android.content.ContentResolver
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -47,6 +49,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
@@ -82,6 +85,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.qybaihe.botark.model.AttachmentTooLargeException
 import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.PendingApprovalItem
@@ -89,6 +93,11 @@ import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.SyncedToolCall
+import com.qybaihe.botark.model.imageAttachmentName
+import com.qybaihe.botark.model.normalizeAttachmentMime
+import com.qybaihe.botark.model.readBytesCapped
+import com.qybaihe.botark.model.sanitizeAttachmentName
+import com.qybaihe.botark.ui.components.renderMarkdown
 import com.qybaihe.botark.ui.components.BotAvatar
 import com.qybaihe.botark.ui.components.PlatformBadgePill
 import com.qybaihe.botark.ui.components.PlatformIcon
@@ -99,14 +108,20 @@ import com.qybaihe.botark.ui.theme.ArkSansFamily
 import com.qybaihe.botark.ui.theme.LivingPulseDot
 import com.qybaihe.botark.ui.theme.dotColor
 import com.qybaihe.botark.viewmodel.BotArkUiState
+import android.speech.RecognizerIntent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Locale
 import kotlin.math.max
 
 private const val MAX_VIDEO_ATTACHMENT_BYTES = 8L * 1024L * 1024L
+
+// Raw image bytes are downscaled/re-encoded before sending, so they get a
+// larger (but still bounded) cap than the final attachment limit.
+private const val MAX_IMAGE_RAW_BYTES = 32L * 1024L * 1024L
 
 @Composable
 fun ChatScreen(
@@ -124,7 +139,7 @@ fun ChatScreen(
     val bot = state.snapshot.bots.firstOrNull { it.id == botId }
     if (bot == null) {
         Box(Modifier.fillMaxSize().background(palette.canvas), contentAlignment = Alignment.Center) {
-            Text("智能体已移除", fontSize = 14.sp, color = palette.textSecondary)
+            Text(tr("智能体已移除"), fontSize = 14.sp, color = palette.textSecondary)
         }
         return
     }
@@ -154,7 +169,7 @@ fun ChatScreen(
                 for (uri in uris) {
                     val res = encodeVisualUri(context, uri)
                     res.onSuccess { loaded.add(it) }
-                    res.onFailure { errorMsg = it.message ?: "无法读取附件" }
+                    res.onFailure { errorMsg = it.message ?: tr("无法读取附件") }
                 }
             }
             if (loaded.isNotEmpty()) {
@@ -163,6 +178,27 @@ fun ChatScreen(
             if (errorMsg != null) {
                 attachError = errorMsg
             }
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        attachError = null
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { encodeFileUri(context, uri) }
+            res.onSuccess { pendingAttachments = (pendingAttachments + it).take(4) }
+            res.onFailure { attachError = it.message ?: tr("无法读取文件") }
+        }
+    }
+
+    val voiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
+        if (!spoken.isNullOrEmpty()) {
+            draft = if (draft.isBlank()) spoken else draft.trimEnd() + " " + spoken
         }
     }
 
@@ -196,7 +232,7 @@ fun ChatScreen(
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                    contentDescription = "返回",
+                    contentDescription = tr("返回"),
                     tint = palette.textPrimary,
                     modifier = Modifier.size(20.dp)
                 )
@@ -242,7 +278,7 @@ fun ChatScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.EditNote,
-                        contentDescription = "新对话",
+                        contentDescription = tr("新对话"),
                         tint = if (canSend) palette.textPrimary else palette.textTertiary,
                         modifier = Modifier.size(18.dp)
                     )
@@ -294,7 +330,7 @@ fun ChatScreen(
                                 if (file != null) {
                                     previewVideoFile = file
                                 } else {
-                                    attachError = "视频正在同步，请稍候重试"
+                                    attachError = tr("视频正在同步，请稍候重试")
                                 }
                             }
                         }
@@ -305,7 +341,7 @@ fun ChatScreen(
             if (isTyping) {
                 item(key = "typing") {
                     Text(
-                        text = "正在生成...",
+                        text = tr("正在生成..."),
                         fontSize = 12.sp,
                         color = palette.textSecondary,
                         modifier = Modifier
@@ -366,7 +402,7 @@ fun ChatScreen(
                     .background(palette.subtleFill)
                     .clickable(enabled = canSend) {
                         if (!canAttach) {
-                            attachError = "发送图片或视频请先连接电脑端"
+                            attachError = tr("发送图片或视频请先连接电脑端")
                         } else {
                             attachError = null
                             mediaPicker.launch(
@@ -377,9 +413,54 @@ fun ChatScreen(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Add,
-                    contentDescription = "添加图片或视频",
+                    contentDescription = tr("添加图片或视频"),
                     tint = if (canAttach) palette.textPrimary else palette.textTertiary,
                     modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(palette.subtleFill)
+                    .clickable(enabled = canSend) {
+                        if (!canAttach) attachError = tr("发送文件请先连接电脑端") else {
+                            attachError = null
+                            filePicker.launch(arrayOf("*/*"))
+                        }
+                    }
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
+                    contentDescription = tr("添加文件"),
+                    tint = if (canAttach) palette.textPrimary else palette.textTertiary,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(palette.subtleFill)
+                    .clickable(enabled = canSend) {
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                            putExtra(RecognizerIntent.EXTRA_PROMPT, tr("语音输入"))
+                        }
+                        runCatching { voiceLauncher.launch(intent) }
+                            .onFailure { attachError = it.message }
+                    }
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Mic,
+                    contentDescription = tr("语音输入"),
+                    tint = if (canSend) palette.textPrimary else palette.textTertiary,
+                    modifier = Modifier.size(15.dp)
                 )
             }
 
@@ -391,7 +472,7 @@ fun ChatScreen(
             ) {
                 if (draft.isEmpty()) {
                     Text(
-                        text = if (canSend) "给 ${bot.name} 发消息..." else "离线只读",
+                        text = if (canSend) tr("给 ${bot.name} 发消息...") else tr("离线只读"),
                         fontSize = 14.sp,
                         color = palette.textTertiary
                     )
@@ -421,7 +502,7 @@ fun ChatScreen(
                         .background(palette.rose)
                         .clickable { onStop(bot) }
                 ) {
-                    Icon(Icons.Rounded.Stop, contentDescription = "停止", tint = Color.White, modifier = Modifier.size(15.dp))
+                    Icon(Icons.Rounded.Stop, contentDescription = tr("停止"), tint = Color.White, modifier = Modifier.size(15.dp))
                 }
             } else {
                 val ready = canSend && (draft.trim().isNotEmpty() || pendingAttachments.isNotEmpty())
@@ -442,7 +523,7 @@ fun ChatScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ArrowUpward,
-                        contentDescription = "发送",
+                        contentDescription = tr("发送"),
                         tint = if (ready) palette.onInk else palette.textTertiary,
                         modifier = Modifier.size(16.dp)
                     )
@@ -465,7 +546,7 @@ fun ChatScreen(
             ) {
                 Image(
                     bitmap = previewImage!!,
-                    contentDescription = "图片预览",
+                    contentDescription = tr("图片预览"),
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -481,7 +562,7 @@ fun ChatScreen(
                         .background(Color.White.copy(alpha = 0.16f))
                         .clickable { previewImage = null }
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = Color.White, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Close, contentDescription = tr("关闭"), tint = Color.White, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -526,7 +607,7 @@ fun ChatScreen(
                         .background(Color.White.copy(alpha = 0.16f))
                         .clickable { previewVideoFile = null }
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "关闭", tint = Color.White, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Close, contentDescription = tr("关闭"), tint = Color.White, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -587,7 +668,7 @@ private fun PendingAttachmentChip(
                 .background(Color.Black.copy(alpha = 0.65f))
                 .clickable(onClick = onRemove)
         ) {
-            Icon(Icons.Rounded.Close, contentDescription = "移除", tint = Color.White, modifier = Modifier.size(11.dp))
+            Icon(Icons.Rounded.Close, contentDescription = tr("移除"), tint = Color.White, modifier = Modifier.size(11.dp))
         }
     }
 }
@@ -641,7 +722,7 @@ private fun MessageBubbleRow(
                                 val syncing = !part.path.startsWith("data:")
                                 MediaCardPill(
                                     title = part.name ?: part.path.substringAfterLast('/'),
-                                    subtitle = if (syncing) "正在从工作区同步图片..." else "图片附件",
+                                    subtitle = if (syncing) tr("正在从工作区同步图片...") else tr("图片附件"),
                                     isSyncing = syncing,
                                     isVideo = false,
                                     onClick = null
@@ -652,7 +733,7 @@ private fun MessageBubbleRow(
                             val ready = part.path.startsWith("data:video/")
                             MediaCardPill(
                                 title = part.name ?: part.path.substringAfterLast('/'),
-                                subtitle = if (ready) "点击播放视频" else "正在同步视频...",
+                                subtitle = if (ready) tr("点击播放视频") else tr("正在同步视频..."),
                                 isSyncing = !ready,
                                 isVideo = true,
                                 onClick = if (ready) ({ onOpenVideo(part) }) else null
@@ -661,7 +742,7 @@ private fun MessageBubbleRow(
                         else -> {
                             MediaCardPill(
                                 title = part.name ?: part.path.substringAfterLast('/'),
-                                subtitle = part.mimeType ?: "文件附件",
+                                subtitle = part.mimeType ?: tr("文件附件"),
                                 isSyncing = false,
                                 isVideo = false,
                                 onClick = null
@@ -678,7 +759,7 @@ private fun MessageBubbleRow(
                     bottomStart = if (message.isUser) 18.dp else 6.dp,
                     bottomEnd = if (message.isUser) 6.dp else 18.dp
                 )
-                val formatted = remember(message.text) { renderInlineBold(message.text) }
+                val formatted = remember(message.text) { renderMarkdown(message.text) }
                 Text(
                     text = formatted,
                     fontSize = 13.8.sp,
@@ -697,9 +778,9 @@ private fun MessageBubbleRow(
             }
 
             if (!message.error.isNullOrEmpty()) {
-                Text(text = message.error, fontSize = 11.sp, color = palette.rose)
+                Text(text = tr(message.error!!), fontSize = 11.sp, color = palette.rose)
             } else if (message.isUser && message.delivery == "sending") {
-                Text("发送中", fontSize = 10.sp, fontFamily = ArkMonoFamily, color = palette.textTertiary)
+                Text(tr("发送中"), fontSize = 10.sp, fontFamily = ArkMonoFamily, color = palette.textTertiary)
             }
         }
     }
@@ -745,7 +826,7 @@ private fun MediaCardPill(
                     tint = palette.onInk,
                     modifier = Modifier.size(17.dp)
                 )
-                subtitle.contains("图片") -> Icon(
+                subtitle.contains(tr("图片")) -> Icon(
                     imageVector = Icons.Rounded.Image,
                     contentDescription = null,
                     tint = palette.textSecondary,
@@ -761,7 +842,7 @@ private fun MediaCardPill(
         }
         Column(modifier = Modifier.weight(1f, fill = false)) {
             Text(
-                text = title.ifBlank { "媒体附件" },
+                text = title.ifBlank { tr("媒体附件") },
                 fontSize = 12.sp,
                 fontFamily = ArkSansFamily,
                 fontWeight = FontWeight.Medium,
@@ -780,23 +861,72 @@ private fun MediaCardPill(
     }
 }
 
+private const val MAX_FILE_ATTACHMENT_BYTES = 8L * 1024L * 1024L
+
+/**
+ * Streams [uri] into memory with a hard [maxBytes] cap (aborting as soon as
+ * the cap is exceeded), instead of an unbounded `readBytes()` before the
+ * size check.
+ */
+private fun readUriCapped(
+    cr: ContentResolver,
+    uri: Uri,
+    maxBytes: Long,
+    unreadableMessage: String,
+    tooLargeMessage: String
+): ByteArray {
+    val stream = cr.openInputStream(uri)
+        ?: throw IllegalArgumentException(unreadableMessage)
+    return stream.use {
+        try {
+            readBytesCapped(it, maxBytes)
+        } catch (e: AttachmentTooLargeException) {
+            throw IllegalArgumentException(tooLargeMessage)
+        }
+    }
+}
+
+private fun encodeFileUri(context: Context, uri: Uri): Result<MobileOutboundAttachment> = runCatching {
+    val cr = context.contentResolver
+    // The picker allows */*, so validate the concrete type here: wildcards
+    // and malformed provider values are rejected, never forwarded as-is.
+    val mime = normalizeAttachmentMime(cr.getType(uri))
+        ?: throw IllegalArgumentException(tr("不支持的文件类型"))
+    val (rawName, rawSize) = queryDisplayMeta(cr, uri)
+    if (rawSize > MAX_FILE_ATTACHMENT_BYTES) throw IllegalArgumentException(tr("文件超过 8MB 限制"))
+    val bytes = readUriCapped(
+        cr, uri, MAX_FILE_ATTACHMENT_BYTES,
+        unreadableMessage = tr("无法读取文件"),
+        tooLargeMessage = tr("文件超过 8MB 限制")
+    )
+    if (bytes.isEmpty()) throw IllegalArgumentException(tr("文件为空，无法发送"))
+    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+    MobileOutboundAttachment(
+        name = sanitizeAttachmentName(rawName, "file_${System.currentTimeMillis()}"),
+        mimeType = mime,
+        dataUrl = "data:$mime;base64,$b64",
+        size = bytes.size.toLong()
+    )
+}
+
 private fun encodeVisualUri(context: Context, uri: Uri): Result<MobileOutboundAttachment> = runCatching {
     val cr = context.contentResolver
-    val mime = cr.getType(uri)?.lowercase()?.trim().orEmpty().ifBlank { "image/jpeg" }
+    val mime = normalizeAttachmentMime(cr.getType(uri)) ?: "image/jpeg"
     val (rawName, rawSize) = queryDisplayMeta(cr, uri)
 
     if (mime.startsWith("video/")) {
         if (rawSize > MAX_VIDEO_ATTACHMENT_BYTES) {
-            throw IllegalArgumentException("视频超过 8MB 限制，请裁剪后再发")
+            throw IllegalArgumentException(tr("视频超过 8MB 限制，请裁剪后再发"))
         }
-        val bytes = cr.openInputStream(uri)?.use { it.readBytes() }
-            ?: throw IllegalArgumentException("无法读取视频文件")
-        if (bytes.size > MAX_VIDEO_ATTACHMENT_BYTES) {
-            throw IllegalArgumentException("视频超过 8MB 限制，请裁剪后再发")
-        }
+        val bytes = readUriCapped(
+            cr, uri, MAX_VIDEO_ATTACHMENT_BYTES,
+            unreadableMessage = tr("无法读取视频文件"),
+            tooLargeMessage = tr("视频超过 8MB 限制，请裁剪后再发")
+        )
+        if (bytes.isEmpty()) throw IllegalArgumentException(tr("文件为空，无法发送"))
         val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
         val ext = mime.substringAfter('/').substringBefore(';').ifBlank { "mp4" }
-        val finalName = rawName ?: "video_${System.currentTimeMillis()}.$ext"
+        val finalName = sanitizeAttachmentName(rawName, "video_${System.currentTimeMillis()}.$ext")
         return@runCatching MobileOutboundAttachment(
             name = finalName,
             mimeType = mime,
@@ -805,10 +935,13 @@ private fun encodeVisualUri(context: Context, uri: Uri): Result<MobileOutboundAt
         )
     }
 
-    val rawBytes = cr.openInputStream(uri)?.use { it.readBytes() }
-        ?: throw IllegalArgumentException("无法读取图片文件")
+    val rawBytes = readUriCapped(
+        cr, uri, MAX_IMAGE_RAW_BYTES,
+        unreadableMessage = tr("无法读取图片文件"),
+        tooLargeMessage = tr("图片超过 32MB 限制")
+    )
     val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-        ?: throw IllegalArgumentException("不支持的图片格式")
+        ?: throw IllegalArgumentException(tr("不支持的图片格式"))
 
     val maxDim = max(decoded.width, decoded.height)
     val targetBitmap = if (maxDim > 1600) {
@@ -837,9 +970,9 @@ private fun encodeVisualUri(context: Context, uri: Uri): Result<MobileOutboundAt
 
     val encodedBytes = out.toByteArray()
     val b64 = Base64.encodeToString(encodedBytes, Base64.NO_WRAP)
-    val baseName = rawName?.substringBeforeLast('.')?.takeIf { it.isNotBlank() } ?: "photo_${System.currentTimeMillis()}"
+    val finalName = imageAttachmentName(rawName, outExt, "photo_${System.currentTimeMillis()}")
     MobileOutboundAttachment(
-        name = "$baseName.$outExt",
+        name = finalName,
         mimeType = outMime,
         dataUrl = "data:$outMime;base64,$b64",
         size = encodedBytes.size.toLong()
@@ -970,7 +1103,7 @@ private fun InlineApprovalCard(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(Icons.Rounded.Shield, contentDescription = null, tint = palette.amber, modifier = Modifier.size(14.dp))
             Text(
-                text = item.approval.title,
+                text = tr(item.approval.title),
                 fontSize = 12.5.sp,
                 fontFamily = ArkSansFamily,
                 fontWeight = FontWeight.SemiBold,
@@ -981,7 +1114,7 @@ private fun InlineApprovalCard(
         }
         if (!item.approval.detail.isNullOrBlank()) {
             Text(
-                text = item.approval.detail,
+                text = tr(item.approval.detail!!),
                 fontSize = 10.5.sp,
                 lineHeight = 15.sp,
                 fontFamily = ArkMonoFamily,
@@ -991,10 +1124,10 @@ private fun InlineApprovalCard(
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
-            ApprovalActionPill("允许", palette.ink, palette.onInk) { onDecide("allow_once") }
-            ApprovalActionPill("本次会话", palette.subtleFill, palette.textPrimary) { onDecide("allow_session") }
+            ApprovalActionPill(tr("允许"), palette.ink, palette.onInk) { onDecide("allow_once") }
+            ApprovalActionPill(tr("本次会话"), palette.subtleFill, palette.textPrimary) { onDecide("allow_session") }
             Spacer(Modifier.weight(1f))
-            ApprovalActionPill("拒绝", palette.rose.copy(alpha = 0.10f), palette.rose) { onDecide("deny") }
+            ApprovalActionPill(tr("拒绝"), palette.rose.copy(alpha = 0.10f), palette.rose) { onDecide("deny") }
         }
     }
 }

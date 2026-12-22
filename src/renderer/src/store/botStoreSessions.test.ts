@@ -7,6 +7,7 @@ import type { PlatformAdapter, PlatformId, SendReceipt } from '@adapters/types'
 import type { Bot, BotAccount, ChatMediaPart, ChatMessage } from '@/types'
 import { collectNeedsYou } from '@/workspace/canvasModel'
 import { collectLiveRuns } from '@/workspace/liveRunsModel'
+import { getEventBot } from '@/services/sessionEvents'
 import { disambiguateGrokBotName, grokNamesForOtherAccounts, materializeAccounts, newCueBotName, syncedCueBotName, uniqueGroupName } from './botNaming'
 import { groupChatSidebarBots, workspaceSidebarBots } from '@/lib/sidebarSections'
 import { usePrefsStore } from './prefsStore'
@@ -934,17 +935,257 @@ describe('session navigation', () => {
   })
 
   it.each([
-    () => Promise.reject(new Error('Muse request failed')),
+    () => Promise.reject(new Error("Error invoking remote method 'bothub:muse:sessions:start': Error: invalid session origin or lifecycle")),
     () => Promise.resolve({ sessionId: null }),
     () => Promise.resolve({ sessionId: '   ' })
-  ])('keeps the current Muse transcript on a rejected or invalid session creation', async (startSession) => {
+  ])('falls back to a fresh local Muse draft when session.start fails or returns no ID (#255)', async (startSession) => {
+    const account = connected('meta-muse')
     const previous = [chatMessage('kept')]
-    useBotStore.setState({ bots: [{ ...bot, platformId: 'meta-muse' }], messages: { [bot.id]: previous } })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse' }],
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: previous }
+    })
+    const sendMessage = vi.fn(async () => ({ messageId: 'mm_out', acceptedAt: 1, sessionId: 'allocated-by-stream' }))
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
     vi.stubGlobal('window', { electron: { muse: { startSession } } })
+
     await store().startNewMuseSession(bot.id)
-    expect(store().bots[0]?.activeSessionId).toBe('initial')
-    expect(store().messages[bot.id]).toBe(previous)
-    expect(store().chatActionErrors[bot.id]).toMatch(/Muse (request failed|returned no session ID)/)
+    expect(store().bots[0]?.activeSessionId).toBeUndefined()
+    expect(store().messages[bot.id]).toEqual([])
+    expect(store().chatActionErrors[bot.id]).toBeUndefined()
+
+    await store().sendMessage(bot.id, '几点了')
+    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ sessionId: undefined }))
+    expect(store().bots[0]?.activeSessionId).toBe('allocated-by-stream')
+  })
+
+  it('collapses a truncated local Muse reply into the fuller hydrated reply from the same turn (#255)', () => {
+    const now = Date.now()
+    const userLocal = chatMessage('msg_1', { text: '几点了', createdAt: now, delivery: 'sent' })
+    const partialLocal = chatMessage('muse_stream_local', { role: 'bot', text: '11', createdAt: now + 3000 })
+    const hydrated = museHistory([
+      { id: 'muse_user_u1', role: 'user', text: '几点了', createdAt: now },
+      { id: 'muse_native_a1', role: 'bot', text: '11点51，爸爸 🥰', createdAt: now + 1000 }
+    ], bot.id, bot.activeAccountId)
+    const merged = mergeHydratedMessages([userLocal, partialLocal], hydrated, [userLocal, partialLocal])
+    expect(merged.filter((m) => m.role === 'bot').map((m) => [m.id, m.text])).toEqual([
+      ['muse_native_a1', '11点51，爸爸 🥰']
+    ])
+  })
+
+  it('does not collapse a fallback Muse prefix bubble across different user turns (#255 review)', () => {
+    const now = Date.now()
+    const u1 = chatMessage('msg_1', { text: 'Thanks', createdAt: now, delivery: 'sent' })
+    const b1 = chatMessage('muse_stream_turn1', { role: 'bot', text: 'OK', createdAt: now + 1000 })
+    const u2 = chatMessage('msg_2', { text: 'Give me plan B', createdAt: now + 2000, delivery: 'sent' })
+    const hydrated = museHistory([
+      { id: 'muse_user_u1', role: 'user', text: 'Thanks', createdAt: now },
+      { id: 'muse_user_u2', role: 'user', text: 'Give me plan B', createdAt: now + 2000 },
+      { id: 'muse_native_a2', role: 'bot', text: 'OK, here is plan B', createdAt: now + 3000 }
+    ], bot.id, bot.activeAccountId)
+    const merged = mergeHydratedMessages([u1, b1, u2], hydrated, [u1, b1, u2])
+    expect(merged.filter((m) => m.role === 'bot').map((m) => [m.id, m.text])).toEqual([
+      ['muse_stream_turn1', 'OK'],
+      ['muse_native_a2', 'OK, here is plan B']
+    ])
+  })
+
+  it('prefers fuller hydrated Muse text over a truncated live bubble with the same ID (#255)', () => {
+    const now = Date.now()
+    const userLocal = chatMessage('msg_1', { text: '几点了', createdAt: now, delivery: 'sending' })
+    const truncatedLive = chatMessage('muse_native_a1', { role: 'bot', text: '11', createdAt: now + 2000 })
+    const hydrated = museHistory([
+      { id: 'muse_user_u1', role: 'user', text: '几点了', createdAt: now },
+      { id: 'muse_native_a1', role: 'bot', text: '11点51，爸爸 🥰', createdAt: now + 1000 }
+    ], bot.id, bot.activeAccountId)
+    const merged = mergeHydratedMessages([userLocal, truncatedLive], hydrated, [userLocal])
+    expect(merged.filter((m) => m.role === 'bot').map((m) => [m.id, m.text])).toEqual([
+      ['muse_native_a1', '11点51，爸爸 🥰']
+    ])
+  })
+
+  it('does not shrink a completed Muse reply when a stale partial prefix arrives (#255)', () => {
+    const previous = chatMessage('muse_native_a1', { role: 'bot', text: '11点51，爸爸 🥰', createdAt: 10 })
+    const merged = mergeIncomingReply(previous, {
+      id: 'muse_native_a1', conversationId: bot.id, accountId: bot.activeAccountId, text: '11', createdAt: 20
+    }, bot, false)
+    expect(merged.text).toBe('11点51，爸爸 🥰')
+  })
+
+  it('binds an ACK-allocated Muse sessionId immediately even if the turn later fails or is stopped (#255 review)', async () => {
+    const account = connected('meta-muse')
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: undefined }],
+      accounts: { [account.id]: account }
+    })
+    const sendMessage = vi.fn(async (msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      msg.onAccepted?.('allocated-at-ack')
+      throw new Error('gateway dropped mid-reply')
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    await store().sendMessage(bot.id, '几点了')
+    expect(store().bots[0]?.activeSessionId).toBe('allocated-at-ack')
+  })
+
+  it('binds a rotated Muse sessionId on acceptance before stream deltas arrive (#255 review)', async () => {
+    const account = connected('meta-muse')
+    const pending = deferred<SendReceipt>()
+    let sessionAtDelta: string | undefined
+    const sendMessage = vi.fn((msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      msg.onAccepted?.('fresh_sess')
+      sessionAtDelta = store().bots[0]?.activeSessionId
+      store().receiveMessage({
+        id: 'muse_native_a1', conversationId: bot.id, accountId: account.id,
+        sessionId: 'fresh_sess', text: '11点51，爸爸 🥰', createdAt: Date.now()
+      })
+      return pending.promise
+    })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: 'stale_sess' }],
+      accounts: { [account.id]: account }
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    const sending = store().sendMessage(bot.id, '几点了')
+    await vi.waitFor(() => expect(sessionAtDelta).toBeDefined())
+    expect(sessionAtDelta).toBe('fresh_sess')
+    pending.resolve({ messageId: 'mm_out', acceptedAt: 1, sessionId: 'fresh_sess' })
+    await sending
+    expect(store().bots[0]?.activeSessionId).toBe('fresh_sess')
+    expect(store().messages[bot.id]?.some((m) => m.id === 'muse_native_a1' && m.text === '11点51，爸爸 🥰')).toBe(true)
+  })
+
+  it.each([undefined, 'stale_sess'])(
+    'binds only the newest send session on rapid double-send ACKs (initial: %s) (#255 review)',
+    async (initialSessionId) => {
+      const account = connected('meta-muse')
+      const calls: Array<{ msg: Parameters<PlatformAdapter['sendMessage']>[0]; done: ReturnType<typeof deferred<SendReceipt>> }> = []
+      const sendMessage = vi.fn((msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+        const done = deferred<SendReceipt>()
+        calls.push({ msg, done })
+        return done.promise
+      })
+      useBotStore.setState({
+        bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: initialSessionId }],
+        accounts: { [account.id]: account }
+      })
+      vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+      const first = store().sendMessage(bot.id, 'first')
+      const second = store().sendMessage(bot.id, 'second')
+      await vi.waitFor(() => expect(calls).toHaveLength(2))
+
+      calls[0]!.msg.onAccepted?.('sess_1')
+      expect(store().bots[0]?.activeSessionId).toBe(initialSessionId)
+
+      calls[1]!.msg.onAccepted?.('sess_2')
+      expect(store().bots[0]?.activeSessionId).toBe('sess_2')
+      expect(getEventBot(store().bots, account.id, bot.id, 'sess_1')).toBeUndefined()
+      store().receiveMessage({
+        id: 'muse_native_a2', conversationId: bot.id, accountId: account.id,
+        sessionId: 'sess_2', text: 'Second reply', createdAt: Date.now()
+      })
+      calls[0]!.done.reject(new Error('Muse turn superseded'))
+      calls[1]!.done.resolve({ messageId: 'mm_2', acceptedAt: 2, sessionId: 'sess_2' })
+      await Promise.all([first, second])
+      expect(store().bots[0]?.activeSessionId).toBe('sess_2')
+      expect(store().messages[bot.id]?.some((m) => m.id === 'muse_native_a2')).toBe(true)
+    }
+  )
+
+  it('ignores an older send ACK arriving after the newer send ACK (#255 review)', async () => {
+    const account = connected('meta-muse')
+    const calls: Array<{ msg: Parameters<PlatformAdapter['sendMessage']>[0]; done: ReturnType<typeof deferred<SendReceipt>> }> = []
+    const sendMessage = vi.fn((msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      const done = deferred<SendReceipt>()
+      calls.push({ msg, done })
+      return done.promise
+    })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: undefined }],
+      accounts: { [account.id]: account }
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    const first = store().sendMessage(bot.id, 'first')
+    const second = store().sendMessage(bot.id, 'second')
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+
+    calls[1]!.msg.onAccepted?.('sess_2')
+    expect(store().bots[0]?.activeSessionId).toBe('sess_2')
+    calls[0]!.msg.onAccepted?.('sess_1')
+    expect(store().bots[0]?.activeSessionId).toBe('sess_2')
+    expect(getEventBot(store().bots, account.id, bot.id, 'sess_1')).toBeUndefined()
+
+    calls[0]!.done.reject(new Error('Muse turn superseded'))
+    calls[1]!.done.resolve({ messageId: 'mm_2', acceptedAt: 2, sessionId: 'sess_2' })
+    await Promise.all([first, second])
+    expect(store().bots[0]?.activeSessionId).toBe('sess_2')
+  })
+
+  it('rejects a stopped draft send late ACK and binds the immediate resend session (#255 review)', async () => {
+    const account = connected('meta-muse')
+    const calls: Array<{ msg: Parameters<PlatformAdapter['sendMessage']>[0]; done: ReturnType<typeof deferred<SendReceipt>> }> = []
+    const sendMessage = vi.fn((msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      const done = deferred<SendReceipt>()
+      calls.push({ msg, done })
+      return done.promise
+    })
+    useBotStore.setState({
+      bots: [{ ...bot, platformId: 'meta-muse', activeSessionId: undefined }],
+      accounts: { [account.id]: account }
+    })
+    vi.stubGlobal('window', { electron: { muse: { cancelChat: vi.fn().mockResolvedValue({ ok: true }) } } })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    const first = store().sendMessage(bot.id, 'first')
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    await store().cancelGeneration(bot.id)
+    const second = store().sendMessage(bot.id, 'resend')
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+
+    calls[0]!.msg.onAccepted?.('sess_stopped')
+    expect(store().bots[0]?.activeSessionId).toBeUndefined()
+
+    calls[1]!.msg.onAccepted?.('sess_resend')
+    expect(store().bots[0]?.activeSessionId).toBe('sess_resend')
+    calls[0]!.done.reject(new Error('Muse turn superseded'))
+    calls[1]!.done.resolve({ messageId: 'mm_2', acceptedAt: 2, sessionId: 'sess_resend' })
+    await Promise.all([first, second])
+    expect(store().bots[0]?.activeSessionId).toBe('sess_resend')
+  })
+
+  it('lets parallel sends to two different bots bind their sessions independently (#255 review)', async () => {
+    const accountA = connected('meta-muse', 'acc_a')
+    const accountB = connected('meta-muse', 'acc_b')
+    const botA: Bot = { ...bot, id: 'bot_a', platformId: 'meta-muse', accountIds: ['acc_a'], activeAccountId: 'acc_a', activeSessionId: undefined }
+    const botB: Bot = { ...bot, id: 'bot_b', platformId: 'meta-muse', accountIds: ['acc_b'], activeAccountId: 'acc_b', activeSessionId: undefined }
+    const calls = new Map<string, { msg: Parameters<PlatformAdapter['sendMessage']>[0]; done: ReturnType<typeof deferred<SendReceipt>> }>()
+    const sendMessage = vi.fn((msg: Parameters<PlatformAdapter['sendMessage']>[0]) => {
+      const done = deferred<SendReceipt>()
+      calls.set(msg.conversationId, { msg, done })
+      return done.promise
+    })
+    useBotStore.setState({
+      bots: [botA, botB],
+      accounts: { acc_a: accountA, acc_b: accountB }
+    })
+    vi.spyOn(adapterRegistry, 'get').mockReturnValue({ sendMessage } as unknown as PlatformAdapter)
+
+    const sendA = store().sendMessage('bot_a', 'hello A')
+    const sendB = store().sendMessage('bot_b', 'hello B')
+    await vi.waitFor(() => expect(calls.size).toBe(2))
+
+    calls.get('bot_a')!.msg.onAccepted?.('sess_a')
+    calls.get('bot_b')!.msg.onAccepted?.('sess_b')
+    expect(store().bots.find((b) => b.id === 'bot_a')?.activeSessionId).toBe('sess_a')
+    expect(store().bots.find((b) => b.id === 'bot_b')?.activeSessionId).toBe('sess_b')
+
+    calls.get('bot_a')!.done.resolve({ messageId: 'mm_a', acceptedAt: 1, sessionId: 'sess_a' })
+    calls.get('bot_b')!.done.resolve({ messageId: 'mm_b', acceptedAt: 1, sessionId: 'sess_b' })
+    await Promise.all([sendA, sendB])
   })
 
   it('clears a pending quote, active typing and busy activity when switching sessions within one bot', async () => {

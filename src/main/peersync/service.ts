@@ -8,10 +8,14 @@ import { createServer, type IncomingMessage, type Server as HttpServer } from 'n
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import type { CipherState, CipherStateOptions } from '../crypto/noise/index'
-import type { PeerInbound, PeerSyncStateView } from '@shared/peerSync'
+import type { PeerBotApprovalView, PeerInbound, PeerSyncStateView } from '@shared/peerSync'
 import { resolveDialTarget } from './dial'
 import { MOBILE_SYNC_PORT, assertDialableAddress } from './endpoints'
-import { decodeFrame, decodeHeader, encodeFrame, encodeUtf8, hasLoneSurrogate, type PeerFrame } from './envelope'
+import { acceptRemoteTrigger, runIsolatedDispatch } from './bot-runner'
+import { BotCertStore } from './bot-cert-store'
+import { BotGuardrails } from './bot-guardrails'
+import { decodeFrame, decodeHeader, encodeFrame, encodeUtf8, hasLoneSurrogate, isBotFrame, type PeerFrame } from './envelope'
+import { OutboundApprovalGate, releaseApprovedReply, type ApprovalBinding } from './outbound-approval'
 import { PeerSyncError, isPeerSyncError } from './errors'
 import { PeerFiles } from './files'
 import { HandshakeAdmission, InviteStrikes } from './strike'
@@ -70,6 +74,10 @@ export interface PeerSyncServiceOptions {
   transportNonce?: CipherStateOptions
   onState?: (state: PeerSyncStateView) => void
   onInbound?: (message: PeerInbound) => void
+  /** Local Decision Inbox card. Must not throw into the dispatch path. */
+  onBotApproval?: (approval: PeerBotApprovalView) => void
+  /** Test hook. Production uses one stateless Gemini call. */
+  completeIsolated?: (accountId: string, prompt: string) => Promise<string>
   /** Test hook. Production reads `socket.bufferedAmount`. */
   bufferedAmount?: () => number
   /** TCP and WebSocket handshake limit. Aborted by `stop()`. */
@@ -114,6 +122,9 @@ export class PeerSyncService {
   /** Room message acks held until the room transcript flush. */
   private readonly pendingRoomAcks: Array<{ peerId: string; id: string }> = []
   private readonly rooms: RoomHub
+  private readonly certs: BotCertStore
+  private readonly guardrails: BotGuardrails
+  private readonly approvals: OutboundApprovalGate
   /** Serializes start and stop so an older stop cannot clear a newer listener. */
   private gate: Promise<unknown> = Promise.resolve()
   private generation = 0
@@ -141,6 +152,9 @@ export class PeerSyncService {
       flushDelayMs: options.flushDelayMs
     })
     this.admission = new HandshakeAdmission(this.now, IP_ATTEMPT_LIMIT, IP_ATTEMPT_WINDOW_MS, MAX_CONCURRENT_HANDSHAKES)
+    this.certs = new BotCertStore(options.directory, { now: this.now, flushDelayMs: options.flushDelayMs })
+    this.guardrails = new BotGuardrails(options.directory, { now: this.now, flushDelayMs: options.flushDelayMs })
+    this.approvals = new OutboundApprovalGate(this.now)
     this.rooms = new RoomHub(options.directory, {
       selfId: options.identity.peerId,
       signPub: bytesToBase64Url(options.identity.signingPublicKey()),
@@ -154,6 +168,10 @@ export class PeerSyncService {
       isRevoked: (peerId) => this.store.getPeer(peerId)?.status === 'revoked',
       isDeliverable: (peerId) => this.dmOpen(peerId),
       supportsRooms: (peerId) => this.files.caps(peerId)?.includes('room.v1') === true,
+      supportsBots: (peerId) => this.files.caps(peerId)?.includes('bot.v1') === true,
+      lookupCert: (certId) => this.certs.getPublic(certId),
+      listCerts: () => this.certs.listPublic(),
+      saveCert: (cert, sig, ownerSignPub, keep) => this.certs.saveRemote(cert, sig, ownerSignPub, keep),
       label: (peerId) => {
         const label = this.store.getPeer(peerId)?.label
         return label ? label : null
@@ -212,7 +230,23 @@ export class PeerSyncService {
       peers,
       transcripts,
       rooms: rooms.rooms,
-      roomTranscripts: rooms.transcripts
+      roomTranscripts: rooms.transcripts,
+      localBots: this.certs.listLocal().map((bot) => ({
+        certId: bot.cert.certId,
+        roomId: bot.cert.roomId,
+        botRef: bot.botRef,
+        displayName: bot.cert.displayName
+      })),
+      pendingBots: this.certs.listPublic().filter((bot) => {
+        const room = rooms.rooms.find((item) => item.roomId === bot.cert.roomId)
+        return Boolean(room && this.rooms.certAdmissible(bot.cert) && !room.bots.some((listed) => listed.certId === bot.cert.certId))
+      }).map((bot) => ({
+        certId: bot.cert.certId,
+        roomId: bot.cert.roomId,
+        ownerPeerId: bot.cert.ownerPeerId,
+        displayName: bot.cert.displayName
+      })),
+      botApprovals: this.approvals.list()
     }
   }
 
@@ -297,6 +331,8 @@ export class PeerSyncService {
     try {
       // Links are still open, so a clean shutdown can ack what this flush just made durable.
       this.rooms.flush()
+      this.guardrails.flush()
+      this.certs.flush()
       this.files.flush()
     } finally {
       for (const link of this.links.values()) this.closeLink(link)
@@ -432,6 +468,132 @@ export class PeerSyncService {
     const id = this.rooms.send(roomId, body)
     this.publish()
     return { id }
+  }
+
+  attachBot(roomId: string, displayName: string, accountId: string): { certId: string; botRef: string; admitted: boolean } {
+    const view = this.rooms.snapshot().rooms.find((room) => room.roomId === roomId)
+    if (!view || view.left || view.conflict) throw new PeerSyncError('room-forbidden', 'That room cannot take a bot')
+    this.rooms.assertBotSlot(roomId, this.options.identity.peerId)
+    const issued = this.certs.issue({
+      roomId,
+      ownerPeerId: this.options.identity.peerId,
+      ownerKey: this.options.identity.signingKeyObject(),
+      displayName,
+      accountId,
+      now: this.now()
+    })
+    this.rooms.publishCert(issued.cert, issued.sig)
+    let admitted = false
+    if (view.role === 'admin') {
+      this.rooms.admitBot(roomId, issued.botRef, issued.cert.certId)
+      admitted = true
+    }
+    this.publish()
+    return { certId: issued.cert.certId, botRef: issued.botRef, admitted }
+  }
+
+  admitBot(roomId: string, certId: string): PeerSyncStateView {
+    const local = this.certs.getLocal(certId)
+    const botRef = local?.botRef ?? randomBytes(16).toString('base64url')
+    this.rooms.admitBot(roomId, botRef, certId)
+    return this.publish()
+  }
+
+  /**
+   * Local owner only. A remote mention does not reach this method.
+   * The model call is one isolated Gemini turn. The reply waits for approval.
+   */
+  async dispatchBot(roomId: string, certId: string): Promise<{ approvalId: string }> {
+    if (acceptRemoteTrigger('') !== false) throw new PeerSyncError('room-forbidden', 'Remote text cannot start a bot run')
+    const local = this.certs.getLocal(certId)
+    if (!local || local.cert.roomId !== roomId || local.cert.ownerPeerId !== this.options.identity.peerId) {
+      throw new PeerSyncError('room-forbidden', 'That bot is not on this desktop')
+    }
+    const view = this.rooms.snapshot().rooms.find((room) => room.roomId === roomId)
+    if (!view || view.left || view.conflict) throw new PeerSyncError('room-forbidden', 'That room cannot dispatch')
+    if (!view.bots.some((bot) => bot.certId === certId)) throw new PeerSyncError('room-forbidden', 'Bot is not on the roster')
+    const started = this.rooms.botDispatchState(roomId, certId)
+    this.guardrails.assert(roomId, certId, started.hop, 0)
+    const text = await runIsolatedDispatch({
+      roomId,
+      messages: this.rooms.promptMessages(roomId),
+      model: { complete: (prompt) => this.completeIsolated(local.accountId, prompt) }
+    })
+    const ready = this.rooms.botDispatchState(roomId, certId)
+    const bytes = Buffer.byteLength(text, 'utf8')
+    this.guardrails.assert(roomId, certId, ready.hop, bytes)
+    const approval = this.approvals.create({
+      roomId,
+      rosterEpoch: ready.epoch,
+      certId,
+      displayName: local.cert.displayName,
+      body: text,
+      hop: ready.hop
+    })
+    try {
+      this.options.onBotApproval?.(approval)
+    } catch {
+      /* A notification failure must not drop the local approval. */
+    }
+    this.publish()
+    return { approvalId: approval.approvalId }
+  }
+
+  approveBot(binding: ApprovalBinding): { id: string } {
+    // Several replies may be waiting, and people may have spoken since. Count
+    // hops now, and refuse before the single-use approval is spent.
+    const hop = this.rooms.nextBotHop(binding.roomId)
+    this.guardrails.assert(binding.roomId, binding.certId, hop, Buffer.byteLength(binding.body, 'utf8'))
+    const id = releaseApprovedReply(
+      this.approvals,
+      binding,
+      (approved) => {
+        try {
+          this.guardrails.assert(approved.roomId, approved.certId, hop, Buffer.byteLength(approved.body, 'utf8'))
+          return true
+        } catch {
+          return false
+        }
+      },
+      (approved) => {
+        const local = this.certs.getLocal(approved.certId)
+        const botKey = this.certs.signingKey(approved.certId)
+        if (!local || !botKey) throw new PeerSyncError('room-forbidden', 'Bot certificate is unknown')
+        return this.rooms.publishBotReply({
+          roomId: approved.roomId,
+          body: approved.body,
+          hop,
+          cert: local.cert,
+          certSig: local.sig,
+          botKey,
+          approvalEpoch: approved.rosterEpoch
+        })
+      }
+    )
+    if (id === null) throw new PeerSyncError('room-forbidden', 'Bot reply was not approved')
+    this.guardrails.commit(binding.roomId, binding.certId, Buffer.byteLength(binding.body, 'utf8'))
+    this.publish()
+    return { id }
+  }
+
+  denyBot(approvalId: string): PeerSyncStateView {
+    this.approvals.deny(approvalId)
+    return this.publish()
+  }
+
+  recallBot(roomId: string, certId: string): PeerSyncStateView {
+    this.rooms.recallBot(roomId, certId)
+    return this.publish()
+  }
+
+  revokeBotCert(roomId: string, certId: string): PeerSyncStateView {
+    this.rooms.revokeBotCert(roomId, certId)
+    return this.publish()
+  }
+
+  private completeIsolated(accountId: string, prompt: string): Promise<string> {
+    if (this.options.completeIsolated) return this.options.completeIsolated(accountId, prompt)
+    return import('../gemini/geminiClient').then((mod) => mod.isolatedGeminiComplete(accountId, prompt))
   }
 
   send(peerId: string, body: string): { id: string } {
@@ -860,7 +1022,7 @@ export class PeerSyncService {
       return
     }
     if (frame.type === 'error') return
-    if (frame.type === 'room.msg' || frame.type === 'room.roster' || frame.type === 'room.leave') {
+    if (frame.type === 'room.msg' || frame.type === 'room.roster' || frame.type === 'room.leave' || frame.type === 'bot.cert') {
       if (!this.dmOpen(link.peerId)) {
         this.sendAck(link, frame.id)
         return
@@ -968,6 +1130,15 @@ export class PeerSyncService {
         this.pump(peerId)
         return
       }
+      const bots = caps.includes('bot.v1')
+      // A room.v1 peer cannot parse a roster with revocations and never acks it.
+      // Dropping it leaves `rosterAck` alone, so a resync sends it after an upgrade.
+      const unreadable = !bots && (isBotFrame(roomFrame) || (roomFrame.type === 'room.roster' && roomFrame.revokedCertIds !== undefined))
+      if (unreadable || !this.rooms.botFrameLive(roomFrame)) {
+        this.files.acknowledge(peerId, next.id)
+        this.pump(peerId)
+        return
+      }
       this.writeFrame(link, roomFrame)
       this.files.markInflight(peerId, next.id)
       this.scheduleRetry(peerId, next.id)
@@ -982,8 +1153,8 @@ export class PeerSyncService {
   private scheduleRetry(peerId: string, id: string): void {
     const timer = setTimeout(() => {
       this.timers.delete(timer)
-      if (!this.files.listOutbox().some((item) => item.id === id)) return
-      this.files.clearInflight(peerId)
+      if (!this.files.listOutbox().some((item) => item.peerId === peerId && item.id === id)) return
+      this.files.deferInflight(peerId, id)
       this.pump(peerId)
     }, 200)
     this.timers.add(timer)

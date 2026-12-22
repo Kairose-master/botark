@@ -608,6 +608,10 @@ function network(names: string[]): Net {
       isRevoked: () => false,
       isDeliverable: (peerId) => links.get(name)!.has(peerId) === true && !blocked.has(gate(name, peerId)),
       supportsRooms: (peerId) => links.get(name)!.has(peerId) === true,
+      supportsBots: (peerId) => links.get(name)!.has(peerId) === true,
+      lookupCert: () => null,
+      listCerts: () => [],
+      saveCert: () => undefined,
       label: () => null,
       enqueue: (peerId, frame) => {
         if (failing.has(peerId)) throw new Error('outbox-full')

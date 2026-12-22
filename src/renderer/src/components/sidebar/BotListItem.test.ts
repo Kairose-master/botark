@@ -500,6 +500,21 @@ describe('sidebar overlay lock and inline rename', () => {
     }
   )
 
+  it('flexes to fill the remaining sidebar height instead of claiming h-full over sibling sections', async () => {
+    await act(async () => {
+      root.render(createElement(BotList))
+    })
+    expect(container.childNodes[0]!.attributes.class).toContain('flex-1')
+    expect(container.childNodes[0]!.attributes.class).not.toContain('h-full')
+
+    useBotStore.setState({ sidebarCollapsed: true })
+    await act(async () => {
+      root.render(createElement(BotList))
+    })
+    expect(container.childNodes[0]!.attributes.class).toContain('flex-1')
+    expect(container.childNodes[0]!.attributes.class).not.toContain('h-full')
+  })
+
   it('filters platform group chats out of workspace sections', async () => {
     const workspaceBot = makeBot()
     const groupBot: Bot = {

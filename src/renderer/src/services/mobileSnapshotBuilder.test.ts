@@ -149,10 +149,12 @@ function buildReferenceSnapshot(approvals: Record<string, HermesApprovalView[]>)
           decisions: room.memory.decisions.map((d) => `[${d.author}] ${d.text}`),
           artifacts: room.memory.artifacts.map((a) => a.ref),
           digest: room.memory.digest.map((d) => `#${d.index} ${d.author}: ${d.text}`),
+          ...(room.memory.archive?.length ? { archivedDecisions: room.memory.archive.map((d) => `[${d.author}] ${d.text}`) } : {}),
           ...(room.memory.notes ? { notes: room.memory.notes } : {}),
           updatedAtMs: room.memory.updatedAt
         }
       } : {}),
+      ...(room.promptBudget ? { promptBudget: { ...room.promptBudget, preset: room.promptBudget.preset ?? 'default' } } : {}),
       updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
     }
   })

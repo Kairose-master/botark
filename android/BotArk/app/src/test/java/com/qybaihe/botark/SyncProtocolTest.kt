@@ -159,7 +159,7 @@ class SyncProtocolTest {
                 "taskCounts": {"open": 1, "working": 1, "done": 1, "failed": 0, "total": 2},
                 "members": [
                   {"botId": "bot_grok", "name": "Grok 研究员", "platformId": "grok", "role": "coordinator", "state": "working"},
-                  {"botId": "bot_gem", "name": "Gemini 审阅", "platformId": "gemini", "role": "member", "state": "done"}
+                  {"botId": "bot_future", "name": "Future 成员", "platformId": "future-platform", "role": "member", "state": "done"}
                 ],
                 "messages": [{"id": "m1", "author": "User", "text": "@Grok 研究员 请审阅"}]
               }]
@@ -170,8 +170,41 @@ class SyncProtocolTest {
         assertEquals("发布评审", room.title)
         assertEquals(PlatformId.GROK, room.members[0].platform)
         assertNull(room.members[1].platform)
-        assertEquals("gemini", room.members[1].platformId)
+        assertEquals("future-platform", room.members[1].platformId)
         assertEquals(1, room.taskCounts.working)
+    }
+
+    @Test
+    fun decodesDesktopAndStandalonePlatformWireIds() {
+        val json = Json { ignoreUnknownKeys = true }
+        val snapshot = json.decodeFromString<WorkspaceSnapshot>(
+            """
+            {
+              "version": 1,
+              "bots": [
+                {"id": "b_ds", "platformId": "ds-bot", "name": "DSH", "activeAccountId": "a_ds"},
+                {"id": "b_today", "platformId": "today", "name": "Today", "activeAccountId": "a_today"},
+                {"id": "b_gem", "platformId": "gemini", "name": "Gemini", "activeAccountId": "a_gem"},
+                {"id": "b_gemw", "platformId": "gemini-web", "name": "Gemini Web", "activeAccountId": "a_gemw"}
+              ],
+              "accounts": {},
+              "messages": {},
+              "approvals": {}
+            }
+            """.trimIndent()
+        )
+        assertEquals(
+            listOf(PlatformId.DS_BOT, PlatformId.TODAY, PlatformId.GEMINI, PlatformId.GEMINI_WEB),
+            snapshot.bots.map { it.platformId }
+        )
+        assertEquals("", PlatformId.DS_BOT.defaultHomeUrl)
+        assertEquals("https://today.ai", PlatformId.TODAY.defaultHomeUrl)
+        assertEquals("https://gemini.google.com", PlatformId.GEMINI_WEB.defaultHomeUrl)
+        // These wire IDs come from desktop snapshots or standalone web login, not the add-bot picker.
+        assertEquals(
+            listOf(PlatformId.ANTIGRAVITY, PlatformId.META_MUSE, PlatformId.GROK, PlatformId.DOT, PlatformId.HARK, PlatformId.CUE, PlatformId.HERMES),
+            PlatformId.pickerOrder
+        )
     }
 
     @Test
@@ -272,15 +305,22 @@ class SyncProtocolTest {
 
     @Test
     fun roomEligibilityAndValidationFollowDesktopRules() {
+        // Mirrors desktop supportsCollabRooms: Orca and Today are 1-1 only.
         PlatformId.entries.forEach { platform ->
-            assertEquals(platform != PlatformId.ORCA, platform.supportsCollabRooms)
+            assertEquals(
+                platform != PlatformId.ORCA && platform != PlatformId.TODAY,
+                platform.supportsCollabRooms
+            )
         }
+        // Matches desktop MOBILE_ROOM_MAX_MEMBERS.
+        assertEquals(6, CreateRoomRequest.MAX_MEMBERS)
 
         val snapshot = WorkspaceSnapshot(
             bots = listOf(
                 SyncedBot("bot_grok", PlatformId.GROK, "Grok", activeAccountId = "acc_grok"),
                 SyncedBot("bot_muse", PlatformId.META_MUSE, "Muse", activeAccountId = "acc_muse"),
                 SyncedBot("bot_orca", PlatformId.ORCA, "Orcy", activeAccountId = "acc_orca"),
+                SyncedBot("bot_today", PlatformId.TODAY, "Today", activeAccountId = "acc_today"),
                 SyncedBot("bot_hark", PlatformId.HARK, "Hark Offline", activeAccountId = "acc_hark"),
                 SyncedBot("bot_and_local", PlatformId.GROK, "Local Web", activeAccountId = "acc_grok", standaloneUrl = "https://grok.com")
             ),
@@ -288,6 +328,7 @@ class SyncProtocolTest {
                 "acc_grok" to SyncedAccount("acc_grok", PlatformId.GROK, status = ConnectionStatus.ONLINE),
                 "acc_muse" to SyncedAccount("acc_muse", PlatformId.META_MUSE, status = ConnectionStatus.BUSY),
                 "acc_orca" to SyncedAccount("acc_orca", PlatformId.ORCA, status = ConnectionStatus.ONLINE),
+                "acc_today" to SyncedAccount("acc_today", PlatformId.TODAY, status = ConnectionStatus.ONLINE),
                 "acc_hark" to SyncedAccount("acc_hark", PlatformId.HARK, status = ConnectionStatus.OFFLINE)
             )
         )
@@ -312,6 +353,7 @@ class SyncProtocolTest {
 
         assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1"), 8))
         assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1", "b2", "b3", "b4", "b5", "b6", "b7"), 8))
+        assertNull(BotArkUiState.validateRoomCreation("", "", listOf("b1", "b2", "b3", "b4", "b5", "b6"), 8))
         assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1", "b1"), 8))
         assertNotNull(BotArkUiState.validateRoomCreation("a".repeat(121), "", listOf("b1", "b2"), 8))
         assertNotNull(BotArkUiState.validateRoomCreation("", "g".repeat(8001), listOf("b1", "b2"), 8))

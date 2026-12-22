@@ -126,8 +126,8 @@ function maintainMemory(room: CollabRoom): { room: CollabRoom; elapsedMs: number
   return { room: current, elapsedMs: performance.now() - start }
 }
 
-it('bench: measures turnPrompt size, token estimate, and build latency across 20/50/100/200-turn rooms', () => {
-  const sizes = [20, 50, 100, 200]
+it('bench: measures turnPrompt size, token estimate, and build latency across 20/50/100/200/1000-turn rooms', () => {
+  const sizes = [20, 50, 100, 200, 1_000]
   const workloads = [
     { name: 'standard', heavy: false },
     { name: 'heavy', heavy: true }
@@ -164,6 +164,36 @@ it('bench: measures turnPrompt size, token estimate, and build latency across 20
     for (let i = 0; i < iterations; i++) deltaPrompt = roomModel.turnPrompt(room, sessionMember, trigger)
     const deltaMs = (performance.now() - deltaPromptStart) / iterations
 
+    const compactRoom: CollabRoom = { ...room, promptBudget: { preset: 'compact' } }
+    const largeRoom: CollabRoom = { ...room, promptBudget: { preset: 'large' } }
+    const compactStart = performance.now()
+    let compactPrompt = ''
+    for (let i = 0; i < iterations; i++) compactPrompt = roomModel.turnPrompt(compactRoom, freshMember, trigger)
+    const compactMs = (performance.now() - compactStart) / iterations
+
+    const largeStart = performance.now()
+    let largePrompt = ''
+    for (let i = 0; i < iterations; i++) largePrompt = roomModel.turnPrompt(largeRoom, freshMember, trigger)
+    const largeMs = (performance.now() - largeStart) / iterations
+
+    // Steady-state single-turn incremental memory maintenance on a full-length room.
+    let steadyRoom: CollabRoom = room
+    const extraTurn: RoomMessage = {
+      id: `m_${turns}_steady`,
+      author: 'Muse',
+      authorBotId: 'bot_muse',
+      text: `[DECISION] Steady-state turn ${turns} keeps memory incremental.\nSee \`src/rooms/steady-${turns}.ts\`.`
+    }
+    const steadyStart = performance.now()
+    for (let i = 0; i < 50; i++) {
+      const withNew: CollabRoom = {
+        ...room,
+        messages: [...room.messages, { ...extraTurn, id: `m_${turns}_steady_${i}`, text: `${extraTurn.text} #${i}` }]
+      }
+      steadyRoom = advanceMemory ? advanceMemory(withNew) : withNew
+    }
+    const steadyTurnMs = (performance.now() - steadyStart) / 50
+
     // Cumulative prompt bytes pushed into one upstream bot session across `turns` messages
     // when that bot speaks every 4th message (provider-side history grows with each push).
     let cumulativeSessionPromptChars = 0
@@ -180,12 +210,22 @@ it('bench: measures turnPrompt size, token estimate, and build latency across 20
     }
 
     if (!freshPrompt || !deltaPrompt) errors++
+    if (compactPrompt.length > 6_000) errors++
+    if (largePrompt.length > 48_000) errors++
+    const defaultMemoryChars = freshPrompt.split('Room memory (earlier context):\n\n')[1]?.split('\n\n[')[0]?.length ?? 0
+    const largeMemoryChars = largePrompt.split('Room memory (earlier context):\n\n')[1]?.split('\n\n[')[0]?.length ?? 0
+    if (defaultMemoryChars > 2_200) errors++
+    if (largeMemoryChars > 8_000) errors++
+    if (largePrompt.length <= freshPrompt.length) errors++
+    // Beyond one Large recent window (16 msgs), Large injects substantially more folded memory.
+    if (turns >= 50 && largeMemoryChars <= defaultMemoryChars) errors++
     if (advanceMemory) {
       // Verify early constraints, decisions, and artifact paths survive beyond the raw window.
       if (!freshPrompt.includes('Keep all 6 locales translated')) errors++
       if (!freshPrompt.includes('Never emit raw data: URIs into mobile room snapshots')) errors++
       if (!freshPrompt.includes('src/renderer/src/rooms/model.ts')) errors++
       if (freshPrompt.length > 12_000) errors++
+      if (!steadyRoom.memory?.decisions.some((d) => d.text.includes('Steady-state'))) errors++
     }
     const memoryJsonChars = room.memory ? JSON.stringify(room.memory).length : 0
     const tag = `${workload}_${turns}t`
@@ -212,6 +252,12 @@ it('bench: measures turnPrompt size, token estimate, and build latency across 20
     })
     record(`room_memory_${tag}_maintain_ms`, memoryBuildMs, turns, errors, { workload, turns, memoryJsonChars })
     record(`room_memory_${tag}_json_chars`, memoryJsonChars, turns, errors, { workload, turns })
+    record(`room_memory_${tag}_steady_turn_ms`, steadyTurnMs, 50, errors, { workload, turns })
+    record(`room_turnPrompt_${tag}_compact_chars`, compactPrompt.length, turns, errors, { workload, turns })
+    record(`room_turnPrompt_${tag}_compact_build_ms`, compactMs, iterations, errors, { workload, turns })
+    record(`room_turnPrompt_${tag}_large_chars`, largePrompt.length, turns, errors, { workload, turns })
+    record(`room_turnPrompt_${tag}_large_build_ms`, largeMs, iterations, errors, { workload, turns })
+    record(`room_turnPrompt_${tag}_large_memory_chars`, largeMemoryChars, turns, errors, { workload, turns, defaultMemoryChars })
 
     summary.push({
       workload,
@@ -219,12 +265,20 @@ it('bench: measures turnPrompt size, token estimate, and build latency across 20
       freshChars: freshPrompt.length,
       freshTokens: estimateTokens(freshPrompt.length),
       freshBuildMs: Number(freshMs.toFixed(4)),
+      freshMemoryChars: defaultMemoryChars,
       deltaChars: deltaPrompt.length,
       deltaTokens: estimateTokens(deltaPrompt.length),
       deltaBuildMs: Number(deltaMs.toFixed(4)),
+      compactChars: compactPrompt.length,
+      compactBuildMs: Number(compactMs.toFixed(4)),
+      largeChars: largePrompt.length,
+      largeMemoryChars,
+      largeBuildMs: Number(largeMs.toFixed(4)),
       cumulativeSessionChars: cumulativeSessionPromptChars,
       cumulativeSessionTokens: estimateTokens(cumulativeSessionPromptChars),
       memoryMaintainMs: Number(memoryBuildMs.toFixed(3)),
+      memoryMaintainPerTurnMs: Number((memoryBuildMs / turns).toFixed(4)),
+      steadyTurnMs: Number(steadyTurnMs.toFixed(4)),
       memoryJsonChars
     })
   }

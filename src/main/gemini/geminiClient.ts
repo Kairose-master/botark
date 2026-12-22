@@ -156,7 +156,20 @@ function userContent(req: GeminiChatRequest): Content {
   return { role: 'user', parts }
 }
 
+export async function isolatedGeminiComplete(accountId: string, text: string): Promise<string> {
+  const result = await streamChat({
+    accountId,
+    conversationId: randomUUID(),
+    requestId: randomUUID(),
+    text,
+    isolatedRun: true
+  }, () => undefined)
+  return result.message.text
+}
+
 export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEvent) => void): Promise<GeminiChatResult> {
+  if (req.isolatedRun && req.sessionId) throw new Error('Isolated Gemini run cannot reuse a session')
+  if (req.isolatedRun && req.attachments?.length) throw new Error('Isolated Gemini run cannot read attachments')
   if (!req.requestId || !req.conversationId || runs.has(req.requestId)) throw new Error('Invalid Gemini run ID')
   for (const run of runs.values()) {
     if (run.accountId === req.accountId && (req.sessionId ? run.sessionId === req.sessionId :
@@ -183,16 +196,17 @@ export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEve
     const proxy = await loadAccountProxyUrl(req.accountId)
     signal.throwIfAborted()
     const user = userContent(req)
-    const history = req.sessionId ? getContents(req.accountId, req.sessionId) : []
+    const isolated = req.isolatedRun === true
+    const history = !isolated && req.sessionId ? getContents(req.accountId, req.sessionId) : []
     const body = JSON.stringify({
       contents: [...history, user],
-      ...(account.systemInstruction ? { systemInstruction: { parts: [{ text: account.systemInstruction }] } } : {}),
+      ...(!isolated && account.systemInstruction ? { systemInstruction: { parts: [{ text: account.systemInstruction }] } } : {}),
       generationConfig: {
         temperature: account.temperature,
-        ...(account.showThinking && account.models.find((m) => m.id === account.model)?.thinking
+        ...(!isolated && account.showThinking && account.models.find((m) => m.id === account.model)?.thinking
           ? { thinkingConfig: { includeThoughts: true } } : {})
       },
-      ...(account.enableSearchGrounding ? { tools: [{ google_search: {} }] } : {})
+      ...(!isolated && account.enableSearchGrounding ? { tools: [{ google_search: {} }] } : {})
     })
     const response = await request(proxy, account, `models/${account.model}:streamGenerateContent?alt=sse`, {
       method: 'POST', signal, headers: { Accept: 'text/event-stream' }, body
@@ -205,9 +219,11 @@ export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEve
     clearTimeout(connectTimer)
     signal.throwIfAborted()
     if (!response.body) throw new Error('Gemini returned an empty stream')
-    const sessionId = req.sessionId ?? createSession(req.accountId, req.text.trim().slice(0, 60) || req.attachments?.[0]?.name).id
-    allocated = !req.sessionId
-    run.sessionId = sessionId
+    const sessionId = isolated
+      ? ''
+      : req.sessionId ?? createSession(req.accountId, req.text.trim().slice(0, 60) || req.attachments?.[0]?.name).id
+    allocated = !isolated && !req.sessionId
+    if (!isolated) run.sessionId = sessionId
     const ids = { sessionId, accountId: req.accountId, requestId: req.requestId }
     emit({ ...ids, type: 'accepted' })
     const createdAt = Date.now()
@@ -233,7 +249,12 @@ export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEve
       if (candidate?.finishReason) finishReason = candidate.finishReason
       if (candidate?.groundingMetadata) grounding = { ...grounding, ...candidate.groundingMetadata }
       if (frame.usageMetadata) usage = { ...usage, ...frame.usageMetadata }
-      if (candidate) emit({ ...ids, type: 'progress', text: groundedText(text, grounding), thought: account.showThinking ? thought : undefined })
+      if (candidate) emit({
+        ...ids,
+        type: 'progress',
+        text: isolated ? text : groundedText(text, grounding),
+        thought: !isolated && account.showThinking ? thought : undefined
+      })
     }
     const reader = response.body.getReader()
     const cancel = () => { void reader.cancel().catch(() => undefined) }
@@ -266,11 +287,19 @@ export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEve
       throw new Error(finishReason ? 'Gemini 未返回可用的文本回复' : 'Gemini stream ended before completion')
     }
     const message: GeminiMessage = {
-      id: req.requestId, role: 'bot', text: groundedText(text, grounding), createdAt: Date.now(), usage,
-      ...(account.showThinking && thought ? { thought } : {}),
-      ...(grounding.searchEntryPoint?.renderedContent ? { richWidgets: [{
+      id: req.requestId,
+      role: 'bot',
+      text: isolated ? text : groundedText(text, grounding),
+      createdAt: Date.now(),
+      usage,
+      ...(!isolated && account.showThinking && thought ? { thought } : {}),
+      ...(!isolated && grounding.searchEntryPoint?.renderedContent ? { richWidgets: [{
         kind: 'google_search', widgetId: req.requestId + '_search', html: grounding.searchEntryPoint.renderedContent
       }] } : {})
+    }
+    if (isolated) {
+      committed = true
+      return { sessionId: '', message }
     }
     appendTurn(req.accountId, sessionId, [
       { content: user, message: {

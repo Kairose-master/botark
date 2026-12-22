@@ -23,6 +23,7 @@ afterEach(() => {
     accounts: {},
     selectedBotId: null,
     canvasOpen: false,
+    canvasLens: 'overview',
     settingsOpen: false
   })
 })
@@ -35,6 +36,15 @@ describe('workspace canvas navigation', () => {
     expect(useBotStore.getState().selectedBotId).toBe(bot.id)
     useBotStore.getState().closeCanvas()
     expect(useBotStore.getState().canvasOpen).toBe(false)
+  })
+
+  it('reopens the canvas on the overview lens so approval clicks show the Decision Inbox', () => {
+    useBotStore.setState({ canvasOpen: true, canvasLens: 'artifacts' })
+    useBotStore.getState().closeCanvas()
+    useBotStore.getState().openCanvas()
+    expect(useBotStore.getState().canvasLens).toBe('overview')
+    useBotStore.getState().setCanvasLens('artifacts')
+    expect(useBotStore.getState().canvasLens).toBe('artifacts')
   })
 
   it('keeps canvas and settings mutually exclusive', () => {

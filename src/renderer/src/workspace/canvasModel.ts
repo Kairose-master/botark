@@ -196,6 +196,9 @@ function compareStrings(a: string, b: string): number {
 const PREVIEW_CACHE_LIMIT = 512
 let previewCacheCurrent = new Map<string, string>()
 let previewCachePrevious = new Map<string, string>()
+const PREVIEW_URL_RE = /\b[a-z][a-z\d+.-]*:\/\/[^\s<>"'`)\]]+/giu
+const PREVIEW_URL_START = '\uE000'
+const PREVIEW_URL_END = '\uE001'
 
 export function stripMarkdownForPreview(markdown: string): string {
   const hit = previewCacheCurrent.get(markdown) ?? previewCachePrevious.get(markdown)
@@ -207,26 +210,36 @@ export function stripMarkdownForPreview(markdown: string): string {
     previewCachePrevious = previewCacheCurrent
     previewCacheCurrent = new Map()
   }
-  const stripped = markdown
+  const withoutCodeAndLinks = markdown
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/~~~[\s\S]*?~~~/g, ' ')
     .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+  const protectedUrls: string[] = []
+  const withProtectedUrls = withoutCodeAndLinks.replace(PREVIEW_URL_RE, (match) => {
+    const index = protectedUrls.length
+    protectedUrls.push(match)
+    return `${PREVIEW_URL_START}${index}${PREVIEW_URL_END}`
+  })
+  const stripped = withProtectedUrls
     .replace(/^\s{0,3}#{1,6}\s+/gm, '')
     .replace(/^\s{0,3}>\s?/gm, '')
     .replace(/^\s*[-*+]\s+/gm, '')
     .replace(/^\s*\d+\.\s+/gm, '')
-    .replace(/(\*\*|__)(.*?)\1/g, '$2')
-    .replace(/(\*|_)(.*?)\1/g, '$2')
+    .replace(/(\*\*)(.*?)\1/g, '$2')
+    .replace(/(?<![\p{L}\p{N}_])__(.+?)__(?![\p{L}\p{N}_])/gu, '$1')
+    .replace(/\*(.*?)\*/g, '$1')
+    .replace(/(?<![\p{L}\p{N}_])_(.+?)_(?![\p{L}\p{N}_])/gu, '$1')
     .replace(/~~(.*?)~~/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\|/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-  previewCacheCurrent.set(markdown, stripped)
-  return stripped
+  const restored = stripped.replace(/\uE000(\d+)\uE001/g, (_match, index: string) => protectedUrls[Number(index)] ?? '')
+  previewCacheCurrent.set(markdown, restored)
+  return restored
 }
 
 function snippet(text: string, maxLength = SNIPPET_LENGTH): string | undefined {
@@ -250,8 +263,10 @@ function cleanInlineMarkdown(text: string): string {
   return text
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/(\*\*|__)(.*?)\1/g, '$2')
-    .replace(/(\*|_)(.*?)\1/g, '$2')
+    .replace(/(\*\*)(.*?)\1/g, '$2')
+    .replace(/(?<![\p{L}\p{N}_])__(.+?)__(?![\p{L}\p{N}_])/gu, '$1')
+    .replace(/\*(.*?)\*/g, '$1')
+    .replace(/(?<![\p{L}\p{N}_])_(.+?)_(?![\p{L}\p{N}_])/gu, '$1')
     .replace(/~~(.*?)~~/g, '$1')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\s+/g, ' ')

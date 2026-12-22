@@ -6,6 +6,28 @@ import {
 } from '@shared/credentialVault'
 import { DISPLAY_LOCALE_CHANNEL, isDisplayLocale } from '@shared/displayLocale'
 import { DISPATCH_MCP_CHANNEL, DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL } from '@shared/dispatchMcp'
+import {
+  NOTIFICATIONS_CHANNEL,
+  NOTIFICATIONS_CLICK_CHANNEL,
+  NOTIFICATIONS_STATE_CHANGED_CHANNEL,
+  type DesktopNotificationClick,
+  type NotificationState,
+  type NotificationsRequest
+} from '@shared/notifications'
+import {
+  OUTBOX_CHANNEL,
+  OUTBOX_CHANGED_CHANNEL,
+  type OutboxRequest,
+  type OutboxStateView
+} from '@shared/outbox'
+import {
+  SCHEDULES_CHANNEL,
+  SCHEDULES_CHANGED_CHANNEL,
+  SCHEDULES_DISPATCH_CHANNEL,
+  type ScheduleDispatchRequest,
+  type SchedulesRequest,
+  type SchedulesStateView
+} from '@shared/schedules'
 import type { GeminiEvent } from '@shared/gemini'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
@@ -344,6 +366,13 @@ const bridge: BotHubBridge = {
     sendRoom: (roomId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.sendRoom, roomId, body),
     setRoomMuted: (roomId, muted) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRoomMuted, roomId, muted),
     setRoomArchived: (roomId, archived) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRoomArchived, roomId, archived),
+    attachBot: (roomId, displayName, accountId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.attachBot, roomId, displayName, accountId),
+    admitBot: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.admitBot, roomId, certId),
+    dispatchBot: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.dispatchBot, roomId, certId),
+    approveBot: (approvalId, nonce, roomId, rosterEpoch, certId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.approveBot, approvalId, nonce, roomId, rosterEpoch, certId, body),
+    denyBot: (approvalId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.denyBot, approvalId),
+    recallBot: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.recallBot, roomId, certId),
+    revokeBotCert: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revokeBotCert, roomId, certId),
     onStateChanged: (listener) => {
       const handler = (_event: unknown, payload: PeerSyncStateView) => listener(payload)
       ipcRenderer.on(PEER_SYNC_CHANNELS.stateChanged, handler)
@@ -366,6 +395,40 @@ const bridge: BotHubBridge = {
       const handler = (_event: unknown, payload: CredentialOpenWebSessionEvent) => listener(payload)
       ipcRenderer.on(CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL, handler)
       return () => { ipcRenderer.removeListener(CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL, handler) }
+    }
+  },
+  notifications: {
+    request: (request: NotificationsRequest) => ipcRenderer.invoke(NOTIFICATIONS_CHANNEL, request),
+    onClick: (listener) => {
+      const handler = (_event: unknown, payload: DesktopNotificationClick) => listener(payload)
+      ipcRenderer.on(NOTIFICATIONS_CLICK_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(NOTIFICATIONS_CLICK_CHANNEL, handler) }
+    },
+    onStateChanged: (listener) => {
+      const handler = (_event: unknown, state: NotificationState) => listener(state)
+      ipcRenderer.on(NOTIFICATIONS_STATE_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(NOTIFICATIONS_STATE_CHANGED_CHANNEL, handler) }
+    }
+  },
+  outbox: {
+    request: (request: OutboxRequest) => ipcRenderer.invoke(OUTBOX_CHANNEL, request),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, state: OutboxStateView) => listener(state)
+      ipcRenderer.on(OUTBOX_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(OUTBOX_CHANGED_CHANNEL, handler) }
+    }
+  },
+  schedules: {
+    request: (request: SchedulesRequest) => ipcRenderer.invoke(SCHEDULES_CHANNEL, request),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, state: SchedulesStateView) => listener(state)
+      ipcRenderer.on(SCHEDULES_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(SCHEDULES_CHANGED_CHANNEL, handler) }
+    },
+    onDispatch: (listener) => {
+      const handler = (_event: unknown, payload: ScheduleDispatchRequest) => listener(payload)
+      ipcRenderer.on(SCHEDULES_DISPATCH_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(SCHEDULES_DISPATCH_CHANNEL, handler) }
     }
   },
   mobileSync: {

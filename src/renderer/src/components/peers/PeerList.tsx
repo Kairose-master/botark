@@ -45,7 +45,7 @@ export function PeerList({ compact = false }: { compact?: boolean }) {
   }
   if (compact) {
     return (
-      <div className="mt-1 flex flex-col items-center gap-1">
+      <div className="mt-1 flex max-h-[30%] w-full shrink-0 flex-col items-center gap-1 overflow-y-auto">
         {peers.map((peer) => (
           <button
             key={peer.peerId}
@@ -86,7 +86,7 @@ export function PeerList({ compact = false }: { compact?: boolean }) {
     )
   }
   return (
-    <section className="mt-2 flex min-h-0 flex-col">
+    <section className="mt-2 flex shrink-0 flex-col">
       <div className="flex items-center justify-between px-2 pb-1">
         <h2 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">{tr('Peers')}</h2>
         <button
@@ -97,7 +97,7 @@ export function PeerList({ compact = false }: { compact?: boolean }) {
           {tr('Pair')}
         </button>
       </div>
-      <div className="flex flex-col gap-0.5">
+      <div className="flex max-h-48 flex-col gap-0.5 overflow-y-auto">
         {peers.length === 0 && (
           <p className="px-2 py-1 text-[12px] text-ink-muted">{tr('No paired desktops yet')}</p>
         )}
@@ -127,8 +127,8 @@ export function PeerList({ compact = false }: { compact?: boolean }) {
           {tr('New room')}
         </button>
       </div>
-      <div className="flex flex-col gap-0.5">
-        {visibleRooms.length === 0 && (
+      <div className="flex max-h-48 flex-col gap-0.5 overflow-y-auto">
+        {rooms.length === 0 && (
           <p className="px-2 py-1 text-[12px] text-ink-muted">{tr('No group rooms yet')}</p>
         )}
         {visibleRooms.map((room) => (

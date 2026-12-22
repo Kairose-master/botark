@@ -3,6 +3,7 @@ import { createId } from '@shared/id'
 import { isToolRequest } from './toolRequests'
 import {
   DEFAULT_MEMORY_MAX_CHARS,
+  effectiveMemoryPromptChars,
   normalizeTurnPromptOptions,
   resolveTurnMemory,
   roomMemoryBlock,
@@ -10,12 +11,13 @@ import {
   stripRoomProtocolLines,
   truncateRoomMessage,
   type RoomMemory,
+  type RoomPromptBudget,
   type TurnPromptOptions
 } from './roomMemory'
 import type { ChatMediaPart } from '@/types'
 
 export { advanceRoomMemory } from './roomMemory'
-export type { RoomMemory, TurnPromptOptions } from './roomMemory'
+export type { RoomMemory, RoomPromptBudget, RoomPromptBudgetPreset, TurnPromptOptions } from './roomMemory'
 
 export interface RoomMember {
   botId: string
@@ -56,6 +58,8 @@ export interface RoomMessage {
   localOnly?: boolean
   /** Platform message ID of a forwarded spontaneous bot post, used for per-room dedupe. */
   sourceMessageId?: string
+  /** Local schedule ID when this human brief was sent by a scheduled automation. */
+  scheduleId?: string
   createdAt?: number
 }
 
@@ -77,6 +81,8 @@ export interface CollabRoom {
   createdAt?: number
   /** Bounded local memory covering earlier turns beyond the raw recent window. */
   memory?: RoomMemory
+  /** Optional per-room per-turn prompt injection budget (defaults to the `default` preset). */
+  promptBudget?: RoomPromptBudget
 }
 
 export function normalizeMentionName(name: string): string {
@@ -402,7 +408,7 @@ export function turnPrompt(
   trigger?: RoomMessage,
   options?: TurnPromptOptions
 ): string {
-  const opts = normalizeTurnPromptOptions(options)
+  const opts = normalizeTurnPromptOptions(options, room.promptBudget)
   const isCoordinator = member.botId === room.coordinatorId
   const plainAssistant = refusesRoomFrame(member.platform) && !isCoordinator
   const canDelegate = isCoordinator || (!room.coordinatorId && room.mode === 'auto')
@@ -479,7 +485,7 @@ export function turnPrompt(
       : ''
 
   const windowStart = Math.max(cursor, room.messages.length - opts.recentWindow)
-  const memoryCap = Math.min(opts.memoryMaxChars, Math.floor(opts.maxChars * 0.4))
+  const memoryCap = effectiveMemoryPromptChars(opts)
   const wantsMemory = (start: number) =>
     memoryCap > 0 && (cursor === 0 || cursorOutOfRange || start > cursor || Boolean(room.memory?.notes))
 

@@ -1,11 +1,13 @@
 package com.qybaihe.botark.ui.screens
 
+import com.qybaihe.botark.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -79,7 +81,7 @@ fun ApprovalsScreen(
             modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
         ) {
             Text(
-                text = if (useDecisions) "决策收件箱" else "审批",
+                text = if (useDecisions) tr("决策收件箱") else tr("审批"),
                 fontSize = 19.sp,
                 fontFamily = ArkSansFamily,
                 fontWeight = FontWeight.Bold,
@@ -110,7 +112,7 @@ fun ApprovalsScreen(
                         modifier = Modifier.size(34.dp)
                     )
                     Text(
-                        if (useDecisions) "暂无待处理决策" else "暂无待审批",
+                        if (useDecisions) tr("暂无待处理决策") else tr("暂无待审批"),
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                         color = palette.textSecondary
@@ -151,6 +153,7 @@ fun ApprovalsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DecisionCard(
     decision: SyncedDecision,
@@ -196,7 +199,7 @@ private fun DecisionCard(
         }
 
         Text(
-            text = decision.title,
+            text = tr(decision.title),
             fontSize = 14.sp,
             fontFamily = ArkSansFamily,
             fontWeight = FontWeight.SemiBold,
@@ -205,7 +208,7 @@ private fun DecisionCard(
 
         if (!decision.detail.isNullOrBlank()) {
             Text(
-                text = decision.detail,
+                text = tr(decision.detail),
                 fontSize = 11.sp,
                 fontFamily = ArkMonoFamily,
                 color = palette.textSecondary,
@@ -277,7 +280,7 @@ private fun DecisionOptionPill(
             Spacer(Modifier.width(5.dp))
         }
         Text(
-            text = option.displayLabel,
+            text = tr(option.displayLabel),
             fontSize = 11.5.sp,
             fontFamily = ArkSansFamily,
             fontWeight = FontWeight.SemiBold,
@@ -290,10 +293,10 @@ private fun DecisionOptionPill(
 @Composable
 private fun DecisionFeedbackBanner(feedback: DecisionCardFeedback, palette: ArkPalette) {
     val (text, color) = when (feedback) {
-        is DecisionCardFeedback.Resolved -> "已处理 · ${feedback.optionLabel}" to palette.emerald
-        DecisionCardFeedback.AlreadyResolved -> "已被处理" to palette.textSecondary
-        DecisionCardFeedback.Expired -> "已过期" to palette.textSecondary
-        is DecisionCardFeedback.Failed -> feedback.message to palette.rose
+        is DecisionCardFeedback.Resolved -> tr("已处理 · ${feedback.optionLabel}") to palette.emerald
+        DecisionCardFeedback.AlreadyResolved -> tr("已被处理") to palette.textSecondary
+        DecisionCardFeedback.Expired -> tr("已过期") to palette.textSecondary
+        is DecisionCardFeedback.Failed -> tr(feedback.message) to palette.rose
     }
     Text(
         text = text,
@@ -308,10 +311,10 @@ private fun elapsedDecisionLabel(createdAtMs: Double): String {
     if (createdAtMs <= 0.0) return ""
     val seconds = ((System.currentTimeMillis() - createdAtMs) / 1000.0).coerceAtLeast(0.0)
     return when {
-        seconds < 45 -> "刚刚"
-        seconds < 3600 -> "${(seconds / 60).toLong()} 分钟前"
-        seconds < 86_400 -> "${(seconds / 3600).toLong()} 小时前"
-        else -> "${(seconds / 86_400).toLong()} 天前"
+        seconds < 45 -> tr("刚刚")
+        seconds < 3600 -> tr("${(seconds / 60).toLong()} 分钟前")
+        seconds < 86_400 -> tr("${(seconds / 3600).toLong()} 小时前")
+        else -> tr("${(seconds / 86_400).toLong()} 天前")
     }
 }
 
@@ -348,7 +351,7 @@ private fun LegacyApprovalCard(
         }
 
         Text(
-            text = item.approval.title,
+            text = tr(item.approval.title),
             fontSize = 14.sp,
             fontFamily = ArkSansFamily,
             fontWeight = FontWeight.SemiBold,
@@ -357,7 +360,7 @@ private fun LegacyApprovalCard(
 
         if (!item.approval.detail.isNullOrBlank()) {
             Text(
-                text = item.approval.detail,
+                text = tr(item.approval.detail),
                 fontSize = 11.sp,
                 fontFamily = ArkMonoFamily,
                 color = palette.textSecondary,
@@ -370,11 +373,11 @@ private fun LegacyApprovalCard(
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
-            ApprovalActionPill("允许", palette.ink, palette.onInk) { onDecide("allow_once") }
-            ApprovalActionPill("本次会话", palette.subtleFill, palette.textPrimary) { onDecide("allow_session") }
-            ApprovalActionPill("始终", palette.subtleFill, palette.textPrimary) { onDecide("allow_always") }
+            ApprovalActionPill(tr("允许"), palette.ink, palette.onInk) { onDecide("allow_once") }
+            ApprovalActionPill(tr("本次会话"), palette.subtleFill, palette.textPrimary) { onDecide("allow_session") }
+            ApprovalActionPill(tr("始终"), palette.subtleFill, palette.textPrimary) { onDecide("allow_always") }
             Spacer(Modifier.weight(1f))
-            ApprovalActionPill("拒绝", palette.rose.copy(alpha = 0.10f), palette.rose) { onDecide("deny") }
+            ApprovalActionPill(tr("拒绝"), palette.rose.copy(alpha = 0.10f), palette.rose) { onDecide("deny") }
         }
     }
 }

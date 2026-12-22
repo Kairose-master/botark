@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { chmodSync, existsSync, mkdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, join, resolve, sep } from 'node:path'
+import * as electron from 'electron'
 import type { DotAuthStatus } from '@shared/ipc'
 import { asObj } from '@shared/parse'
 import { readJsonFile } from '../jsonFile'
@@ -71,20 +72,88 @@ export function setDotAccountLifecycle(lifecycle: DotAccountLifecycle): void {
   accountLifecycle = lifecycle
 }
 
+export class DotTestStoreIsolationError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'DotTestStoreIsolationError'
+  }
+}
+
 function loadElectron(): typeof import('electron') | null {
+  return electron
+}
+
+function isVitestRuntime(): boolean {
+  return Boolean(process.env['VITEST'])
+}
+
+function canonicalPath(path: string): string {
+  const resolved = resolve(path)
   try {
-    // Allow running in both Electron main process and standalone Node tests
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return require('electron') as typeof import('electron')
+    return realpathSync(resolved)
   } catch {
-    return null
+    const parent = dirname(resolved)
+    return parent === resolved ? resolved : join(canonicalPath(parent), basename(resolved))
+  }
+}
+
+function realOsStoreFiles(): string[] {
+  const home = homedir()
+  return [
+    join(home, 'Library', 'Application Support', 'botark', 'dot-accounts.json'),
+    join(home, 'Library', 'Application Support', 'bothub', 'dot-accounts.json'),
+    join(home, '.botark', 'dot-accounts.json'),
+    join(home, '.bothub', 'dot-accounts.json'),
+    join(home, '.config', 'botark', 'dot-accounts.json'),
+    join(home, '.config', 'bothub', 'dot-accounts.json'),
+    ...(process.env['APPDATA']
+      ? [
+          join(process.env['APPDATA'], 'botark', 'dot-accounts.json'),
+          join(process.env['APPDATA'], 'bothub', 'dot-accounts.json')
+        ]
+      : [])
+  ].map(canonicalPath)
+}
+
+function assertIsolatedTestStorePath(file: string): void {
+  if (!isVitestRuntime()) return
+  const canonicalFile = canonicalPath(file)
+  if (realOsStoreFiles().includes(canonicalFile)) {
+    throw new DotTestStoreIsolationError(
+      `[dot] Refusing to access the real OS Dot account store under Vitest: ${canonicalFile}`
+    )
+  }
+  const explicitTestDir = process.env['BOTARK_TEST_USER_DATA']?.trim()
+  const allowedRoots = [tmpdir(), ...(explicitTestDir ? [explicitTestDir] : [])].map(canonicalPath)
+  if (!allowedRoots.some((root) => canonicalFile.startsWith(`${root}${sep}`))) {
+    throw new DotTestStoreIsolationError(
+      `[dot] Dot account store must resolve inside an isolated test directory under Vitest (got ${canonicalFile}). ` +
+      'Mock electron.app.getPath("userData") to return a mkdtemp directory or set BOTARK_TEST_USER_DATA.'
+    )
   }
 }
 
 function resolveStorePath(): string {
+  const explicitTestDir = process.env['BOTARK_TEST_USER_DATA']?.trim()
+  if (isVitestRuntime() && explicitTestDir) {
+    const file = join(explicitTestDir, 'dot-accounts.json')
+    assertIsolatedTestStorePath(file)
+    return file
+  }
   const electron = loadElectron()
   if (electron?.app?.getPath) {
-    return join(electron.app.getPath('userData'), 'dot-accounts.json')
+    const userDataDir = electron.app.getPath('userData')
+    if (userDataDir) {
+      const file = join(userDataDir, 'dot-accounts.json')
+      assertIsolatedTestStorePath(file)
+      return file
+    }
+  }
+  if (isVitestRuntime()) {
+    throw new DotTestStoreIsolationError(
+      '[dot] Refusing to fall back to the real OS Dot account store under Vitest. ' +
+      'Mock electron.app.getPath("userData") to return a mkdtemp directory or set BOTARK_TEST_USER_DATA.'
+    )
   }
   if (process.platform === 'darwin') {
     const legacy = join(homedir(), 'Library', 'Application Support', 'bothub', 'dot-accounts.json')
@@ -237,6 +306,10 @@ function ensureStoreLoaded(): void {
       }
     }
   } catch (err) {
+    if (err instanceof DotTestStoreIsolationError) {
+      storeLoaded = false
+      throw err
+    }
     storeLoadFailed = true
     storeLoaded = false
     console.warn('[dot] failed to read dot-accounts.json', err)
@@ -289,6 +362,7 @@ function saveStore(): void {
     chmodSync(tmp, 0o600)
     renameSync(tmp, file)
   } catch (err) {
+    if (err instanceof DotTestStoreIsolationError) throw err
     console.warn('[dot] failed to write dot-accounts.json', err)
   }
 }

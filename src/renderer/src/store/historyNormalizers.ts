@@ -492,9 +492,14 @@ export function mergeIncomingReply(
   bot: Pick<Bot, 'id' | 'selectedAgentId'>,
   authoritative: boolean
 ): ChatMessage {
+  const incomingText = incoming.text && !isOmittedPlaceholderText(incoming.text) ? incoming.text : ''
+  const stalePrefix = Boolean(
+    prev?.text && incomingText && !isOmittedPlaceholderText(prev.text) &&
+    prev.text.length > incomingText.length && prev.text.startsWith(incomingText)
+  )
   const text = authoritative
     ? incoming.text
-    : incoming.text && (!prev?.text || !isOmittedPlaceholderText(incoming.text))
+    : incomingText && !stalePrefix
       ? incoming.text
       : prev?.text ?? ''
   const message: ChatMessage = {
@@ -615,11 +620,14 @@ export function mergeHydratedMessages(
     fallbackRows.get(message.role)?.get(message.text.trim())
   let earliestHydratedTs = Infinity
   let latestHydratedTs = -Infinity
+  const fallbackBotRows: ChatMessage[] = []
   for (const message of hydratedById.values()) {
     earliestHydratedTs = Math.min(earliestHydratedTs, message.createdAt)
     latestHydratedTs = Math.max(latestHydratedTs, message.createdAt)
     if (!message.text || existingById.has(message.id)) continue
     const trimmed = message.text.trim()
+    if (!trimmed) continue
+    if (message.role === 'bot') fallbackBotRows.push(message)
     let byText = fallbackRows.get(message.role)
     if (!byText) {
       byText = new Map()
@@ -633,6 +641,23 @@ export function mergeHydratedMessages(
   let keptLocalOrdered = true
   let prevKeptTs = -Infinity
   const localByHistoryId = new Map<string, ChatMessage>()
+  const historyIdByLocal = new Map<ChatMessage, string>()
+  const precedingRemoteUser = new Map<string, ChatMessage | undefined>()
+  const remoteTurnsWithBot = new Set<string>()
+  let currentRemoteUser: ChatMessage | undefined
+  for (const remote of hydratedById.values()) {
+    if (remote.role === 'user') currentRemoteUser = remote
+    else {
+      precedingRemoteUser.set(remote.id, currentRemoteUser)
+      if (remote.role === 'bot' && currentRemoteUser) remoteTurnsWithBot.add(currentRemoteUser.id)
+    }
+  }
+  const precedingLocalUser = new Map<ChatMessage, ChatMessage | undefined>()
+  let currentLocalUser: ChatMessage | undefined
+  for (const localMsg of normalizedExisting) {
+    if (localMsg.role === 'user') currentLocalUser = localMsg
+    else precedingLocalUser.set(localMsg, currentLocalUser)
+  }
   for (const localMsg of normalizedExisting) {
     if (hydratedById.has(localMsg.id)) continue
     const live = liveIds.has(localMsg.id)
@@ -645,11 +670,41 @@ export function mergeHydratedMessages(
         Math.abs(remote.createdAt - localMsg.createdAt) < 120_000)
       if (match) {
         localByHistoryId.set(match.id, localMsg)
+        historyIdByLocal.set(localMsg, match.id)
         continue
       }
     }
+    // A truncated fallback bubble ("11", client-generated muse_stream_/mm_in_ ID) whose fuller
+    // completion ("11点51…") landed under a server message ID in the SAME user turn must merge
+    // into that reply, never across an intervening user prompt (#255).
+    const localText = localMsg.role === 'bot' && localMsg.delivery !== 'failed' ? localMsg.text.trim() : ''
+    const localTurnUser = precedingLocalUser.get(localMsg)
+    const isFallbackBot = localMsg.id.startsWith('muse_stream_') || localMsg.id.startsWith('mm_in_')
+    if (localText && localTurnUser && isFallbackBot) {
+      const prefixMatches = fallbackBotRows.filter((remote) => {
+        if (localByHistoryId.has(remote.id)) return false
+        const remoteTurnUser = precedingRemoteUser.get(remote.id)
+        if (!remoteTurnUser || (remoteTurnUser.id !== localTurnUser.id &&
+            localByHistoryId.get(remoteTurnUser.id) !== localTurnUser)) return false
+        if (Math.abs(remote.createdAt - localMsg.createdAt) >= 120_000) return false
+        const remoteText = remote.text.trim()
+        return remoteText.length > localText.length && remoteText.startsWith(localText)
+      })
+      if (prefixMatches.length === 1) {
+        localByHistoryId.set(prefixMatches[0]!.id, localMsg)
+        historyIdByLocal.set(localMsg, prefixMatches[0]!.id)
+        continue
+      }
+    }
+    const matchedTurnUserId = localTurnUser
+      ? (hydratedById.has(localTurnUser.id) ? localTurnUser.id : historyIdByLocal.get(localTurnUser))
+      : undefined
+    const missingFallbackTurnReply = Boolean(
+      isFallbackBot && localText && matchedTurnUserId && !remoteTurnsWithBot.has(matchedTurnUserId)
+    )
     if (
       live ||
+      missingFallbackTurnReply ||
       localMsg.delivery === 'sending' ||
       localMsg.delivery === 'accepted' ||
       localMsg.delivery === 'failed' ||
@@ -683,11 +738,16 @@ export function mergeHydratedMessages(
     if (createdAt < prevMergedTs) hydratedOrdered = false
     prevMergedTs = createdAt
     if (remote.media?.length) hydratedMediaById?.set(id, remote.media)
+    const localText = local.text && !isOmittedPlaceholderText(local.text) ? local.text : ''
+    const remoteText = remote.text && !isOmittedPlaceholderText(remote.text) ? remote.text : ''
+    const preferRemoteText = Boolean(
+      remoteText && (!live || !localText || (remoteText.length > localText.length && remoteText.startsWith(localText)))
+    )
     return {
       ...local,
       ...remote,
       id,
-      text: live && local.text && !isOmittedPlaceholderText(local.text) ? local.text : remote.text,
+      text: preferRemoteText ? remote.text : live && localText ? local.text : remote.text,
       createdAt,
       widgets: live ? local.widgets ?? remote.widgets : remote.widgets ?? local.widgets,
       richWidgets: live ? local.richWidgets ?? remote.richWidgets : remote.richWidgets ?? local.richWidgets,

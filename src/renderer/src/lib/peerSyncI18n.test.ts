@@ -62,7 +62,20 @@ const PEER_STRINGS = [
   'This room is no longer available',
   'Bots',
   'Some members are not directly connected. They may stop receiving this room after you leave.',
-  'This desktop does not support group rooms'
+  'This desktop does not support group rooms',
+  'Dispatch bot',
+  'Decision inbox',
+  'Approve reply',
+  'Deny reply',
+  'Recall bot',
+  'Revoke certificate',
+  'Attach Gemini bot',
+  'Bot display name',
+  'Gemini account',
+  'Expires in {seconds}s',
+  'No Gemini account is connected',
+  'Admit bot',
+  'Human messages and bots'
 ]
 
 describe('PeerSync copy', () => {

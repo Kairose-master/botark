@@ -52,6 +52,8 @@ export class PeerFiles {
   private legacySeen: string[] = []
   private outbox: OutboxItem[] = []
   private readonly inflight = new Set<string>()
+  /** Sent once without an ack. Skipped until everything sendable behind it has had a turn. */
+  private readonly deferred = new Set<string>()
   private sessions: Record<string, SessionNote> = {}
   private readonly transcripts = new Map<string, PeerTranscriptEntry[]>()
   private readonly dirtyTranscripts = new Set<string>()
@@ -163,8 +165,49 @@ export class PeerFiles {
     this.persistOutbox()
   }
 
+  /**
+   * The next frame to send. A frame that timed out is skipped so it cannot hold
+   * up unrelated traffic, but it still blocks later frames that depend on it:
+   * DMs stay in order, and so do rosters and human messages of one room.
+   */
   nextOutbox(peerId: string): OutboxItem | null {
-    return this.outbox.find((item) => item.peerId === peerId && !this.inflight.has(this.inflightKey(peerId, item.id))) ?? null
+    const queued = this.outbox.filter((item) => item.peerId === peerId)
+    const next = this.pickOutbox(queued)
+    if (next) return next
+    // Everything left has already timed out once. Start over from the oldest.
+    if (queued.some((item) => this.inflight.has(this.inflightKey(peerId, item.id)))) return null
+    this.clearDeferred(peerId)
+    return this.pickOutbox(queued)
+  }
+
+  private pickOutbox(queued: readonly OutboxItem[]): OutboxItem | null {
+    const blocked = new Set<string>()
+    for (const item of queued) {
+      const key = this.inflightKey(item.peerId, item.id)
+      if (this.inflight.has(key)) continue
+      if (this.deferred.has(key)) {
+        const lane = laneOf(item)
+        if (lane.ordered) blocked.add(lane.name)
+        continue
+      }
+      if (blocked.size > 0 && blocked.has(laneOf(item).name)) continue
+      return item
+    }
+    return null
+  }
+
+  /** A sent frame got no ack in time. It stays queued and lets other lanes go first. */
+  deferInflight(peerId: string, id: string): void {
+    const key = this.inflightKey(peerId, id)
+    this.inflight.delete(key)
+    this.deferred.add(key)
+  }
+
+  private clearDeferred(peerId: string): void {
+    const prefix = `${peerId}\0`
+    for (const key of this.deferred) {
+      if (key.startsWith(prefix)) this.deferred.delete(key)
+    }
   }
 
   markInflight(peerId: string, id: string): void {
@@ -174,8 +217,10 @@ export class PeerFiles {
   clearInflight(peerId?: string): void {
     if (!peerId) {
       this.inflight.clear()
+      this.deferred.clear()
       return
     }
+    this.clearDeferred(peerId)
     const prefix = `${peerId}\0`
     for (const key of this.inflight) {
       if (key.startsWith(prefix)) this.inflight.delete(key)
@@ -185,6 +230,7 @@ export class PeerFiles {
   /** Remove one queued frame only when both the peer and the id match. */
   acknowledge(peerId: string, id: string): OutboxItem | null {
     this.inflight.delete(this.inflightKey(peerId, id))
+    this.deferred.delete(this.inflightKey(peerId, id))
     const found = this.outbox.find((item) => item.peerId === peerId && item.id === id) ?? null
     if (!found) return null
     this.outbox = this.outbox.filter((item) => item !== found)
@@ -472,5 +518,19 @@ function roomRef(body: string): { roomId: string; epoch: number } | null {
     return { roomId: parsed.roomId, epoch: parsed.epoch }
   } catch {
     return null
+  }
+}
+
+/**
+ * Frames in one lane are sent in order. Bot frames belong to their room but
+ * nothing depends on them, so an unacked one does not block the lane.
+ */
+function laneOf(item: OutboxItem): { name: string; ordered: boolean } {
+  if (item.channel === undefined) return { name: 'dm', ordered: true }
+  try {
+    const parsed = JSON.parse(item.body) as { type?: unknown; roomId?: unknown; certId?: unknown }
+    return { name: `room:${String(parsed.roomId)}`, ordered: parsed.type !== 'bot.cert' && parsed.certId === undefined }
+  } catch {
+    return { name: 'room:', ordered: false }
   }
 }

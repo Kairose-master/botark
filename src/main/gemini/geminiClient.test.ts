@@ -186,3 +186,22 @@ describe('stream timeouts', () => {
     expect(cancel).toHaveBeenCalledOnce()
   })
 })
+
+it('isolated run skips history, system instruction, and search grounding', async () => {
+  const create = vi.spyOn(store, 'createSession')
+  const append = vi.spyOn(store, 'appendTurn')
+  fetch.mockResolvedValueOnce(new Response(frame({
+    candidates: [{ content: { parts: [{ text: 'isolated reply' }] }, finishReason: 'STOP' }]
+  })))
+  const result = await streamChat({ ...req, requestId: 'iso', conversationId: 'iso-room', isolatedRun: true }, emit)
+  expect(result.sessionId).toBe('')
+  expect(result.message.text).toBe('isolated reply')
+  expect(create).not.toHaveBeenCalled()
+  expect(append).not.toHaveBeenCalled()
+  expect(store.listSessions('a')).toEqual([])
+  const body = JSON.parse(String(fetch.mock.calls.at(-1)?.[2]?.body))
+  expect(body.systemInstruction).toBeUndefined()
+  expect(body.tools).toBeUndefined()
+  expect(body.contents).toEqual([{ role: 'user', parts: [{ text: 'question' }] }])
+  await expect(streamChat({ ...req, requestId: 'iso2', conversationId: 'iso2', sessionId: 'keep', isolatedRun: true }, emit)).rejects.toThrow(/session/)
+})

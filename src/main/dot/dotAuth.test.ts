@@ -1,11 +1,9 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { partitionForAccount } from '../webContentsViewManager'
 
-const nodeRequire = createRequire(import.meta.url)
 const { state, electronMock } = vi.hoisted(() => {
   const state = {
     dir: '',
@@ -45,15 +43,10 @@ vi.mock('../proxyTransport', () => ({
   proxyWsAgent: () => undefined
 }))
 
-const electronResolved = nodeRequire.resolve('electron')
-nodeRequire(electronResolved)
-const cachedElectron = nodeRequire.cache[electronResolved]
-const originalElectronExports = cachedElectron?.exports
-if (cachedElectron) cachedElectron.exports = electronMock
-
 const {
   clearAllStoredDotAccounts,
   importDotCredentialsFromRaw,
+  listStoredDotAccounts,
   trySyncFromElectronPartition,
   upsertDotCredentials
 } = await import('./dotAuth')
@@ -66,12 +59,10 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
   clearAllStoredDotAccounts()
   rmSync(state.dir, { recursive: true, force: true })
-})
-
-afterAll(() => {
-  if (cachedElectron) cachedElectron.exports = originalElectronExports
 })
 
 describe('dotAuth partition isolation', () => {
@@ -125,5 +116,66 @@ describe('dotAuth safeStorage backend guard', () => {
     const disk = JSON.parse(readFileSync(join(state.dir, 'dot-accounts.json'), 'utf8'))
     expect(disk['dot-keyring']?.encTokens).toBeTruthy()
     expect(disk['dot-keyring']?.accessToken).toBeUndefined()
+  })
+})
+
+describe('dotAuth Vitest store isolation guard', () => {
+  it('persists accounts only inside the mocked mkdtemp userData directory', () => {
+    upsertDotCredentials('dot-isolated', {
+      accessToken: 'isolated-fixture-token',
+      chatgptAccountId: 'acct_isolated'
+    })
+    const file = join(state.dir, 'dot-accounts.json')
+    expect(state.dir.startsWith(tmpdir())).toBe(true)
+    expect(existsSync(file)).toBe(true)
+    expect(listStoredDotAccounts().map((a) => a.accountId)).toEqual(['dot-isolated'])
+  })
+
+  it('fails closed under Vitest instead of falling back to the real OS Application Support store', async () => {
+    vi.spyOn(electronMock.app, 'getPath').mockReturnValue('')
+    vi.resetModules()
+    const fresh = await import('./dotAuth')
+
+    expect(() => fresh.upsertDotCredentials('dot-unisolated', {
+      accessToken: 'fixture-token',
+      chatgptAccountId: 'acct_unisolated'
+    })).toThrow(fresh.DotTestStoreIsolationError)
+    expect(() => fresh.listStoredDotAccounts()).toThrow(/Refusing to fall back to the real OS Dot account store under Vitest/)
+  })
+
+  it('rejects a mocked userData path pointing at the real OS Dot store under Vitest', async () => {
+    const realUserData = process.platform === 'darwin'
+      ? join(homedir(), 'Library', 'Application Support', 'botark')
+      : join(homedir(), '.botark')
+    vi.spyOn(electronMock.app, 'getPath').mockReturnValue(realUserData)
+    vi.resetModules()
+    const fresh = await import('./dotAuth')
+
+    expect(() => fresh.upsertDotCredentials('dot-real-store', {
+      accessToken: 'fixture-token',
+      chatgptAccountId: 'acct_real_store'
+    })).toThrow(/Refusing to access the real OS Dot account store under Vitest/)
+  })
+
+  it('honors BOTARK_TEST_USER_DATA when electron userData is unavailable under Vitest', async () => {
+    const overrideDir = mkdtempSync(join(tmpdir(), 'dot-env-test-'))
+    try {
+      vi.spyOn(electronMock.app, 'getPath').mockReturnValue('')
+      vi.stubEnv('BOTARK_TEST_USER_DATA', overrideDir)
+      vi.resetModules()
+      const fresh = await import('./dotAuth')
+
+      fresh.upsertDotCredentials('dot-env-isolated', {
+        accessToken: 'env-fixture-token',
+        chatgptAccountId: 'acct_env_isolated'
+      })
+      const file = join(overrideDir, 'dot-accounts.json')
+      expect(existsSync(file)).toBe(true)
+      const disk = JSON.parse(readFileSync(file, 'utf8'))
+      expect(disk['dot-env-isolated']?.encTokens).toBeTruthy()
+      fresh.clearAllStoredDotAccounts()
+    } finally {
+      rmSync(overrideDir, { recursive: true, force: true })
+    }
   })
 })

@@ -1228,7 +1228,7 @@ export const MessageBubble = memo(function MessageBubble({
         <OptionChips key={w.widgetId || w.options.join('|')} message={message} widget={w} />
       ))}
 
-      {(isLastInRun || message.delivery === 'failed' || message.delivery === 'no-reply' || !mine) && (
+      {(isLastInRun || message.delivery === 'failed' || message.delivery === 'no-reply' || Boolean(message.scheduleId) || !mine) && (
         <div
           className={cn(
             'mt-1 flex min-h-5 max-w-full flex-wrap items-center gap-x-2 gap-y-1 px-1.5 text-[11px] leading-4 text-ink-muted transition-opacity duration-150',
@@ -1238,6 +1238,14 @@ export const MessageBubble = memo(function MessageBubble({
               : 'opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
           )}
         >
+          {message.scheduleId && (
+            <span
+              className="shrink-0 whitespace-nowrap rounded-full bg-sunken px-1.5 py-0.5 text-[10.5px] text-ink-secondary"
+              title={message.scheduleId}
+            >
+              {t('Scheduled')}
+            </span>
+          )}
           {accountLabel && <span className="shrink-0 whitespace-nowrap text-ink-secondary">{accountLabel}</span>}
           {accountLabel && <span className="shrink-0" aria-hidden>·</span>}
           <time dateTime={new Date(message.createdAt).toISOString()} className="shrink-0 whitespace-nowrap tabular-nums">

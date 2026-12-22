@@ -202,7 +202,7 @@ export class MuseAdapter implements PlatformAdapter {
           send.accepted = true
           send.sessionId = event.sessionId ?? send.sessionId
           try {
-            send.message.onAccepted?.()
+            send.message.onAccepted?.(send.sessionId)
           } catch (error) {
             console.error('[muse adapter] acceptance callback failed', error)
           }
@@ -212,6 +212,7 @@ export class MuseAdapter implements PlatformAdapter {
       case 'stream': {
         const send = this.correlatedSend(event)
         if (event.sendId && !send) break
+        if (send && event.sessionId) send.sessionId = event.sessionId
         const widgets = event.widgets as MuseOptionWidget[] | undefined
         const tools = event.tools as import('../types').MuseToolCall[] | undefined
         const media = event.media as import('../types').MuseMediaPart[] | undefined

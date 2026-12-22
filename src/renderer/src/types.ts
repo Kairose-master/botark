@@ -244,6 +244,8 @@ export interface ChatMessage {
   tools?: ChatToolCall[]
   /** Inbound image/file parts (not the same as user AttachmentMeta). */
   media?: ChatMediaPart[]
+  /** Local schedule ID when this user message was sent by a scheduled automation. */
+  scheduleId?: string
 }
 
 export interface BotActivity {

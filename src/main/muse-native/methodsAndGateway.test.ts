@@ -527,4 +527,29 @@ describe('Muse gateway heartbeat tolerance (#223)', () => {
       gw.close()
     }
   })
+
+  it('preserves upstream lifecycle error detail when a subscription is rejected before ack (#255)', async () => {
+    const gw = new MuseNativeGateway({ fetch: vi.fn() })
+    const { frame } = wireGateway(gw)
+    try {
+      const first = await gw.subscribe('chat.stream', { session_id: 'stale' }, vi.fn())
+      frame({
+        kind: 'response', streamId: 1n, status: 400, headers: [], endBody: false, body: Buffer.alloc(0)
+      })
+      frame({
+        kind: 'bodyChunk', streamId: 1n, endBody: true,
+        data: Buffer.from('{"ok":false,"error":{"code":"invalid_session","message":"invalid session origin or lifecycle"}}')
+      })
+      await expect(first.ack).rejects.toThrow(/invalid session origin or lifecycle/)
+
+      const second = await gw.subscribe('chat.stream', { session_id: 'stale' }, vi.fn())
+      frame({
+        kind: 'response', streamId: 2n, status: 200, headers: [], endBody: true,
+        body: Buffer.from('{"ok":false,"error":{"message":"invalid session origin or lifecycle"}}\n')
+      })
+      await expect(second.ack).rejects.toThrow(/invalid session origin or lifecycle/)
+    } finally {
+      gw.close()
+    }
+  })
 })

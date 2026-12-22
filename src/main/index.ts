@@ -34,6 +34,14 @@ import { cancelAllDsBotRuns } from './dsbot/dsBotClient'
 import { autoStartMobileSyncServer, registerMobileSyncIpc, stopMobileSyncServer } from './mobileSync/mobileSyncIpc'
 import { registerPeerSyncIpc, stopPeerSync } from './peersync/ipc'
 import { registerTodayIpc } from './today/todayIpc'
+import { clearNotificationBadge, registerNotificationsIpc } from './notifications/notificationsIpc'
+import { notifyOutboxRendererUnavailable, registerOutboxIpc } from './outbox/outboxIpc'
+import {
+  notifySchedulesRendererUnavailable,
+  registerSchedulesIpc,
+  startSchedules,
+  stopSchedules
+} from './schedules/schedulesIpc'
 import { todayCancelLogin } from './today/todayClient'
 import { applyAllStoredProxies } from './muse/accountProxy'
 import { closeAllLocalProxyBridges } from './localProxyBridge'
@@ -186,7 +194,11 @@ function createMainWindow(): BrowserWindow {
 
   settingsRequests.rendererUnavailable()
   win.webContents.on('did-start-loading', () => {
-    if (win.webContents.isLoadingMainFrame()) settingsRequests.rendererUnavailable()
+    if (win.webContents.isLoadingMainFrame()) {
+      settingsRequests.rendererUnavailable()
+      notifySchedulesRendererUnavailable()
+      notifyOutboxRendererUnavailable()
+    }
   })
 
   // Embedded platform web sessions (hidden until the renderer attaches one).
@@ -266,10 +278,12 @@ let shutdownFinished = false
 
 app.on('before-quit', (event) => {
   quitting = true
+  clearNotificationBadge()
   if (shutdownFinished) return
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
+  stopSchedules()
   disposeCredentialBroker()
   stopGrokAccountWatch('*')
   closeCelsiusWatcher('*')
@@ -332,6 +346,17 @@ app.whenReady().then(async () => {
   void maybeStartDispatchConnectorFromEnv()
   registerSlackIpc(() => mainWindow)
   registerDisplayIpc()
+  if (process.platform === 'win32') {
+    try {
+      app.setAppUserModelId('com.qybaihe.botark')
+    } catch {
+      /* older Windows / dev builds continue without an explicit AppUserModelID */
+    }
+  }
+  registerNotificationsIpc(() => mainWindow)
+  registerSchedulesIpc(() => mainWindow)
+  registerOutboxIpc(() => mainWindow)
+  startSchedules()
   mainWindow = createMainWindow()
   readyForDeepLinks = true
   const initialCueCallback = findCueCallbackArg(process.argv)

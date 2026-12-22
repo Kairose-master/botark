@@ -258,6 +258,8 @@ interface CachedMobileRoom {
   liveReplyOut: MobileSyncedRoomMessage | undefined
   memoryRef: CollabRoom['memory']
   memoryOut: MobileSyncedRoomMemory | undefined
+  promptBudget: CollabRoom['promptBudget']
+  promptBudgetOut: MobileSyncedRoom['promptBudget']
   mapped: MobileSyncedRoom
 }
 
@@ -530,7 +532,8 @@ export function createMobileSnapshotBuilder(): (
         cached.messagesRef === room.messages &&
         cached.messageCount === room.messages.length &&
         cached.lastMessage === lastMessage &&
-        cached.memoryRef === room.memory
+        cached.memoryRef === room.memory &&
+        cached.promptBudget === room.promptBudget
 
       if (
         roomBaseUnchanged &&
@@ -643,9 +646,16 @@ export function createMobileSnapshotBuilder(): (
               decisions: room.memory.decisions.map((d) => `[${d.author}] ${d.text}`),
               artifacts: room.memory.artifacts.map((a) => a.ref),
               digest: room.memory.digest.map((d) => `#${d.index} ${d.author}: ${d.text}`),
+              ...(room.memory.archive?.length ? { archivedDecisions: room.memory.archive.map((d) => `[${d.author}] ${d.text}`) } : {}),
               ...(room.memory.notes ? { notes: room.memory.notes } : {}),
               updatedAtMs: room.memory.updatedAt
             }
+
+      const promptBudgetOut: MobileSyncedRoom['promptBudget'] = !room.promptBudget
+        ? undefined
+        : cached?.promptBudget === room.promptBudget
+          ? cached.promptBudgetOut
+          : { ...room.promptBudget, preset: room.promptBudget.preset ?? 'default' }
 
       const sameRoomOutput = Boolean(
         cached &&
@@ -653,7 +663,8 @@ export function createMobileSnapshotBuilder(): (
         cached.turnProgress === turnProgress &&
         cached.liveReplyOut === liveReplyOut &&
         cached.messagesOut === messagesForRoom &&
-        cached.memoryOut === memoryOut
+        cached.memoryOut === memoryOut &&
+        cached.promptBudgetOut === promptBudgetOut
       )
       const mapped: MobileSyncedRoom = sameRoomOutput && cached
         ? cached.mapped
@@ -676,6 +687,7 @@ export function createMobileSnapshotBuilder(): (
             messages: messagesForRoom,
             ...(liveReplyOut ? { liveReply: liveReplyOut } : {}),
             ...(memoryOut ? { memory: memoryOut } : {}),
+            ...(promptBudgetOut ? { promptBudget: promptBudgetOut } : {}),
             updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
           }
       const cacheEntry: CachedMobileRoom = {
@@ -706,6 +718,8 @@ export function createMobileSnapshotBuilder(): (
         liveReplyOut,
         memoryRef: room.memory,
         memoryOut,
+        promptBudget: room.promptBudget,
+        promptBudgetOut,
         mapped
       }
       roomCache.set(room, cacheEntry)

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Bot } from '@/types'
-import { getEventBot } from './sessionEvents'
+import { clearActiveTurnSessions, getEventBot, trackActiveTurnSession } from './sessionEvents'
 
 function bot(patch: Partial<Bot>): Bot {
   return {
@@ -31,5 +31,18 @@ describe('getEventBot', () => {
     const other = bot({ id: 'bot_2', platformId: 'orca' as Bot['platformId'], activeSessionId: 'thread-a' })
     expect(getEventBot([other], 'acc_today', 'acc_today', 'thread-b')).toBeUndefined()
     expect(getEventBot([other], 'acc_today', 'acc_today', 'thread-a')).toBe(other)
+  })
+
+  it('accepts a rotated session registered for an active turn and rejects it once cleared (#255 review)', () => {
+    const muse = bot({ id: 'bot_muse', platformId: 'meta-muse', activeAccountId: 'acc_muse', activeSessionId: 'stale_sess' })
+    expect(getEventBot([muse], 'acc_muse', 'bot_muse', 'fresh_sess')).toBeUndefined()
+    trackActiveTurnSession('bot_muse', 'acc_muse', 'fresh_sess')
+    try {
+      expect(getEventBot([muse], 'acc_muse', 'bot_muse', 'fresh_sess')).toBe(muse)
+      expect(getEventBot([muse], 'other_acc', 'bot_muse', 'fresh_sess')).toBeUndefined()
+    } finally {
+      clearActiveTurnSessions('bot_muse')
+    }
+    expect(getEventBot([muse], 'acc_muse', 'bot_muse', 'fresh_sess')).toBeUndefined()
   })
 })

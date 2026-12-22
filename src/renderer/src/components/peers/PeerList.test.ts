@@ -1,12 +1,13 @@
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { PeerSyncStateView } from '@shared/peerSync'
+import type { PeerRoomView, PeerSyncStateView } from '@shared/peerSync'
 import { usePeerSelection } from '@/services/peerSelection'
 import { useBotStore } from '@/store/botStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import { PeerList } from './PeerList'
 
-const peerState: PeerSyncStateView = {
+const basePeerState: PeerSyncStateView = {
   running: true,
   disabledReason: null,
   port: 1,
@@ -25,7 +26,26 @@ const peerState: PeerSyncStateView = {
   }],
   transcripts: {},
   rooms: [],
-  roomTranscripts: {}
+  roomTranscripts: {},
+  localBots: [],
+  pendingBots: [],
+  botApprovals: []
+}
+let peerState: PeerSyncStateView = basePeerState
+
+const defaultGroupRoom: PeerRoomView = {
+  roomId: 'room-default',
+  title: '默认群组房间',
+  epoch: 1,
+  joinedEpoch: 1,
+  role: 'admin',
+  muted: false,
+  archived: false,
+  left: false,
+  adminRevoked: false,
+  conflict: null,
+  members: [{ peerId: 'peer-active', role: 'admin', joinedEpoch: 1, label: 'Ada', linked: true }],
+  bots: []
 }
 
 vi.mock('@/services/peerSyncBridge', () => ({
@@ -89,6 +109,16 @@ vi.hoisted(() => {
 
     get children(): FakeNode[] {
       return this.childNodes.filter((child) => child.nodeType === 1)
+    }
+
+    get textContent(): string {
+      return this.childNodes.map((child) => (child.nodeType === 3 ? child.nodeValue : child.textContent)).join('')
+    }
+
+    set textContent(next: string) {
+      for (const child of this.childNodes) child.parentNode = null
+      this.childNodes = []
+      if (next !== '') this.appendChild(this.ownerDocument.createTextNode(next))
     }
 
     get firstChild(): FakeNode | null {
@@ -182,10 +212,21 @@ vi.hoisted(() => {
     setTimeout: globalThis.setTimeout.bind(globalThis),
     clearTimeout: globalThis.clearTimeout.bind(globalThis)
   }
+  const storage = new Map<string, string>()
+  const localStorage = {
+    get length() { return storage.size },
+    key: (index: number) => [...storage.keys()][index] ?? null,
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => { storage.set(String(key), String(value)) },
+    removeItem: (key: string) => { storage.delete(key) },
+    clear: () => { storage.clear() }
+  }
+  win.localStorage = localStorage
   Object.assign(doc, { defaultView: win })
   Object.assign(globalThis, {
     window: win,
     document: doc,
+    localStorage,
     Event: FakeEvent,
     HTMLElement: FakeNode,
     HTMLIFrameElement: win.HTMLIFrameElement,
@@ -195,22 +236,31 @@ vi.hoisted(() => {
   })
 })
 
-function classes(root: { childNodes: Array<{ nodeType: number; attributes: Record<string, string>; childNodes: never[] }> }): string[] {
+type TestNode = { nodeType: number; nodeValue?: string; attributes?: Record<string, string>; childNodes: TestNode[] }
+
+function classes(root: TestNode): string[] {
   const found: string[] = []
-  const walk = (node: { nodeType: number; attributes: Record<string, string>; childNodes: typeof root.childNodes }) => {
-    if (node.nodeType === 1 && node.attributes.class) found.push(node.attributes.class)
+  const walk = (node: TestNode) => {
+    if (node.nodeType === 1 && node.attributes?.class) found.push(node.attributes.class)
     for (const child of node.childNodes) walk(child)
   }
-  walk(root as never)
+  walk(root)
   return found
+}
+
+function textContent(root: TestNode): string {
+  if (root.nodeType === 3) return root.nodeValue ?? ''
+  return root.childNodes.map(textContent).join('')
 }
 
 describe('PeerList active row', () => {
   const initial = {
     settingsOpen: useBotStore.getState().settingsOpen,
-    canvasOpen: useBotStore.getState().canvasOpen
+    canvasOpen: useBotStore.getState().canvasOpen,
+    locale: usePrefsStore.getState().locale,
+    peerState
   }
-  let container: { childNodes: Array<{ nodeType: number; attributes: Record<string, string>; childNodes: never[] }> }
+  let container: TestNode
   let root: Root
 
   afterEach(async () => {
@@ -219,12 +269,15 @@ describe('PeerList active row', () => {
         root.unmount()
       })
     }
-    useBotStore.setState(initial)
+    peerState = initial.peerState
+    usePrefsStore.setState({ locale: initial.locale })
+    useBotStore.setState({ settingsOpen: initial.settingsOpen, canvasOpen: initial.canvasOpen })
     usePeerSelection.getState().clear()
   })
 
   async function render(compact = false): Promise<void> {
-    container = document.createElement('div') as unknown as typeof container
+    usePrefsStore.setState({ locale: 'en' })
+    container = document.createElement('div') as unknown as TestNode
     document.body.appendChild(container as unknown as Node)
     root = createRoot(container as unknown as Element)
     await act(async () => {
@@ -253,5 +306,38 @@ describe('PeerList active row', () => {
       root.render(createElement(PeerList, { compact: true }))
     })
     expect(classes(container).some((value) => value.includes('bg-active'))).toBe(true)
+  })
+
+  it('keeps the section fixed and its lists height-bounded so sibling sidebar sections cannot overlap it', async () => {
+    peerState = { ...basePeerState, rooms: [defaultGroupRoom] }
+    await render()
+    const found = classes(container)
+    expect(found.some((value) => value.split(' ').includes('shrink-0'))).toBe(true)
+    expect(found.filter((value) => value.split(' ').includes('max-h-48'))).toHaveLength(2)
+    expect(found.filter((value) => value.split(' ').includes('overflow-y-auto'))).toHaveLength(2)
+  })
+
+  it('shows the group rooms empty state once when there are no rooms', async () => {
+    peerState = { ...basePeerState, rooms: [] }
+    await render()
+    const text = textContent(container)
+    expect(text.split('No group rooms yet')).toHaveLength(2)
+    expect(text).not.toContain(defaultGroupRoom.title)
+  })
+
+  it('shows the default group room instead of the empty state', async () => {
+    peerState = { ...basePeerState, rooms: [defaultGroupRoom] }
+    await render()
+    const text = textContent(container)
+    expect(text).not.toContain('No group rooms yet')
+    expect(text.split(defaultGroupRoom.title)).toHaveLength(2)
+  })
+
+  it('does not show the empty state when every room is archived', async () => {
+    peerState = { ...basePeerState, rooms: [{ ...defaultGroupRoom, archived: true }] }
+    await render()
+    const text = textContent(container)
+    expect(text).not.toContain('No group rooms yet')
+    expect(text).toContain(defaultGroupRoom.title)
   })
 })

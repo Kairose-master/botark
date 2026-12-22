@@ -89,6 +89,32 @@ export class MockCookieStore extends EventEmitter {
   }
 }
 
+export class MockNotification extends EventEmitter {
+  static isSupportedFn: () => boolean = () => true
+  static instances: MockNotification[] = []
+
+  static isSupported(): boolean {
+    return MockNotification.isSupportedFn()
+  }
+
+  readonly options: { title: string; body: string }
+  shown = false
+
+  constructor(options: { title?: string; body?: string } = {}) {
+    super()
+    this.options = { title: options.title ?? '', body: options.body ?? '' }
+    MockNotification.instances.push(this)
+  }
+
+  show(): void {
+    this.shown = true
+  }
+
+  click(): void {
+    this.emit('click')
+  }
+}
+
 export class MockSession {
   readonly partition: string
   userAgent: string = DEFAULT_ELECTRON_UA
@@ -393,6 +419,8 @@ class ElectronHarness {
   ipcListeners = new Map<string, (...args: unknown[]) => void>()
   eventSubscribers = new Map<string, Set<(...args: unknown[]) => void>>()
   openExternalCalls: string[] = []
+  badgeCount = 0
+  appUserModelId = ''
   primaryWindow?: MockBrowserWindow
 
   showOpenDialogMock = vi.fn(async () => ({ canceled: true, filePaths: [] as string[] }))
@@ -447,6 +475,10 @@ class ElectronHarness {
     }
     this.eventSubscribers.clear()
     this.openExternalCalls = []
+    this.badgeCount = 0
+    this.appUserModelId = ''
+    MockNotification.instances = []
+    MockNotification.isSupportedFn = () => true
     this.showOpenDialogMock.mockReset()
     this.showOpenDialogMock.mockImplementation(async () => ({ canceled: true, filePaths: [] }))
     this.showMessageBoxMock.mockReset()
@@ -567,6 +599,20 @@ class ElectronHarness {
         rpc: (req: unknown) => this.invokeIpc('bothub:gemini-web:rpc', req),
         onEvent: subChannel('bothub:gemini-web:event')
       },
+      notifications: {
+        request: (req: unknown) => this.invokeIpc('botark:notifications', req),
+        onClick: subChannel('botark:notifications:click'),
+        onStateChanged: subChannel('botark:notifications:state-changed')
+      },
+      schedules: {
+        request: (req: unknown) => this.invokeIpc('botark:schedules', req),
+        onChanged: subChannel('botark:schedules:changed'),
+        onDispatch: subChannel('botark:schedules:dispatch')
+      },
+      outbox: {
+        request: (req: unknown) => this.invokeIpc('botark:outbox', req),
+        onChanged: subChannel('botark:outbox:changed')
+      },
       cue: {
         openLogin: (req: unknown) => this.invokeIpc('bothub:cue:open-login', req),
         cancelLogin: (accountId: string) => this.invokeIpc('bothub:cue:cancel-login', accountId),
@@ -597,8 +643,17 @@ export function getElectronMockModule() {
       getVersion: () => '0.12.1',
       getName: () => 'BotArk',
       isDefaultProtocolClient: () => false,
-      setAsDefaultProtocolClient: () => true
+      setAsDefaultProtocolClient: () => true,
+      setBadgeCount: (count: number) => {
+        electronHarness.badgeCount = count
+        return true
+      },
+      setAppUserModelId: (id: string) => {
+        electronHarness.appUserModelId = id
+      },
+      getLocale: () => 'en'
     },
+    Notification: MockNotification,
     safeStorage: {
       isEncryptionAvailable: () => electronHarness.encryptionAvailable,
       isAsyncEncryptionAvailable: async () => electronHarness.encryptionAvailable,

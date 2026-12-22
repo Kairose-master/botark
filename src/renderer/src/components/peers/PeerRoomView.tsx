@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { PeerRoomView as PeerRoom } from '@shared/peerSync'
 import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
@@ -67,10 +67,19 @@ function RoomConversation({ room }: { room: PeerRoom }) {
         <div className="min-w-0">
           <h1 className="truncate text-[15px] font-semibold text-ink">{room.title}</h1>
           <p className="text-[12px] text-ink-secondary">
-            {tr('Human messages only')}
+            {tr(room.bots.length > 0 ? 'Human messages and bots' : 'Human messages only')}
             {room.muted ? ` · ${tr('Muted')}` : ''}
             {room.archived ? ` · ${tr('Archived')}` : ''}
           </p>
+          {room.bots.length > 0 && (
+            <div className="mt-1 flex flex-wrap gap-1">
+              {room.bots.map((bot) => (
+                <span key={bot.certId} className="rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] text-ink-secondary">
+                  {bot.displayName}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
         <RoomControls room={room} />
       </header>
@@ -80,6 +89,7 @@ function RoomConversation({ room }: { room: PeerRoom }) {
           <p>{tr('Two different rosters were signed for this epoch. The first roster is kept.')}</p>
         </div>
       )}
+      <DecisionInbox roomId={room.roomId} />
       {room.left && <p className="px-4 py-2 text-[12px] text-ink-secondary">{tr('You left this room')}</p>}
       {room.adminRevoked && <p className="px-4 py-2 text-[12px] text-ink-secondary">{tr('The room admin was revoked')}</p>}
       <div className="flex min-h-0 flex-1">
@@ -90,7 +100,7 @@ function RoomConversation({ room }: { room: PeerRoom }) {
               className={message.direction === 'out' ? 'ml-auto max-w-[70%] rounded-2xl bg-accent-600 px-3 py-2 text-[13px] text-white' : 'max-w-[70%] rounded-2xl bg-surface px-3 py-2 text-[13px] text-ink'}
             >
               {message.direction === 'in' && (
-                <p className="mb-1 text-[11px] text-ink-muted">{names.get(message.from) ?? message.from.slice(0, 8)}</p>
+                <p className="mb-1 text-[11px] text-ink-muted">{message.botName ?? names.get(message.from) ?? message.from.slice(0, 8)}</p>
               )}
               <p className="whitespace-pre-wrap break-words">{message.body}</p>
             </div>
@@ -106,16 +116,7 @@ function RoomConversation({ room }: { room: PeerRoom }) {
               </li>
             ))}
           </ul>
-          {room.bots.length > 0 && (
-            <>
-              <h2 className="mt-4 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">{tr('Bots')}</h2>
-              <ul className="mt-2 space-y-1">
-                {room.bots.map((bot) => (
-                  <li key={bot.botRef} className="truncate text-[12px] text-ink">{bot.displayName}</li>
-                ))}
-              </ul>
-            </>
-          )}
+          <BotDesk room={room} />
           {room.role === 'admin' && !room.left && !room.conflict && <AddMember roomId={room.roomId} taken={room.members.map((member) => member.peerId)} />}
         </aside>
       </div>
@@ -233,6 +234,192 @@ function AddMember({ roomId, taken }: { roomId: string; taken: readonly string[]
       </select>
       {dmOnly.length > 0 && <p className="text-[12px] text-ink-muted">{tr('This desktop does not support group rooms')}</p>}
       <Button size="sm" type="submit" variant="primary" disabled={peerId === ''}>{tr('Add member')}</Button>
+      {error && <p className="text-[12px] text-status-error">{error}</p>}
+    </form>
+  )
+}
+
+function DecisionInbox({ roomId }: { roomId: string }) {
+  const tr = useT()
+  const state = usePeerSyncState()
+  const approvals = (state?.botApprovals ?? []).filter((item) => item.roomId === roomId)
+  const [now, setNow] = useState(() => Date.now())
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string>()
+  useEffect(() => {
+    if (approvals.length === 0) return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [approvals.length])
+  if (approvals.length === 0) return null
+  const sync = getBridge()?.peerSync
+  return (
+    <div className="space-y-2 border-b border-line bg-surface/60 px-4 py-3">
+      {approvals.map((approval) => {
+        const seconds = Math.max(0, Math.ceil((approval.expiresAt - now) / 1000))
+        return (
+          <article key={approval.approvalId} className="rounded-xl border border-line bg-main p-3">
+            <h2 className="text-[12px] font-semibold text-ink">{tr('Decision inbox')}</h2>
+            <p className="mt-1 text-[12px] text-ink-secondary">{approval.displayName}</p>
+            <p className="mt-2 whitespace-pre-wrap break-words text-[13px] text-ink">{approval.body}</p>
+            <p className="mt-2 text-[11px] text-ink-muted">{tr('Expires in {seconds}s', { seconds })}</p>
+            <div className="mt-2 flex gap-2">
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={busy !== null}
+                onClick={() => {
+                  if (!sync || busy) return
+                  setBusy(approval.approvalId)
+                  void sync.approveBot(approval.approvalId, approval.nonce, approval.roomId, approval.rosterEpoch, approval.certId, approval.body).then(() => {
+                    setError(undefined)
+                  }).catch((err: unknown) => {
+                    setError(err instanceof Error ? err.message : String(err))
+                  }).finally(() => setBusy(null))
+                }}
+              >
+                {tr('Approve reply')}
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={busy !== null}
+                onClick={() => {
+                  if (!sync || busy) return
+                  setBusy(approval.approvalId)
+                  void sync.denyBot(approval.approvalId).then(() => {
+                    setError(undefined)
+                  }).catch((err: unknown) => {
+                    setError(err instanceof Error ? err.message : String(err))
+                  }).finally(() => setBusy(null))
+                }}
+              >
+                {tr('Deny reply')}
+              </Button>
+            </div>
+            {error && <p className="mt-2 text-[12px] text-status-error">{error}</p>}
+          </article>
+        )
+      })}
+    </div>
+  )
+}
+
+function BotDesk({ room }: { room: PeerRoom }) {
+  const tr = useT()
+  const state = usePeerSyncState()
+  const sync = getBridge()?.peerSync
+  const open = !room.left && !room.conflict
+  const local = (state?.localBots ?? []).filter((bot) => bot.roomId === room.roomId)
+  const pending = (state?.pendingBots ?? []).filter((bot) => bot.roomId === room.roomId)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string>()
+  const run = (key: string, action: () => Promise<unknown>) => {
+    if (!sync || busy) return
+    setBusy(key)
+    void action().then(() => {
+      setError(undefined)
+    }).catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : String(err))
+    }).finally(() => setBusy(null))
+  }
+  if (!sync) return null
+  return (
+    <div className="mt-4">
+      <h2 className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted">{tr('Bots')}</h2>
+      <ul className="mt-2 space-y-2">
+        {room.bots.map((bot) => {
+          const owned = local.some((item) => item.certId === bot.certId)
+          return (
+            <li key={bot.botRef} className="text-[12px] text-ink">
+              <p className="truncate">{bot.displayName}</p>
+              {open && owned && (
+                <Button size="sm" className="mt-1" disabled={busy !== null} onClick={() => run(`dispatch:${bot.certId}`, () => sync.dispatchBot(room.roomId, bot.certId))}>{tr('Dispatch bot')}</Button>
+              )}
+              {open && room.role === 'admin' && (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  <Button size="sm" disabled={busy !== null} onClick={() => run(`recall:${bot.certId}`, () => sync.recallBot(room.roomId, bot.certId))}>{tr('Recall bot')}</Button>
+                  <Button size="sm" variant="danger" disabled={busy !== null} onClick={() => run(`revoke:${bot.certId}`, () => sync.revokeBotCert(room.roomId, bot.certId))}>{tr('Revoke certificate')}</Button>
+                </div>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+      {open && room.role === 'admin' && pending.map((bot) => (
+        <Button key={bot.certId} size="sm" className="mt-2" disabled={busy !== null} onClick={() => run(`admit:${bot.certId}`, () => sync.admitBot(room.roomId, bot.certId))}>
+          {tr('Admit bot')} · {bot.displayName}
+        </Button>
+      ))}
+      {error && <p className="mt-2 text-[12px] text-status-error">{error}</p>}
+      {open && <AttachBot roomId={room.roomId} />}
+    </div>
+  )
+}
+
+function AttachBot({ roomId }: { roomId: string }) {
+  const tr = useT()
+  const sync = getBridge()?.peerSync
+  const [name, setName] = useState('')
+  const [accountId, setAccountId] = useState('')
+  const [accounts, setAccounts] = useState<string[]>([])
+  const [error, setError] = useState<string>()
+  useEffect(() => {
+    const gemini = getBridge()?.gemini
+    if (!gemini) return
+    let alive = true
+    void gemini.listAccounts().then((list) => {
+      if (!alive) return
+      setAccounts(list)
+      setAccountId((current) => current || list[0] || '')
+    }).catch(() => undefined)
+    return () => { alive = false }
+  }, [])
+  if (!sync) return null
+  return (
+    <form
+      className="mt-3 space-y-2"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (name.trim() === '' || accountId === '') return
+        void sync.attachBot(roomId, name.trim(), accountId).then(() => {
+          setName('')
+          setError(undefined)
+        }).catch((err: unknown) => {
+          setError(err instanceof Error ? err.message : String(err))
+        })
+      }}
+    >
+      <label className="block text-[11px] font-semibold uppercase tracking-wide text-ink-muted" htmlFor={`bot-name-${roomId}`}>
+        {tr('Attach Gemini bot')}
+      </label>
+      <input
+        id={`bot-name-${roomId}`}
+        value={name}
+        onChange={(event) => setName(event.target.value)}
+        placeholder={tr('Bot display name')}
+        maxLength={80}
+        className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
+      />
+      {accounts.length > 0 ? (
+        <select
+          value={accountId}
+          onChange={(event) => setAccountId(event.target.value)}
+          aria-label={tr('Gemini account')}
+          className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
+        >
+          {accounts.map((account) => <option key={account} value={account}>{account}</option>)}
+        </select>
+      ) : (
+        <input
+          value={accountId}
+          onChange={(event) => setAccountId(event.target.value)}
+          placeholder={tr('Gemini account')}
+          className="h-8 w-full rounded-lg border border-line bg-surface px-2 text-[12px] text-ink"
+        />
+      )}
+      <Button size="sm" type="submit" variant="primary" disabled={name.trim() === '' || accountId === ''}>{tr('Attach Gemini bot')}</Button>
+      {accounts.length === 0 && <p className="text-[11px] text-ink-muted">{tr('No Gemini account is connected')}</p>}
       {error && <p className="text-[12px] text-status-error">{error}</p>}
     </form>
   )

@@ -83,6 +83,145 @@ describe('parseMediaParts', () => {
     expect(parts.every((p) => p.kind === 'image')).toBe(true)
   })
 
+  describe('video widgets listing data.videos[]', () => {
+    const video = {
+      byte_len: 4389473,
+      duration_ms: 5000,
+      label: '橘猫在窗台上晒太阳',
+      mime: 'video/mp4',
+      missing: false,
+      path: 'sandbox://workspace/video-projects/proj-test-0001/media-generation-orange-cat-0.mp4'
+    }
+
+    const expectSingleRealVideo = (parts: ReturnType<typeof parseMediaParts>) => {
+      expect(parts).toHaveLength(1)
+      expect(parts[0]).toMatchObject({ kind: 'file', name: '橘猫在窗台上晒太阳', mimeType: 'video/mp4' })
+      expect(parts[0]!.path).toContain('workspace/video-projects/proj-test-0001/media-generation-orange-cat-0.mp4')
+      expect(parts.some((p) => p.path.startsWith('muse-artifact://'))).toBe(false)
+    }
+
+    it('uses the real workspace path instead of a title-only placeholder', () => {
+      expectSingleRealVideo(parseMediaParts({
+        type: 'video',
+        id: 'widget-test-0001',
+        display_text: '橘猫在窗台上晒太阳',
+        data: { fallback_text: '![橘猫在窗台上晒太阳](sandbox://workspace/video-projects/proj-test-0001/media-generation-orange-cat-0.mp4)', videos: [video] }
+      }))
+    })
+
+    it('also reads videos nested under payload.data on the raw event envelope', () => {
+      expectSingleRealVideo(parseMediaParts({
+        type: 'video',
+        id: 'widget-test-0001',
+        display_text: '橘猫在窗台上晒太阳',
+        payload: { data: { videos: [video] } }
+      }))
+    })
+
+    it('keeps the placeholder when the widget lists no file paths', () => {
+      expect(parseMediaParts({ type: 'video', id: 'widget-test-0001', display_text: '橘猫在窗台上晒太阳' }))
+        .toMatchObject([{ path: 'muse-artifact://widget-test-0001' }])
+    })
+
+    it('extracts videos from widgets[] at depth 2 without emitting a placeholder', () => {
+      expectSingleRealVideo(parseMediaParts({
+        widgets: [{ kind: 'video', widget_id: 'widget-test-0001', data: { videos: [video] } }]
+      }))
+    })
+
+    it('keeps the placeholder when a transcript content widget sits at the depth cutoff', () => {
+      const parts = parseMediaParts({
+        transcript: {
+          messages: [
+            {
+              role: 'assistant',
+              content: [
+                {
+                  type: 'video',
+                  id: 'widget-deep-0001',
+                  display_text: '橘猫在窗台上晒太阳',
+                  data: { videos: [video] }
+                }
+              ]
+            }
+          ]
+        }
+      })
+      expect(parts).toMatchObject([{ kind: 'file', path: 'muse-artifact://widget-deep-0001' }])
+    })
+
+    it('keeps the placeholder when nested payload.data.videos[] sits beyond the depth budget', () => {
+      const parts = parseMediaParts({
+        data: {
+          widgets: [
+            {
+              kind: 'video',
+              id: 'widget-deep-0002',
+              payload: { data: { videos: [video] } }
+            }
+          ]
+        }
+      })
+      expect(parts).toMatchObject([{ kind: 'file', path: 'muse-artifact://widget-deep-0002' }])
+    })
+
+    it('preserves video and audio kind when inline markdown repeats the workspace path without sandbox://', () => {
+      const mp4Path = 'workspace/video-projects/proj-test-0001/media-generation-orange-cat-0.mp4'
+      for (const mdUrl of [mp4Path, `/fs/raw/${mp4Path}`, `/home/muse/${mp4Path}`]) {
+        const parts = parseMediaParts({
+          type: 'video',
+          id: 'widget-test-0001',
+          display_text: `橘猫在窗台上晒太阳\n![橘猫在窗台上晒太阳](${mdUrl})`,
+          data: { videos: [video] }
+        })
+        expectSingleRealVideo(parts)
+      }
+
+      const audioParts = parseMediaParts({
+        type: 'audio',
+        id: 'widget-audio-0001',
+        display_text: '![录音](workspace/audio-projects/proj-1/clip.mp3)',
+        data: {
+          audios: [{ path: 'sandbox://workspace/audio-projects/proj-1/clip.mp3', mime: 'audio/mpeg', label: '录音' }]
+        }
+      })
+      expect(audioParts).toHaveLength(1)
+      expect(audioParts[0]).toMatchObject({
+        kind: 'file',
+        path: 'workspace/audio-projects/proj-1/clip.mp3',
+        name: '录音',
+        mimeType: 'audio/mpeg'
+      })
+    })
+
+    it('preserves mime-typed video kind when inline markdown uses an extensionless workspace path', () => {
+      const parts = parseMediaParts({
+        type: 'video',
+        id: 'widget-test-0002',
+        display_text: '![橘猫](workspace/video-projects/proj-test-0001/final)',
+        data: {
+          videos: [{ path: 'sandbox://workspace/video-projects/proj-test-0001/final', mime: 'video/mp4', label: '橘猫' }]
+        }
+      })
+      expect(parts).toHaveLength(1)
+      expect(parts[0]).toMatchObject({
+        kind: 'file',
+        path: 'workspace/video-projects/proj-test-0001/final',
+        mimeType: 'video/mp4'
+      })
+    })
+
+    it('keeps markdown-only workspace video and audio references as file parts for AV preview', () => {
+      const parts = parseMediaParts({
+        display_text: '![视频](workspace/generated/clip.mp4)\n![音频](/fs/raw/workspace/generated/voice.mp3)'
+      })
+      expect(parts).toMatchObject([
+        { kind: 'file', path: 'workspace/generated/clip.mp4', name: '视频' },
+        { kind: 'file', path: 'workspace/generated/voice.mp3', name: '音频' }
+      ])
+    })
+  })
+
   it('does not duplicate images from shopping or image_options rich widgets', () => {
     const parts = parseMediaParts({
       widgets: [
