@@ -20,7 +20,7 @@ function memoryBox(): IdentitySecretBox {
   }
 }
 
-function open(completeIsolated: (accountId: string, prompt: string) => Promise<string>, timeoutMs = 40): PeerSyncService {
+function open(completeIsolated: (accountId: string, prompt: string, signal: AbortSignal) => Promise<string>, timeoutMs = 40): PeerSyncService {
   const dir = mkdtempSync(join(tmpdir(), 'peersync-dispatch-stab-'))
   dirs.push(dir)
   const service = new PeerSyncService({
@@ -47,6 +47,21 @@ describe('isolated dispatch stability', () => {
     hang = false
     await expect(service.dispatchBot(roomId, certId)).resolves.toEqual({ approvalId: expect.any(String) })
     expect(service.getState().botApprovals).toHaveLength(1)
+  })
+
+  it('ends the provider call on timeout before the bot can run again', async () => {
+    const signals: AbortSignal[] = []
+    const service = open((_accountId, _prompt, signal) => {
+      signals.push(signal)
+      return new Promise(() => undefined)
+    })
+    const roomId = service.createRoom('Solo').roomId
+    const { certId } = service.attachBot(roomId, 'Helper', 'gemini-a')
+    await expect(service.dispatchBot(roomId, certId)).rejects.toThrow(/timed out/)
+    expect(signals[0]?.aborted).toBe(true)
+    const retry = service.dispatchBot(roomId, certId)
+    expect(signals[1]?.aborted).toBe(false)
+    await expect(retry).rejects.toThrow(/timed out/)
   })
 
   it('surfaces a provider failure and does not leave an approval behind', async () => {

@@ -66,6 +66,29 @@ describe('Qwen DashScope client', () => {
     }, () => undefined)).rejects.toThrow(/attachments/)
   })
 
+  it('does not cut an isolated reply at the connect timeout, because its headers arrive after generation', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      let answer: ((response: Response) => void) | undefined
+      let signal: AbortSignal | null | undefined
+      const called = new Promise<void>((resolve) => {
+        fetch.mockImplementationOnce((_proxy, _url, init) => {
+          signal = init?.signal
+          resolve()
+          return new Promise<Response>((done) => { answer = done })
+        })
+      })
+      const run = isolatedQwenComplete('a', 'long answer')
+      await called
+      vi.advanceTimersByTime(60_000)
+      expect(signal?.aborted).toBe(false)
+      answer!(Response.json({ choices: [{ message: { content: 'slow reply' } }] }))
+      await expect(run).resolves.toBe('slow reply')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('aborts an isolated call when the PeerSync signal fires', async () => {
     const abort = new AbortController()
     fetch.mockImplementationOnce((_proxy, _url, init) => new Promise((_resolve, reject) => {

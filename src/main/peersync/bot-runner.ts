@@ -13,7 +13,8 @@ export interface RoomPromptMessage {
 }
 
 export interface IsolatedModel {
-  complete(prompt: string): Promise<string>
+  /** `signal` aborts on timeout and on `stop()`. The provider call must end with it. */
+  complete(prompt: string, signal: AbortSignal): Promise<string>
 }
 
 /** Always false. Inbound peer text is not a dispatch signal. */
@@ -65,7 +66,7 @@ async function completeWithTimeout(
   const signal = parent ? AbortSignal.any([parent, timeout.signal]) : timeout.signal
   try {
     if (signal.aborted) throw abortError(parent, timeout.signal)
-    const work = model.complete(prompt)
+    const work = model.complete(prompt, signal)
     void work.catch(() => undefined)
     const aborted = abortPromise(signal, parent, timeout.signal)
     try {

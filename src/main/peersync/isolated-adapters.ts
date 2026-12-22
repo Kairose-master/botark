@@ -89,8 +89,7 @@ export function assertIsolatedAdapter(platformId: string): asserts platformId is
  */
 export function createIsolatedModel(
   platformId: string,
-  accountId: string,
-  signal?: AbortSignal
+  accountId: string
 ): IsolatedModel {
   assertIsolatedAdapter(platformId)
   if (typeof accountId !== 'string' || !/^[\w-]{1,100}$/.test(accountId)) {
@@ -98,11 +97,11 @@ export function createIsolatedModel(
   }
   if (platformId === 'qwen') {
     return {
-      complete: (prompt) => import('../qwen/qwenClient').then((mod) => mod.isolatedQwenComplete(accountId, prompt, signal))
+      complete: (prompt, signal) => import('../qwen/qwenClient').then((mod) => mod.isolatedQwenComplete(accountId, prompt, signal))
     }
   }
   return {
-    complete: (prompt) => import('../gemini/geminiClient').then((mod) => mod.isolatedGeminiComplete(accountId, prompt, signal))
+    complete: (prompt, signal) => import('../gemini/geminiClient').then((mod) => mod.isolatedGeminiComplete(accountId, prompt, signal))
   }
 }
 

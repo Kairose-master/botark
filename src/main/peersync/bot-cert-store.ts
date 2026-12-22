@@ -194,20 +194,20 @@ export class BotCertStore {
       raw = JSON.parse(readFileSync(this.path, 'utf8')) as unknown
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-      quarantineCorruptFile(this.path)
+      quarantineCorruptFile(this.path, error)
       return
     }
     if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.local) || !Array.isArray(raw.remote)) {
-      quarantineCorruptFile(this.path)
+      quarantineCorruptFile(this.path, null)
       return
     }
     try {
       this.local = raw.local.map((item) => parseLocal(item))
       this.remote = raw.remote.map((item) => parsePublic(item))
-    } catch {
+    } catch (error) {
       this.local = []
       this.remote = []
-      quarantineCorruptFile(this.path)
+      quarantineCorruptFile(this.path, error)
     }
   }
 

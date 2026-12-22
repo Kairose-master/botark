@@ -146,7 +146,11 @@ export async function streamChat(
     idle.signal,
     ...(externalSignal ? [externalSignal] : [])
   ])
-  const connectTimer = setTimeout(() => connectTimeout.abort(), QWEN_CONNECT_TIMEOUT_MS)
+  // A non-streamed reply sends its headers only after generation ends, so an isolated
+  // run is bounded by the caller's signal (PeerSync: 120 s) and the total timeout instead.
+  const connectTimer = req.isolatedRun
+    ? undefined
+    : setTimeout(() => connectTimeout.abort(), QWEN_CONNECT_TIMEOUT_MS)
   const totalTimer = setTimeout(() => totalTimeout.abort(), QWEN_TOTAL_TIMEOUT_MS)
   let idleTimer: ReturnType<typeof setTimeout> | undefined
   const resetIdle = () => {

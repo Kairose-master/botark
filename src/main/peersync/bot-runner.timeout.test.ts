@@ -13,6 +13,22 @@ describe('isolated dispatch timeout', () => {
     expect(Date.now() - started).toBeLessThan(1000)
   })
 
+  it('aborts the signal handed to the provider when the dispatch times out', async () => {
+    let seen: AbortSignal | undefined
+    await expect(runIsolatedDispatch({
+      roomId: 'room-a',
+      messages: [{ roomId: 'room-a', from: 'p', body: 'hello' }],
+      timeoutMs: 30,
+      model: {
+        complete: (_prompt, signal) => {
+          seen = signal
+          return new Promise(() => undefined)
+        }
+      }
+    })).rejects.toThrow(/timed out/)
+    expect(seen?.aborted).toBe(true)
+  })
+
   it('cancels when the caller aborts and ignores a late model reply', async () => {
     const abort = new AbortController()
     let release: ((text: string) => void) | undefined

@@ -189,13 +189,13 @@ export class RoomStore {
     let raw: unknown
     try {
       raw = readJson(this.seenPath)
-    } catch {
-      quarantineCorruptFile(this.seenPath)
+    } catch (error) {
+      quarantineCorruptFile(this.seenPath, error)
       return
     }
     if (raw === null) return
     if (!isRecord(raw) || raw.version !== 1 || !Array.isArray(raw.ids) || raw.ids.some((id) => typeof id !== 'string')) {
-      quarantineCorruptFile(this.seenPath)
+      quarantineCorruptFile(this.seenPath, null)
       return
     }
     this.seenOrder = [...raw.ids]
@@ -218,8 +218,8 @@ export class RoomStore {
       let room: StoredRoom
       try {
         room = readRoom(path, roomId)
-      } catch {
-        quarantineCorruptFile(path)
+      } catch (error) {
+        quarantineCorruptFile(path, error)
         continue
       }
       if (!room.rosterAck) room.rosterAck = {}

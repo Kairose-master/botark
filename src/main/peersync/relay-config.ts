@@ -71,8 +71,8 @@ export class RelayConfigStore {
     try {
       const url = typeof record.url === 'string' && record.url !== '' ? normalizeRelayUrl(record.url).href : null
       this.config = { enabled: record.enabled === true && url !== null, url }
-    } catch {
-      quarantineCorruptFile(this.path)
+    } catch (error) {
+      quarantineCorruptFile(this.path, error)
       this.config = { ...DEFAULT_CONFIG }
     }
   }

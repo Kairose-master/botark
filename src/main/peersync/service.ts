@@ -82,7 +82,7 @@ export interface PeerSyncServiceOptions {
   /** Local Decision Inbox card. Must not throw into the dispatch path. */
   onBotApproval?: (approval: PeerBotApprovalView) => void
   /** Test hook. Production uses one isolated adapter completion. */
-  completeIsolated?: (accountId: string, prompt: string) => Promise<string>
+  completeIsolated?: (accountId: string, prompt: string, signal: AbortSignal) => Promise<string>
   /** Isolated bot dispatch timeout. Production defaults to two minutes. */
   isolatedDispatchTimeoutMs?: number
   /** Test hook. Production reads `socket.bufferedAmount`. */
@@ -118,6 +118,18 @@ interface Link {
   via: 'direct' | 'relay'
 }
 
+const REDIAL_MAX_MS = 2_000
+const DIRECT_UPGRADE_MAX_MS = 5 * 60_000
+
+/**
+ * A disconnected peer is retried quickly. A peer that already works over the
+ * relay only needs an occasional direct probe, so that delay doubles to five minutes.
+ */
+export function redialDelayMs(attempt: number, overRelay: boolean): number {
+  if (overRelay && attempt > 0) return Math.min(DIRECT_UPGRADE_MAX_MS, 1_000 * 2 ** attempt)
+  return Math.min(REDIAL_MAX_MS, 40 + attempt * 80)
+}
+
 export class PeerSyncService {
   private readonly files: PeerFiles
   private readonly store: PeerStore
@@ -127,6 +139,8 @@ export class PeerSyncService {
   private readonly pendingAccept = new Set<string>()
   private readonly dialing = new Set<string>()
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+  /** At most one pending redial per peer. */
+  private readonly redialTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly backpressureTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Sockets still inside pairing or reconnect, inbound and outbound. */
   private readonly handshakes = new Set<PeerSocket>()
@@ -386,6 +400,7 @@ export class PeerSyncService {
     this.dropInvite()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
+    this.redialTimers.clear()
     this.backpressureTimers.clear()
     for (const ws of this.handshakes) terminateQuietly(ws)
     this.handshakes.clear()
@@ -600,7 +615,7 @@ export class PeerSyncService {
         messages: this.rooms.promptMessages(roomId),
         timeoutMs: this.options.isolatedDispatchTimeoutMs ?? ISOLATED_DISPATCH_TIMEOUT_MS,
         signal,
-        model: { complete: (prompt) => this.completeIsolated(local.platformId, local.accountId, prompt, signal) }
+        model: { complete: (prompt, runSignal) => this.completeIsolated(local.platformId, local.accountId, prompt, runSignal) }
       })
       if (signal.aborted) throw new PeerSyncError('room-forbidden', 'Bot dispatch was cancelled')
       const ready = this.rooms.botDispatchState(roomId, certId)
@@ -682,8 +697,8 @@ export class PeerSyncService {
   }
 
   private completeIsolated(platformId: string, accountId: string, prompt: string, signal: AbortSignal): Promise<string> {
-    if (this.options.completeIsolated) return this.options.completeIsolated(accountId, prompt)
-    return createIsolatedModel(platformId, accountId, signal).complete(prompt)
+    if (this.options.completeIsolated) return this.options.completeIsolated(accountId, prompt, signal)
+    return createIsolatedModel(platformId, accountId).complete(prompt, signal)
   }
 
   send(peerId: string, body: string): { id: string } {
@@ -1562,9 +1577,15 @@ export class PeerSyncService {
 
   private scheduleRedial(peerId: string, attempt = 0): void {
     if (!this.running) return
-    const delay = Math.min(2000, 40 + attempt * 80) + Math.floor(Math.random() * 60)
+    const pending = this.redialTimers.get(peerId)
+    if (pending) {
+      clearTimeout(pending)
+      this.timers.delete(pending)
+    }
+    const delay = redialDelayMs(attempt, this.links.get(peerId)?.via === 'relay') + Math.floor(Math.random() * 60)
     const timer = setTimeout(() => {
       this.timers.delete(timer)
+      if (this.redialTimers.get(peerId) === timer) this.redialTimers.delete(peerId)
       if (!this.running || this.links.get(peerId)?.via === 'direct') return
       const peer = this.store.getPeer(peerId)
       if (!peer || peer.status === 'revoked') return
@@ -1572,14 +1593,19 @@ export class PeerSyncService {
         this.scheduleRedial(peerId, attempt + 1)
         return
       }
+      // A link adopted or dropped during the dial has already scheduled its own retry.
+      const again = () => {
+        if (this.running && this.links.get(peerId)?.via !== 'direct' && !this.redialTimers.has(peerId)) {
+          this.scheduleRedial(peerId, attempt + 1)
+        }
+      }
       void this.dialPeer(peerId).then(() => {
         this.flush(peerId)
-        if (this.running && this.links.get(peerId)?.via !== 'direct') this.scheduleRedial(peerId, attempt + 1)
-      }).catch(() => {
-        if (this.running && this.links.get(peerId)?.via !== 'direct') this.scheduleRedial(peerId, attempt + 1)
-      })
+        again()
+      }).catch(again)
     }, delay)
     this.timers.add(timer)
+    this.redialTimers.set(peerId, timer)
   }
 
   private redialRelayPeers(): void {

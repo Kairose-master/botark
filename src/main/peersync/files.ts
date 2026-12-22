@@ -362,8 +362,8 @@ export class PeerFiles {
     let raw: unknown
     try {
       raw = readJson(this.seenPath)
-    } catch {
-      quarantineCorruptFile(this.seenPath)
+    } catch (error) {
+      quarantineCorruptFile(this.seenPath, error)
       return
     }
     if (raw === null) return
@@ -382,10 +382,10 @@ export class PeerFiles {
         }
         this.seenByPeer.set(peerId, [...ids])
       }
-    } catch {
+    } catch (error) {
       this.seenByPeer = new Map()
       this.legacySeen = []
-      quarantineCorruptFile(this.seenPath)
+      quarantineCorruptFile(this.seenPath, error)
     }
   }
 
@@ -405,8 +405,8 @@ export class PeerFiles {
       let messages: PeerTranscriptEntry[]
       try {
         messages = readTranscript(path, peerId)
-      } catch {
-        quarantineCorruptFile(path)
+      } catch (error) {
+        quarantineCorruptFile(path, error)
         continue
       }
       this.transcripts.set(peerId, messages)
@@ -483,7 +483,7 @@ function readOutbox(path: string): OutboxItem[] {
     })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
-    quarantineCorruptFile(path)
+    quarantineCorruptFile(path, error)
     return []
   }
 }
@@ -515,7 +515,7 @@ function readSessions(path: string): Record<string, SessionNote> {
     return peers
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
-    quarantineCorruptFile(path)
+    quarantineCorruptFile(path, error)
     return {}
   }
 }
