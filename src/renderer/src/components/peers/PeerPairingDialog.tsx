@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
-import QRCode from 'qrcode'
 import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
 import { useT } from '@/lib/i18n'
+import { findPeerInvite } from '@/lib/peerInvite'
 import { usePeerSelection } from '@/services/peerSelection'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { PeerInviteCard } from './PeerInviteCard'
 
 /** Paste or show a `botark://peer-invite` token. Acceptance still requires both owners. */
 export function PeerPairingDialog() {
@@ -13,30 +14,32 @@ export function PeerPairingDialog() {
   const setOpen = usePeerSelection((s) => s.setPairingOpen)
   const state = usePeerSyncState()
   const [token, setToken] = useState('')
-  const [qr, setQr] = useState('')
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
+  const [clipboardInvite, setClipboardInvite] = useState<string | null>(null)
+  const ownToken = state?.inviteToken
 
+  // Offer an invite that is already on the clipboard. It only fills the box: Pair stays a separate click,
+  // and any other clipboard text is dropped here.
   useEffect(() => {
-    let cancelled = false
-    if (!state?.inviteToken) {
-      setQr('')
+    if (!open) {
+      setClipboardInvite(null)
       return
     }
-    void QRCode.toDataURL(state.inviteToken, {
-      errorCorrectionLevel: 'M',
-      margin: 1,
-      width: 220,
-      color: { dark: '#0f172a', light: '#ffffff' }
-    }).then((url) => {
-      if (!cancelled) setQr(url)
-    }).catch(() => {
-      if (!cancelled) setQr('')
-    })
+    let cancelled = false
+    const check = () => {
+      void navigator.clipboard?.readText().then(
+        (text) => { if (!cancelled) setClipboardInvite(findPeerInvite(text, Date.now(), ownToken)) },
+        () => { if (!cancelled) setClipboardInvite(null) }
+      )
+    }
+    check()
+    window.addEventListener('focus', check)
     return () => {
       cancelled = true
+      window.removeEventListener('focus', check)
     }
-  }, [state?.inviteToken])
+  }, [open, ownToken])
 
   if (!open) return null
   const sync = getBridge()?.peerSync
@@ -61,7 +64,9 @@ export function PeerPairingDialog() {
         {state?.disabledReason && (
           <p className="mb-3 text-[13px] text-status-error">{state.disabledReason}</p>
         )}
-        {qr && <img src={qr} alt={tr('Peer invite QR')} className="mx-auto mb-3 size-[220px] rounded-xl bg-white p-2" />}
+        {state?.inviteToken && state.inviteExpiresAt !== null && (
+          <PeerInviteCard token={state.inviteToken} expiresAt={state.inviteExpiresAt} className="mx-auto mb-3" />
+        )}
         <div className="flex flex-wrap gap-2">
           <Button size="sm" disabled={busy || !sync} onClick={() => sync && void run(() => sync.start())}>{tr('Listen')}</Button>
           <Button size="sm" disabled={busy || !sync} onClick={() => sync && void run(() => sync.rotateInvite())}>{tr('New invite')}</Button>
@@ -76,6 +81,12 @@ export function PeerPairingDialog() {
           className="mt-1 h-20 w-full rounded-xl border border-line bg-main px-3 py-2 text-[12px] text-ink"
           placeholder="botark://peer-invite?..."
         />
+        {clipboardInvite && clipboardInvite !== token.trim() && (
+          <div className="mt-2 flex items-center justify-between gap-2 text-[12px] text-ink-secondary">
+            <span>{tr('Invite found on the clipboard')}</span>
+            <Button size="sm" onClick={() => setToken(clipboardInvite)}>{tr('Use invite')}</Button>
+          </div>
+        )}
         <div className="mt-2 flex justify-end">
           <Button
             size="sm"

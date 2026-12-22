@@ -1,40 +1,19 @@
 import { useEffect, useState } from 'react'
-import QRCode from 'qrcode'
 import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
 import { useT } from '@/lib/i18n'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { PeerInviteCard } from './PeerInviteCard'
 
 /** Settings tab beside mobile sync. The QR is a peer invite, not a phone pairing code. */
 export function PeerSyncSettingsPanel() {
   const tr = useT()
   const state = usePeerSyncState()
-  const [qr, setQr] = useState('')
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
   const [relayUrl, setRelayUrl] = useState('')
   const [relayEnabled, setRelayEnabled] = useState(false)
   const [relayBusy, setRelayBusy] = useState(false)
-  useEffect(() => {
-    let cancelled = false
-    if (!state?.inviteToken) {
-      setQr('')
-      return
-    }
-    void QRCode.toDataURL(state.inviteToken, {
-      errorCorrectionLevel: 'M',
-      margin: 1,
-      width: 220,
-      color: { dark: '#0f172a', light: '#ffffff' }
-    }).then((url) => {
-      if (!cancelled) setQr(url)
-    }).catch(() => {
-      if (!cancelled) setQr('')
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [state?.inviteToken])
   useEffect(() => {
     setRelayUrl(state?.relay.url ?? '')
     setRelayEnabled(state?.relay.enabled === true)
@@ -87,7 +66,9 @@ export function PeerSyncSettingsPanel() {
           {state.port ? `:${state.port}` : ''}
         </p>
       )}
-      {qr && <img src={qr} alt={tr('Peer invite QR')} className="size-[220px] rounded-xl bg-white p-2" />}
+      {state?.inviteToken && state.inviteExpiresAt !== null && (
+        <PeerInviteCard token={state.inviteToken} expiresAt={state.inviteExpiresAt} />
+      )}
       <ul className="space-y-2">
         {(state?.peers ?? []).map((peer) => (
           <li key={peer.peerId} className="flex items-center justify-between rounded-xl border border-line px-3 py-2">
