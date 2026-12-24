@@ -317,8 +317,13 @@ describe('review regressions', () => {
       allowLoopback: true
     })
     running.push(allFailed)
-    await expect(allFailed.start()).rejects.toMatchObject({ code: 'EADDRINUSE' })
-    expect(allFailed.getState()).toMatchObject({ running: false, port: null, hosts: [] })
+    // Every bind of the requested port is EADDRINUSE, so PeerSync now starts on a free fallback port.
+    const fallback = await allFailed.start()
+    expect(fallback.running).toBe(true)
+    expect(fallback.port).not.toBe(hungPort)
+    expect(fallback.port).toBeGreaterThan(0)
+    expect(fallback.hosts).toEqual(['127.0.0.1'])
+    await allFailed.stop()
     const again = new PeerSyncService({
       directory: partialDir,
       identity: partialIdentity,

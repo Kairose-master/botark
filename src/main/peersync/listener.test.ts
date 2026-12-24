@@ -19,7 +19,7 @@ class FakeHttpServer extends EventEmitter {
   listen(port: number, host: string): this {
     this.listenCalls.push({ port, host })
     setImmediate(() => {
-      const error = httpState.bindError(host)
+      const error = httpState.bindError(host, port)
       if (error) {
         this.emit('error', error)
         return
@@ -48,7 +48,7 @@ class FakeHttpServer extends EventEmitter {
 const httpState = vi.hoisted(() => ({
   servers: [] as FakeHttpServer[],
   nextPort: 45000,
-  bindError: (_host: string): NodeJS.ErrnoException | null => null
+  bindError: (_host: string, _port: number): NodeJS.ErrnoException | null => null
 }))
 
 vi.mock('node:http', async (importOriginal) => {
@@ -172,6 +172,30 @@ describe('PeerSync listener bind fault tolerance (#282)', () => {
     const recovered = await service.start()
     expect(recovered.running).toBe(true)
     expect(recovered.hosts).toEqual(['192.168.1.23', '100.89.42.7'])
+  })
+
+  it('falls back to the next free port only when every bind fails with EADDRINUSE', async () => {
+    httpState.bindError = (_host, port) => port === 38471
+      ? errno('EADDRINUSE', 'listen EADDRINUSE: address already in use 192.168.1.23:38471')
+      : null
+    const service = boot(['192.168.1.23'])
+    const state = await service.start()
+    expect(state.running).toBe(true)
+    expect(state.port).toBe(38472)
+    expect(state.hosts).toEqual(['192.168.1.23'])
+    const invite = decodeInvite(service.rotateInvite().inviteToken!)
+    expect(invite.endpoints).toEqual(['192.168.1.23:38472'])
+    expect(httpState.servers[0]!.closed).toBe(true)
+    expect(httpState.servers[1]!.listening).toBe(true)
+  })
+
+  it('does not fall back when a bind fails with an error other than EADDRINUSE', async () => {
+    httpState.bindError = () => errno('EACCES', 'listen EACCES: permission denied 192.168.1.23:38471')
+    const service = boot(['192.168.1.23'])
+    await expect(service.start()).rejects.toMatchObject({ code: 'EACCES' })
+    expect(httpState.servers).toHaveLength(1)
+    expect(httpState.servers[0]!.closed).toBe(true)
+    expect(service.getState()).toMatchObject({ running: false, port: null, hosts: [] })
   })
 
   it('throws cleanly when no candidate hosts can be bound', async () => {

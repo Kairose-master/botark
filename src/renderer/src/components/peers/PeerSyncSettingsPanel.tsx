@@ -66,6 +66,11 @@ export function PeerSyncSettingsPanel() {
           {state.port ? `:${state.port}` : ''}
         </p>
       )}
+      {state?.running && state.port !== null && (
+        <p className="text-[12px] text-ink-secondary">
+          {tr('PeerSync prefers port 38471. If that port is already in use, it listens on another free port and never uses 19472. Allow the port shown above through the firewall.')}
+        </p>
+      )}
       {state?.inviteToken && state.inviteExpiresAt !== null && (
         <PeerInviteCard token={state.inviteToken} expiresAt={state.inviteExpiresAt} />
       )}

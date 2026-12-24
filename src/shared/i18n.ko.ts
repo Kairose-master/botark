@@ -2724,6 +2724,7 @@ export const KO: Record<string, string> = {
   "Pair another BotArk desktop on your LAN or Tailscale network. Human messages stay on that direct socket. Platform logins never leave this machine.": "LAN이나 Tailscale에 있는 다른 BotArk 데스크톱이랑 페어링해. 사람끼리 보낸 메시지는 그 직접 연결에만 남아. 플랫폼 로그인은 이 컴퓨터를 떠나지 않아.",
   "PeerSync stays disabled until the OS keychain can store the identity. There is no plaintext key file.": "운영체제 키체인이 신원을 저장할 수 있을 때까지 PeerSync는 꺼져 있어. 평문 키 파일은 없어.",
   "No private LAN or Tailscale address is available. PeerSync will not listen on all interfaces.": "쓸 수 있는 사설 LAN이나 Tailscale 주소가 없어. PeerSync는 모든 인터페이스에서 수신하지 않아.",
+  "PeerSync prefers port 38471. If that port is already in use, it listens on another free port and never uses 19472. Allow the port shown above through the firewall.": "PeerSync는 포트 38471을 먼저 써. 그 포트가 이미 사용 중이면 다른 빈 포트로 수신하고, 19472는 쓰지 않아. 위에 나온 포트를 방화벽에서 허용해 줘.",
   "Pending": "대기",
   "Paired": "페어링됨",
   "API client_id": "API client_id",

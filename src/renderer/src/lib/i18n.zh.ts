@@ -1095,6 +1095,7 @@ export const ZH: Record<string, string> = {
   "Pair another BotArk desktop on your LAN or Tailscale network. Human messages stay on that direct socket. Platform logins never leave this machine.": "在局域网或 Tailscale 上配对另一台 BotArk 桌面。人类消息只走这条直连。平台登录不会离开这台机器。",
   "PeerSync stays disabled until the OS keychain can store the identity. There is no plaintext key file.": "在系统钥匙串能够保存身份之前，PeerSync 保持关闭。不会写入明文密钥文件。",
   "No private LAN or Tailscale address is available. PeerSync will not listen on all interfaces.": "没有可用的专用局域网或 Tailscale 地址。PeerSync 不会在所有网卡上监听。",
+  "PeerSync prefers port 38471. If that port is already in use, it listens on another free port and never uses 19472. Allow the port shown above through the firewall.": "PeerSync 优先使用 38471 端口。如果该端口已被占用，会改用其他空闲端口，并且不会使用 19472。请在防火墙中放行上方显示的端口。",
   "Pending": "待接受",
   "Paired": "已配对",
   "Start": "开始",

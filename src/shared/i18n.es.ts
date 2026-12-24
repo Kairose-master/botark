@@ -2595,6 +2595,7 @@ export const ES: Record<string, string> = {
   "Pair another BotArk desktop on your LAN or Tailscale network. Human messages stay on that direct socket. Platform logins never leave this machine.": "Empareja otro escritorio BotArk en tu LAN o red Tailscale. Los mensajes humanos se quedan en ese socket directo. Los inicios de sesión de las plataformas no salen de esta máquina.",
   "PeerSync stays disabled until the OS keychain can store the identity. There is no plaintext key file.": "PeerSync permanece desactivado hasta que el llavero del sistema pueda guardar la identidad. No hay un archivo de clave en texto plano.",
   "No private LAN or Tailscale address is available. PeerSync will not listen on all interfaces.": "No hay una dirección LAN privada ni de Tailscale. PeerSync no escuchará en todas las interfaces.",
+  "PeerSync prefers port 38471. If that port is already in use, it listens on another free port and never uses 19472. Allow the port shown above through the firewall.": "PeerSync prefiere el puerto 38471. Si ese puerto ya está en uso, escucha en otro puerto libre y nunca usa el 19472. Permite en el firewall el puerto que se muestra arriba.",
   "Pending": "Pendiente",
   "Paired": "Emparejado",
   "Start": "Iniciar",

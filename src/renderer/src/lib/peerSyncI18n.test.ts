@@ -35,6 +35,7 @@ const PEER_STRINGS = [
   'Pair another BotArk desktop on your LAN or Tailscale network. Human messages stay on that direct socket. Platform logins never leave this machine.',
   'PeerSync stays disabled until the OS keychain can store the identity. There is no plaintext key file.',
   'No private LAN or Tailscale address is available. PeerSync will not listen on all interfaces.',
+  'PeerSync prefers port 38471. If that port is already in use, it listens on another free port and never uses 19472. Allow the port shown above through the firewall.',
   'Pending',
   'Paired',
   'Revoked',

@@ -2723,6 +2723,7 @@ export const CA: Record<string, string> = {
   "Pair another BotArk desktop on your LAN or Tailscale network. Human messages stay on that direct socket. Platform logins never leave this machine.": "Vincula un altre escriptori BotArk a la LAN o a Tailscale. Els missatges humans es queden en aquest sòcol directe. Els inicis de sessió de les plataformes no surten d'aquesta màquina.",
   "PeerSync stays disabled until the OS keychain can store the identity. There is no plaintext key file.": "PeerSync continua desactivat fins que el clauer del sistema pugui desar la identitat. No hi ha cap fitxer de clau en text pla.",
   "No private LAN or Tailscale address is available. PeerSync will not listen on all interfaces.": "No hi ha cap adreça LAN privada ni de Tailscale. PeerSync no escoltarà a totes les interfícies.",
+  "PeerSync prefers port 38471. If that port is already in use, it listens on another free port and never uses 19472. Allow the port shown above through the firewall.": "PeerSync prefereix el port 38471. Si aquest port ja està en ús, escolta en un altre port lliure i no fa servir mai el 19472. Permet al tallafoc el port que es mostra a dalt.",
   "Pending": "Pendent",
   "Paired": "Vinculat",
   "API client_id": "API client_id",
