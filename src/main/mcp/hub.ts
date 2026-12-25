@@ -60,7 +60,19 @@ import {
   saveScopeDirectory,
   setPersistedServerAutoStart
 } from './mcpStore'
-import { fileTools, workspaceFile } from './workspaceFiles'
+import { fileTools, projectFile, workspaceFile } from './workspaceFiles'
+import { getProjectStore } from '../projects/projectIpc'
+import { isProjectTool, projectFileTools, projectToolBase, type Project } from '@shared/projects'
+
+/** The project attached to (or defaulted for) a hub scope; never throws. */
+function scopeProject(scopeId: string, external?: boolean): Project | undefined {
+  if (scopeId === GLOBAL_SCOPE) return undefined
+  try {
+    return getProjectStore().forScope(scopeId, { external })
+  } catch {
+    return undefined
+  }
+}
 
 const GLOBAL_SCOPE = '__global__'
 const CONNECT_TIMEOUT_MS = process.env['VITEST'] ? 2_500 : 12_000
@@ -285,9 +297,10 @@ function view(
   const entries = effectiveEntries(scopeId, binding)
   const externalTools = Array.from(advertisedTools(entries).values(), ({ tool }) => tool)
   const credentialTools = getCredentialWorkspaceTools()
+  const projectTools = scopeProject(scopeId) ? projectFileTools : []
   const tools = binding?.root
-    ? [...fileTools, ...credentialTools, ...externalTools]
-    : [...credentialTools, ...externalTools]
+    ? [...fileTools, ...projectTools, ...credentialTools, ...externalTools]
+    : [...projectTools, ...credentialTools, ...externalTools]
   return {
     ...(binding?.root ? { directory: binding.root, trusted: binding.trusted } : {}),
     persistedCount,
@@ -690,10 +703,11 @@ async function invoke(
   tool: string,
   args: Record<string, unknown>,
   recipient: string,
-  caller?: { botId?: string; accountId?: string }
+  caller?: { botId?: string; accountId?: string; external?: boolean }
 ): Promise<string | CallToolResult> {
   await ensureHydrated()
   if (disposedScopes.has(scopeId)) throw new Error('工作区已关闭')
+  if (isProjectTool(tool)) return invokeProjectTool(win, scopeId, tool, args, recipient, caller?.external === true)
   const credentialResult = await runCredentialWorkspaceTool(scopeId, tool, args, caller, recipient)
   if (credentialResult !== undefined) return credentialResult
   const binding = scopes.get(scopeId)
@@ -751,6 +765,40 @@ async function invoke(
   if (decision === 'always') rememberToolApprovals([approvalKey])
 
   return await clientAtStart.callTool({ name: remoteName, arguments: args }) as CallToolResult
+}
+
+/**
+ * Project tools. The owner added the folders and attached the project, so
+ * list/read/search run without a card — except when the room mirrors to an
+ * outside audience. Writes always show the existing approval card and are
+ * never remembered.
+ */
+async function invokeProjectTool(
+  win: BrowserWindow,
+  scopeId: string,
+  tool: string,
+  args: Record<string, unknown>,
+  recipient: string,
+  external: boolean
+): Promise<string> {
+  const project = scopeProject(scopeId, external)
+  if (!project) throw new Error('No project is attached to this chat')
+  const base = projectToolBase(tool)
+  const sources = project.sources
+  const assertProject = () => {
+    const current = scopeProject(scopeId, external)
+    if (!current || current.id !== project.id || current.sources !== sources) throw new Error('Project changed during the request')
+    if (disposedScopes.has(scopeId)) throw new Error('工作区已关闭')
+  }
+  if (base === 'write' || base === 'patch' || external) {
+    await approve(
+      win,
+      nativeDisplayCopy('{0} 请求使用 {1}', '{0} is requesting permission to use {1}', [recipient, tool]),
+      nativeDisplayCopy('项目：{0}\n参数：{1}', 'Project: {0}\nArguments: {1}', [project.name, JSON.stringify(args, null, 2)])
+    )
+    assertProject()
+  }
+  return projectFile(sources, base, args, assertProject)
 }
 
 function toolResultText(result: string | CallToolResult): string {
@@ -1740,7 +1788,8 @@ export function registerWorkspaceIpc(owner: () => BrowserWindow | null) {
         request.caller && typeof request.caller === 'object'
           ? {
               ...(typeof request.caller.botId === 'string' ? { botId: request.caller.botId.slice(0, 160) } : {}),
-              ...(typeof request.caller.accountId === 'string' ? { accountId: request.caller.accountId.slice(0, 160) } : {})
+              ...(typeof request.caller.accountId === 'string' ? { accountId: request.caller.accountId.slice(0, 160) } : {}),
+              ...(request.caller.external === true ? { external: true } : {})
             }
           : undefined
       return toolResultText(await invoke(win, scopeId, request.tool, request.args, request.recipient, caller))

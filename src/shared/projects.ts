@@ -1,0 +1,205 @@
+/**
+ * Projects — a set of local folders/files plus instructions that the owner can
+ * attach to local rooms and 1:1 bot chats.
+ *
+ * Projects reuse the workspace file tools (`src/main/mcp/workspaceFiles.ts`):
+ * the `project_*` tools below are the same list/read/search/write/patch tools,
+ * addressed through a virtual path `<source name>/<relative path>`.
+ *
+ * Content never leaves the machine on its own. A bot only receives a short
+ * brief (name, instructions, a file index, latest results) and whatever files
+ * it reads through the tools. PeerSync rooms (other people) never resolve a
+ * project; the owner can only share chosen files by hand.
+ */
+import type { WorkspaceTool } from './workspace'
+
+export interface ProjectSource {
+  id: string
+  /** Absolute path as picked by the owner (canonicalised when added). */
+  path: string
+  kind: 'folder' | 'file'
+  /** Unique within the project; the first segment of every project path. */
+  label: string
+}
+
+export interface Project {
+  id: string
+  name: string
+  instructions: string
+  sources: ProjectSource[]
+  /** Short free-text "latest results" note. Extension point for a later results list. */
+  latestResults?: string
+  createdAt: number
+  updatedAt: number
+}
+
+/**
+ * Where a project can be attached. `peer` exists so PeerSync code can ask and
+ * always get "no project": peer rooms are never attached and never get the
+ * default.
+ */
+export type ProjectTarget =
+  | { kind: 'room'; id: string; /** Room mirrors to an outside audience (e.g. Slack). */ external?: boolean }
+  | { kind: 'chat'; botId: string }
+  | { kind: 'peer'; roomId: string }
+
+export interface ProjectsState {
+  projects: Project[]
+  /** targetKey -> projectId. An empty string means "no project" (opts out of the default). */
+  attachments: Record<string, string>
+  defaultProjectId?: string
+}
+
+/** How the bot on a turn can reach project files. */
+export type ProjectToolAccess = 'tools' | 'manual'
+
+export interface ProjectBrief {
+  projectId: string
+  name: string
+  text: string
+  /** True when the project came from the app default rather than an explicit attachment. */
+  viaDefault: boolean
+}
+
+export interface ProjectFileEntry {
+  /** Virtual path: `<source label>/<relative path>`. */
+  path: string
+  directory: boolean
+}
+
+export type ProjectsRequest =
+  | { op: 'list' }
+  | { op: 'create'; name: string }
+  | { op: 'update'; id: string; name?: string; instructions?: string; latestResults?: string }
+  | { op: 'delete'; id: string }
+  | { op: 'addSource'; id: string; kind: 'folder' | 'file' }
+  | { op: 'removeSource'; id: string; sourceId: string }
+  | { op: 'attach'; target: ProjectTarget; projectId: string | null }
+  | { op: 'setDefault'; projectId: string | null }
+  | { op: 'brief'; target: ProjectTarget; access: ProjectToolAccess }
+  | { op: 'files'; id: string; path?: string }
+  | { op: 'readFile'; id: string; path: string }
+  | { op: 'sharePeer'; id: string; paths: string[] }
+
+export interface ProjectsBridge {
+  request(request: ProjectsRequest): Promise<unknown>
+}
+
+export const PROJECTS_CHANNEL = 'botark:projects'
+
+export const PROJECT_TOOL_PREFIX = 'project_'
+
+const projectPath = {
+  type: 'string',
+  description: 'Project path: the source name first, e.g. "docs/readme.md". Use "." to list the project sources.'
+}
+function projectTool(name: string, description: string, fields: string[]): WorkspaceTool {
+  return {
+    name: PROJECT_TOOL_PREFIX + name,
+    description,
+    inputSchema: {
+      type: 'object',
+      properties: Object.fromEntries(fields.map((key) => [key, key === 'path' ? projectPath : { type: 'string' }])),
+      required: fields,
+      additionalProperties: false
+    }
+  }
+}
+
+export const projectFileTools: WorkspaceTool[] = [
+  projectTool('list', 'List entries in a project folder.', ['path']),
+  projectTool('read', 'Read a UTF-8 text file from the project (up to 96 KiB).', ['path']),
+  projectTool('search', 'Find matching file names in the project.', ['path', 'query']),
+  projectTool('write', 'Create or replace a UTF-8 text file in the project after approval.', ['path', 'text']),
+  projectTool('patch', 'Replace one exact, unique piece of text in a project file after approval.', ['path', 'before', 'after'])
+]
+
+export function isProjectTool(name: string): boolean {
+  return projectFileTools.some((tool) => tool.name === name)
+}
+
+/** The workspace tool behind a project tool (`project_read` -> `read`). */
+export function projectToolBase(name: string): string {
+  return name.startsWith(PROJECT_TOOL_PREFIX) ? name.slice(PROJECT_TOOL_PREFIX.length) : name
+}
+
+export function projectTargetKey(target: ProjectTarget): string | undefined {
+  if (target.kind === 'room') return target.id ? `room:${target.id}` : undefined
+  if (target.kind === 'chat') return target.botId ? `chat:${target.botId}` : undefined
+  return undefined
+}
+
+/**
+ * Map a workspace hub scope to a project target. Rooms use the room id as the
+ * scope; 1:1 chats use `<botId>:<accountId>`. The global scope has no target.
+ */
+export function projectTargetForScope(scope: string): ProjectTarget | undefined {
+  const id = (scope || '').trim()
+  if (!id || id === '__global__') return undefined
+  const colon = id.indexOf(':')
+  if (colon > 0) return { kind: 'chat', botId: id.slice(0, colon) }
+  return { kind: 'room', id }
+}
+
+/** Which project applies to a target: explicit attachment first, then the app default. */
+export function resolveProjectFor(
+  state: ProjectsState,
+  target: ProjectTarget | undefined
+): { project: Project; viaDefault: boolean } | undefined {
+  if (!target || target.kind === 'peer') return undefined
+  const key = projectTargetKey(target)
+  if (!key) return undefined
+  const byId = (id: string | undefined) => (id ? state.projects.find((p) => p.id === id) : undefined)
+  if (Object.hasOwn(state.attachments, key)) {
+    const explicit = byId(state.attachments[key])
+    return explicit ? { project: explicit, viaDefault: false } : undefined
+  }
+  // The default covers the owner's own chats only, never rooms mirrored to other people.
+  if (target.kind === 'room' && target.external) return undefined
+  const fallback = byId(state.defaultProjectId)
+  return fallback ? { project: fallback, viaDefault: true } : undefined
+}
+
+const BRIEF_INSTRUCTIONS_MAX = 1200
+const BRIEF_RESULTS_MAX = 600
+const BRIEF_INDEX_MAX = 40
+export const PROJECT_BRIEF_OPEN = '<botark-project>'
+export const PROJECT_BRIEF_CLOSE = '</botark-project>'
+
+function clip(text: string, max: number): string {
+  const clean = text.trim()
+  return clean.length > max ? clean.slice(0, max).trimEnd() + ' …' : clean
+}
+
+/**
+ * The short per-turn project brief. Never includes file contents: only the
+ * name, instructions, a bounded file index, and the latest results note.
+ */
+export function formatProjectBrief(project: Project, index: readonly ProjectFileEntry[], access: ProjectToolAccess): string {
+  const lines = [PROJECT_BRIEF_OPEN, `Project: ${clip(project.name, 120)}`]
+  if (project.instructions.trim()) lines.push(`Instructions: ${clip(project.instructions, BRIEF_INSTRUCTIONS_MAX)}`)
+  if (index.length) {
+    lines.push('Files:')
+    for (const entry of index.slice(0, BRIEF_INDEX_MAX)) lines.push(`- ${entry.path}${entry.directory ? '/' : ''}`)
+    if (index.length > BRIEF_INDEX_MAX) lines.push(`- … ${index.length - BRIEF_INDEX_MAX} more`)
+  } else {
+    lines.push('Files: (none added)')
+  }
+  if (project.latestResults?.trim()) lines.push(`Latest results: ${clip(project.latestResults, BRIEF_RESULTS_MAX)}`)
+  lines.push(
+    access === 'tools'
+      ? 'To open a file, use the project_list, project_read, or project_search tools with the paths above. Writes need the owner’s approval.'
+      : 'You cannot open these files yourself here. Ask the owner to attach a file if you need its contents.'
+  )
+  lines.push(PROJECT_BRIEF_CLOSE)
+  return lines.join('\n')
+}
+
+/** Remove a project brief block from text (e.g. when a provider echoes the prompt back in history). */
+export function stripProjectBrief(text: string): string {
+  const start = text.indexOf(PROJECT_BRIEF_OPEN)
+  if (start < 0) return text
+  const end = text.indexOf(PROJECT_BRIEF_CLOSE, start)
+  if (end < 0) return text
+  return (text.slice(0, start) + text.slice(end + PROJECT_BRIEF_CLOSE.length)).replace(/^\s+/, '')
+}

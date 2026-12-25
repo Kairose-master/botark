@@ -54,6 +54,7 @@ import { TRANSCRIPT_EXPORT_CHANNEL } from '@shared/transcriptExport'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
 import { WORKSPACE_CHANNEL } from '@shared/workspace'
 import { WORKSPACE_PORTAL_CHANNEL } from '@shared/workspacePortal'
+import { PROJECTS_CHANNEL } from '@shared/projects'
 import { contextBridge, ipcRenderer } from 'electron'
 import type { BotHubBridge } from '@shared/bridge'
 import {
@@ -406,6 +407,9 @@ const bridge: BotHubBridge = {
   },
   workspacePortal: {
     manage: (request) => ipcRenderer.invoke(WORKSPACE_PORTAL_CHANNEL, request)
+  },
+  projects: {
+    request: (request) => ipcRenderer.invoke(PROJECTS_CHANNEL, request)
   },
   dispatchMcp: {
     request: (request) => ipcRenderer.invoke(DISPATCH_MCP_CHANNEL, request),

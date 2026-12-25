@@ -1,0 +1,79 @@
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { app, dialog, ipcMain, type BrowserWindow } from 'electron'
+import { nativeDisplayCopy } from '../nativeDisplayCopy'
+import { PROJECTS_CHANNEL, type ProjectsRequest, type ProjectTarget } from '@shared/projects'
+import { ProjectStore } from './projectStore'
+
+let store: ProjectStore | undefined
+
+export function getProjectStore(): ProjectStore {
+  store ??= new ProjectStore(join(app.getPath('userData'), 'projects.json'), homedir())
+  return store
+}
+
+/** Test hook. */
+export function setProjectStoreForTests(next: ProjectStore | undefined): void {
+  store = next
+}
+
+function cleanTarget(raw: unknown): ProjectTarget {
+  const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  const id = (key: string) => (typeof value[key] === 'string' ? (value[key] as string).slice(0, 200) : '')
+  if (value['kind'] === 'room') return { kind: 'room', id: id('id'), ...(value['external'] === true ? { external: true } : {}) }
+  if (value['kind'] === 'chat') return { kind: 'chat', botId: id('botId') }
+  return { kind: 'peer', roomId: id('roomId') }
+}
+
+export async function handleProjectsRequest(request: ProjectsRequest, win: BrowserWindow | null): Promise<unknown> {
+  const projects = getProjectStore()
+  switch (request.op) {
+    case 'list':
+      return projects.snapshot()
+    case 'create':
+      projects.create(request.name)
+      return projects.snapshot()
+    case 'update':
+      return projects.update(request.id, request)
+    case 'delete':
+      return projects.delete(request.id)
+    case 'addSource': {
+      if (!win) throw new Error('Desktop window required')
+      const folder = request.kind === 'folder'
+      const pick = await dialog.showOpenDialog(win, {
+        title: folder
+          ? nativeDisplayCopy('添加项目文件夹', 'Add a project folder')
+          : nativeDisplayCopy('添加项目文件', 'Add a project file'),
+        properties: folder ? ['openDirectory'] : ['openFile']
+      })
+      if (pick.canceled || !pick.filePaths[0]) return projects.snapshot()
+      return projects.addSource(request.id, pick.filePaths[0], request.kind)
+    }
+    case 'removeSource':
+      return projects.removeSource(request.id, request.sourceId)
+    case 'attach':
+      return projects.attach(cleanTarget(request.target), request.projectId)
+    case 'setDefault':
+      return projects.setDefault(request.projectId)
+    case 'brief':
+      return projects.brief(cleanTarget(request.target), request.access === 'tools' ? 'tools' : 'manual')
+    case 'files':
+      return projects.files(request.id, request.path)
+    case 'readFile':
+      return projects.readFile(request.id, request.path)
+    case 'sharePeer':
+      return projects.sharePeer(request.id, Array.isArray(request.paths) ? request.paths : [])
+    default:
+      throw new Error('Unknown project request')
+  }
+}
+
+export function registerProjectsIpc(owner: () => BrowserWindow | null): void {
+  ipcMain.handle(PROJECTS_CHANNEL, async (event, request: ProjectsRequest) => {
+    const win = owner()
+    if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) {
+      throw new Error('Desktop window required')
+    }
+    return handleProjectsRequest(request, win)
+  })
+}

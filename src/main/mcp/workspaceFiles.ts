@@ -97,6 +97,261 @@ async function editFile(
   return `Saved ${relative(root, dest)}`
 }
 
+const SAFE_ENV_TEMPLATE_RE = /^\.env\.(example|sample|template|dist)$/i
+const SENSITIVE_DIR_SEGMENTS = new Set(['.git', '.ssh', '.aws', '.gnupg', '.kube'])
+const SENSITIVE_EXACT_NAMES = new Set([
+  '.env',
+  '.npmrc',
+  '.pypirc',
+  '.netrc',
+  '.htpasswd',
+  '.dockercfg',
+  '.git-credentials',
+  'id_rsa',
+  'id_ed25519',
+  'id_ecdsa',
+  'id_dsa',
+  'credentials.json',
+  'secrets.json',
+  'secrets.yaml',
+  'secrets.yml'
+])
+const SENSITIVE_EXT_RE = /\.(pem|key|p12|pfx|jks|kdbx)$/i
+const SENSITIVE_NAME_RE = /^(id_(rsa|ed25519|ecdsa|dsa)\..+|service-account.*\.json|.*credentials.*\.json)$/i
+
+export function normalizePortalRelPath(raw: string): string {
+  const normalized = raw.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
+  return normalized || '.'
+}
+
+/** Credential, key, and VCS paths the workspace portal never serves. */
+export function isSensitivePortalPath(rawPath: string): boolean {
+  const normalized = normalizePortalRelPath(rawPath)
+  if (normalized === '.') return false
+  const segments = normalized.split('/').filter(Boolean)
+  for (const seg of segments) {
+    const lower = seg.toLowerCase()
+    if (SENSITIVE_DIR_SEGMENTS.has(lower)) return true
+  }
+  const base = segments[segments.length - 1] ?? ''
+  const lowerBase = base.toLowerCase()
+  if (lowerBase.startsWith('.env.') && !SAFE_ENV_TEMPLATE_RE.test(lowerBase)) return true
+  if (SENSITIVE_EXACT_NAMES.has(lowerBase)) return true
+  if (SENSITIVE_EXT_RE.test(lowerBase)) return true
+  if (SENSITIVE_NAME_RE.test(lowerBase)) return true
+  return false
+}
+
+// Projects are attached to many chats at once, so they refuse a wider set by default:
+// wallet data and backups, seed phrases, keystores, tokens, and other secret stores.
+const PROJECT_SENSITIVE_DIR_SEGMENTS = new Set([
+  '.electrum', '.bitcoin', '.ethereum', '.solana', 'solana', 'keystore', 'keystores', '.password-store',
+  '.docker', '.gcloud', '.azure', 'gcloud', 'wallets', 'wallet'
+])
+const PROJECT_SENSITIVE_NAME_RE = new RegExp([
+  String.raw`^wallet\.dat$`,
+  String.raw`.*\.wallet$`,
+  String.raw`.*wallet.*\.(json|dat|bak|backup|txt|key)$`,
+  String.raw`^utc--.*`,
+  String.raw`.*mnemonic.*`,
+  String.raw`.*(seed|recovery)[-_ .]?(phrase|words|key|backup).*`,
+  String.raw`.*private[-_ .]?key.*`,
+  String.raw`^keypair\.json$`,
+  String.raw`^client_secret.*\.json$`,
+  String.raw`.*\.env$`,
+  String.raw`^\.env\..*`,
+  String.raw`^secrets?(\..*)?$`,
+  String.raw`.*\.secrets?$`,
+  String.raw`^tokens?\.json$`,
+  String.raw`^auth\.json$`,
+  String.raw`^\.pgpass$`,
+  String.raw`^\.my\.cnf$`,
+  String.raw`^.*\.(ppk|keystore|asc|gpg|age|ovpn|keychain|keychain-db|kdb|wallet)$`
+].join('|'), 'i')
+
+/** Sensitive paths for projects: everything the portal blocks plus wallets, seeds, keystores and tokens. */
+export function isSensitiveProjectPath(rawPath: string): boolean {
+  if (isSensitivePortalPath(rawPath)) return true
+  const normalized = normalizePortalRelPath(rawPath)
+  if (normalized === '.') return false
+  const segments = normalized.split('/').filter(Boolean)
+  for (const seg of segments.slice(0, -1)) {
+    if (PROJECT_SENSITIVE_DIR_SEGMENTS.has(seg.toLowerCase())) return true
+  }
+  const base = segments[segments.length - 1] ?? ''
+  if (SAFE_ENV_TEMPLATE_RE.test(base)) return false
+  return PROJECT_SENSITIVE_DIR_SEGMENTS.has(base.toLowerCase()) || PROJECT_SENSITIVE_NAME_RE.test(base)
+}
+
+export interface ProjectRootSource {
+  label: string
+  path: string
+  kind: 'folder' | 'file'
+}
+
+const TRUNCATED = '… (listing truncated)'
+const PROJECT_BASE_TOOLS = new Set(['list', 'read', 'search', 'write', 'patch'])
+
+function splitProjectPath(raw: string): { label?: string; rest: string } {
+  const normalized = raw.replace(/\\/g, '/').trim()
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized) || normalized.startsWith('~')) {
+    throw new Error('Use a project path that starts with a source name')
+  }
+  const segments = normalized.split('/').filter((segment) => segment && segment !== '.')
+  if (segments.includes('..')) throw new Error('Path is outside the project')
+  if (!segments.length) return { rest: '' }
+  return { label: segments[0], rest: segments.slice(1).join('/') }
+}
+
+function sourceFor(sources: readonly ProjectRootSource[], label: string): ProjectRootSource {
+  const source = sources.find((s) => s.label === label) ??
+    sources.find((s) => s.label.toLowerCase() === label.toLowerCase())
+  if (!source) throw new Error('Path is outside the project')
+  return source
+}
+
+async function folderRoot(source: ProjectRootSource): Promise<string> {
+  const root = await realpath(source.path)
+  const info = await lstat(root)
+  if (!info.isDirectory()) throw new Error('Project folder is no longer available')
+  return root
+}
+
+/** A file source must still be the same regular file, not a link to somewhere else. */
+async function fileSourcePath(source: ProjectRootSource): Promise<string> {
+  const info = await lstat(source.path)
+  if (!info.isFile()) throw new Error('Project file is no longer available')
+  const canonical = await realpath(source.path)
+  if (canonical !== source.path) throw new Error('Project file is no longer available')
+  return canonical
+}
+
+function toProjectLines(label: string, listing: string): string[] {
+  const out: string[] = []
+  for (const line of listing.split('\n')) {
+    if (!line) continue
+    if (line === TRUNCATED) {
+      out.push(line)
+      continue
+    }
+    const rel = line.split(sep).join('/')
+    if (isSensitiveProjectPath(rel.replace(/\/$/, ''))) continue
+    out.push(`${label}/${rel}`)
+  }
+  return out
+}
+
+/**
+ * Workspace file tools over a project's added folders and files.
+ *
+ * Paths are virtual: `<source label>/<relative path>`. Every folder access goes
+ * through {@link workspaceFile} with that folder as the root, so symlink and
+ * `..` escapes are refused the same way as in room workspaces. Sensitive files
+ * are refused before any read or write.
+ */
+export async function projectFile(
+  sources: readonly ProjectRootSource[],
+  name: string,
+  args: Record<string, unknown>,
+  assertCurrent?: () => void
+): Promise<string> {
+  if (!PROJECT_BASE_TOOLS.has(name)) throw new Error('Unknown project tool')
+  const { label, rest } = splitProjectPath(field(args, 'path'))
+  const editing = name === 'write' || name === 'patch'
+  const query = name === 'search' ? field(args, 'query').toLowerCase() : ''
+  if (!label) {
+    if (name === 'read' || editing) throw new Error('Select a file inside the project')
+    if (name === 'list') return sources.map((s) => s.label + (s.kind === 'folder' ? '/' : '')).join('\n')
+    const found: string[] = []
+    for (const source of sources) {
+      if (source.kind === 'file') {
+        if (source.label.toLowerCase().includes(query)) found.push(source.label)
+        continue
+      }
+      if (source.label.toLowerCase().includes(query)) found.push(source.label + '/')
+      try {
+        const root = await folderRoot(source)
+        found.push(...toProjectLines(source.label, await workspaceFile(root, 'search', { path: '.', query }, assertCurrent)))
+      } catch { /* an unavailable folder adds nothing */ }
+      if (found.length >= 200) return [...found.slice(0, 200), TRUNCATED].join('\n')
+    }
+    return found.join('\n')
+  }
+  const source = sourceFor(sources, label)
+  const virtual = rest ? `${source.label}/${rest}` : source.label
+  if (rest && isSensitiveProjectPath(rest)) throw new Error('This file is protected and cannot be opened in a project')
+  if (source.kind === 'file') {
+    if (rest) throw new Error('Path is outside the project')
+    if (isSensitiveProjectPath(basename(source.path))) throw new Error('This file is protected and cannot be opened in a project')
+    if (name === 'list') return source.label
+    if (name === 'search') return source.label.toLowerCase().includes(query) ? source.label : ''
+    const file = await fileSourcePath(source)
+    const result = await workspaceFile(dirname(file), name, { ...args, path: basename(file) }, assertCurrent)
+    return editing ? `Saved ${virtual}` : result
+  }
+  const root = await folderRoot(source)
+  if (name === 'read') {
+    // The lexical name was checked above; also check where a link inside the folder points.
+    const canonical = await realpath(resolve(root, rest || '.'))
+    within(root, canonical)
+    if (isSensitiveProjectPath(relative(root, canonical).split(sep).join('/'))) {
+      throw new Error('This file is protected and cannot be opened in a project')
+    }
+  }
+  if (editing && !rest) throw new Error('Select a file inside the project')
+  const result = await workspaceFile(root, name, { ...args, path: rest || '.' }, assertCurrent)
+  if (name === 'list' || name === 'search') return toProjectLines(source.label, result).join('\n')
+  return editing ? `Saved ${virtual}` : result
+}
+
+/** A bounded index for the project brief: each source and the top level of each folder. */
+export async function projectIndex(
+  sources: readonly ProjectRootSource[],
+  max = 40
+): Promise<Array<{ path: string; directory: boolean }>> {
+  const index: Array<{ path: string; directory: boolean }> = []
+  for (const source of sources) {
+    if (source.kind === 'file') {
+      if (!isSensitiveProjectPath(basename(source.path))) index.push({ path: source.label, directory: false })
+      continue
+    }
+    index.push({ path: source.label, directory: true })
+    let listing = ''
+    try {
+      listing = await workspaceFile(await folderRoot(source), 'list', { path: '.' })
+    } catch { continue }
+    for (const line of toProjectLines(source.label, listing)) {
+      if (line === TRUNCATED) continue
+      index.push({ path: line.replace(/\/$/, ''), directory: line.endsWith('/') })
+      if (index.length >= max * 2) break
+    }
+  }
+  return index
+}
+
+/**
+ * Validate a folder or file the owner wants to add and return its canonical
+ * path. Refuses the filesystem root, the home folder itself, and sensitive
+ * locations such as ~/.ssh or a wallet backup.
+ */
+export async function assertAddableProjectSource(path: string, kind: 'folder' | 'file', home: string): Promise<string> {
+  if (!isAbsolute(path)) throw new Error('Choose an absolute path')
+  const canonical = await realpath(path)
+  const info = await lstat(canonical)
+  if (kind === 'folder' ? !info.isDirectory() : !info.isFile()) {
+    throw new Error(kind === 'folder' ? 'Choose a folder' : 'Choose a file')
+  }
+  const parsedRoot = resolve(canonical, '/')
+  let canonicalHome = home
+  try { canonicalHome = await realpath(home) } catch { /* keep as given */ }
+  if (canonical === parsedRoot || canonical === canonicalHome) {
+    throw new Error('Choose a smaller folder than the whole disk or home folder')
+  }
+  const rel = canonical.slice(parsedRoot.length).split(sep).join('/')
+  if (isSensitiveProjectPath(rel)) throw new Error('This location holds keys or secrets and cannot be added to a project')
+  return canonical
+}
+
 export async function workspaceFile(
   root: string,
   name: string,

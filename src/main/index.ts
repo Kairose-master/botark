@@ -3,6 +3,7 @@ import { getNativeDisplayLocale, setNativeDisplayLocale } from './nativeDisplayC
 import { registerSlackIpc, stopSlack } from './slack/slackIpc'
 import { registerWorkspaceIpc, stopWorkspaces } from './mcp/hub'
 import { registerWorkspacePortalIpc, stopWorkspacePortals } from './mcp/workspacePortal'
+import { registerProjectsIpc } from './projects/projectIpc'
 import { disposeCredentialBroker, registerCredentialVaultIpc } from './credentials/credentialIpc'
 import { maybeStartDispatchConnectorFromEnv, registerDispatchMcpIpc, stopDispatchConnector } from './mcp/dispatchIpc'
 import { join } from 'node:path'
@@ -350,6 +351,7 @@ app.whenReady().then(async () => {
   registerVaultIpc()
   registerWorkspaceIpc(() => mainWindow)
   registerWorkspacePortalIpc(() => mainWindow)
+  registerProjectsIpc(() => mainWindow)
   registerDispatchMcpIpc(() => mainWindow)
   registerCredentialVaultIpc(() => mainWindow)
   void maybeStartDispatchConnectorFromEnv()

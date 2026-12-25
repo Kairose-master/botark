@@ -115,7 +115,8 @@ export type WorkspaceRequest =
       tool: string
       args: Record<string, unknown>
       recipient: string
-      caller?: { botId?: string; accountId?: string }
+      /** `external`: the room mirrors to an outside audience, so project reads also need approval. */
+      caller?: { botId?: string; accountId?: string; external?: boolean }
     }
   | { op: 'hermes'; accountId: string; configPath?: string }
 
@@ -139,7 +140,7 @@ export interface WorkspaceBridge {
     tool: string,
     args: Record<string, unknown>,
     recipient: string,
-    caller?: { botId?: string; accountId?: string }
+    caller?: { botId?: string; accountId?: string; external?: boolean }
   ): Promise<string>
 }
 
