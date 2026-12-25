@@ -103,8 +103,12 @@ export type ProjectsRequest =
   /** A bot turn finished in `target`; keep a short summary in its project. Resolves to whether it was kept. */
   | { op: 'collect'; target: ProjectTarget; botId: string; botName?: string; sourceName: string; text: string }
   | { op: 'deleteResult'; id: string; resultId: string }
-  /** `botId`: the room member taking the turn (1:1 chats carry it in the target). */
-  | { op: 'brief'; target: ProjectTarget; access: ProjectToolAccess; botId?: string }
+  /**
+   * `botId`: the room member taking the turn (1:1 chats carry it in the target).
+   * `scope`: a 1:1 chat's hub scope (`<botId>:<accountId>`); `tools` access there
+   * holds only while that scope's bot can reach the project tools.
+   */
+  | { op: 'brief'; target: ProjectTarget; access: ProjectToolAccess; botId?: string; scope?: string }
   | { op: 'files'; id: string; path?: string }
   | { op: 'readFile'; id: string; path: string }
   | { op: 'sharePeer'; id: string; paths: string[] }

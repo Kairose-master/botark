@@ -44,5 +44,8 @@ export const PROJECTS_STRINGS = [
   'Collected results',
   'Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.',
   'No results yet',
-  'Delete result'
+  'Delete result',
+  'Hermes is connected to this chat’s project files.',
+  'Connect Hermes so it can read this project’s files itself, without a workspace folder. It reaches only the project’s added folders and files. Reload Hermes after connecting.',
+  'Connect Hermes to project files'
 ] as const

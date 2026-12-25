@@ -3234,4 +3234,7 @@ export const CA: Record<string, string> = {
   "Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.": "Resums breus dels torns acabats a les sales i xats que fan servir aquest projecte. Els altres xats veuen els més recents al seu resum. Mai no es recullen de sales de PeerSync ni de Slack.",
   "No results yet": "Encara no hi ha resultats",
   "Delete result": "Elimina el resultat",
+  "Hermes is connected to this chat’s project files.": "Hermes està connectat als fitxers del projecte d’aquest xat.",
+  "Connect Hermes so it can read this project’s files itself, without a workspace folder. It reaches only the project’s added folders and files. Reload Hermes after connecting.": "Connecta Hermes perquè llegeixi ell mateix els fitxers d’aquest projecte, sense carpeta d’espai de treball. Només arriba a les carpetes i fitxers afegits al projecte. Torna a carregar Hermes després de connectar-lo.",
+  "Connect Hermes to project files": "Connecta Hermes als fitxers del projecte",
 }

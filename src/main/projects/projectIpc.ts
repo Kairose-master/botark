@@ -2,7 +2,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { app, dialog, ipcMain, type BrowserWindow } from 'electron'
 import { nativeDisplayCopy } from '../nativeDisplayCopy'
-import { PROJECTS_CHANNEL, type ProjectsRequest, type ProjectTarget } from '@shared/projects'
+import { PROJECTS_CHANNEL, type ProjectsRequest, type ProjectTarget, type ProjectToolAccess } from '@shared/projects'
+import { projectToolsReachable } from './projectReach'
 import { ProjectStore } from './projectStore'
 
 let store: ProjectStore | undefined
@@ -78,12 +79,17 @@ export async function handleProjectsRequest(request: ProjectsRequest, win: Brows
     }
     case 'deleteResult':
       return projects.deleteResult(request.id, request.resultId)
-    case 'brief':
-      return projects.brief(
-        cleanTarget(request.target),
-        request.access === 'tools' ? 'tools' : 'manual',
-        cleanBotId(request.botId)
-      )
+    case 'brief': {
+      const target = cleanTarget(request.target)
+      let access: ProjectToolAccess = request.access === 'tools' ? 'tools' : 'manual'
+      // A 1:1 bot reaches project tools only through its hub scope (Hermes once connected);
+      // otherwise the brief must not tell it to use tools it does not have.
+      if (access === 'tools' && target.kind === 'chat') {
+        const scope = typeof request.scope === 'string' ? request.scope.slice(0, 400) : ''
+        if (!scope.startsWith(target.botId + ':') || !projectToolsReachable(scope)) access = 'manual'
+      }
+      return projects.brief(target, access, cleanBotId(request.botId))
+    }
     case 'files':
       return projects.files(request.id, request.path)
     case 'readFile':

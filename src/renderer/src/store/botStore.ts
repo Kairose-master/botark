@@ -1291,7 +1291,10 @@ export const useBotStore = create<BotHubState>()(
       // The brief rides along with the outbound text only; the chat bubble keeps what the owner typed.
       const projectBrief = isGroupChatBot(bot) || !projectsAvailable()
         ? ''
-        : await projectBriefText({ kind: 'chat', botId }, projectAccessFor(bot.platformId, 'chat'))
+        : await projectBriefText({ kind: 'chat', botId }, projectAccessFor(bot.platformId, 'chat'), {
+          // Same scope as the composer's workspace tools; Hermes reaches the project through it.
+          ...(projectAccessFor(bot.platformId, 'chat') === 'tools' ? { scope: `${botId}:${message.accountId}` } : {})
+        })
       const outboundText = projectBrief ? `${projectBrief}\n\n${quotedText}` : quotedText
       const receipt = await withTimeout(
         adapter.sendMessage({

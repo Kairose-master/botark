@@ -120,6 +120,11 @@ export type WorkspaceRequest =
       /** `external`: the room mirrors to an outside audience, so project reads also need approval. */
       caller?: { botId?: string; accountId?: string; external?: boolean }
     }
+  /**
+   * Point Hermes at this scope's MCP endpoint. Needs a workspace folder, except
+   * in a 1:1 chat with an attached project: then the endpoint serves only that
+   * project's tools.
+   */
   | { op: 'hermes'; accountId: string; configPath?: string }
 
 export interface WorkspaceView {
@@ -133,6 +138,10 @@ export interface WorkspaceView {
   lastReport?: WorkspaceOptimizeReport
   canceled?: boolean
   importedCount?: number
+  /** Hermes has been pointed at this scope's MCP endpoint. */
+  hermesConnected?: boolean
+  /** …and that endpoint serves the attached project's tools only (no workspace folder). */
+  hermesProjectOnly?: boolean
 }
 
 export interface WorkspaceBridge {

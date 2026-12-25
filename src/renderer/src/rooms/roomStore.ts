@@ -1307,7 +1307,7 @@ async function memberReply(
         projectBriefText(
           { kind: 'room', id: room.id, ...(room.slackChannel ? { external: true } : {}) },
           projectAccessFor(member.platform, 'room'),
-          member.botId
+          { botId: member.botId }
         ),
         signal
       )

@@ -1609,4 +1609,7 @@ export const ZH: Record<string, string> = {
   "Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.": "使用此项目的房间和聊天中已完成回合的简短摘要。其他聊天会在简要说明中看到最新的几条。不会从 PeerSync 或 Slack 房间收集。",
   "No results yet": "还没有结果",
   "Delete result": "删除结果",
+  "Hermes is connected to this chat’s project files.": "Hermes 已连接到此聊天的项目文件。",
+  "Connect Hermes so it can read this project’s files itself, without a workspace folder. It reaches only the project’s added folders and files. Reload Hermes after connecting.": "连接 Hermes 后，无需工作区文件夹，它也能自己读取此项目的文件。它只能访问项目中添加的文件夹和文件。连接后请重新加载 Hermes。",
+  "Connect Hermes to project files": "将 Hermes 连接到项目文件",
 }

@@ -3107,4 +3107,7 @@ export const ES: Record<string, string> = {
   "Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.": "Resúmenes breves de los turnos terminados en salas y chats que usan este proyecto. Los demás chats ven los más recientes en su resumen. Nunca se reúnen de salas de PeerSync ni de Slack.",
   "No results yet": "Aún no hay resultados",
   "Delete result": "Eliminar resultado",
+  "Hermes is connected to this chat’s project files.": "Hermes está conectado a los archivos del proyecto de este chat.",
+  "Connect Hermes so it can read this project’s files itself, without a workspace folder. It reaches only the project’s added folders and files. Reload Hermes after connecting.": "Conecta Hermes para que lea por sí mismo los archivos de este proyecto, sin carpeta de espacio de trabajo. Solo llega a las carpetas y archivos añadidos al proyecto. Recarga Hermes después de conectarlo.",
+  "Connect Hermes to project files": "Conectar Hermes a los archivos del proyecto",
 }

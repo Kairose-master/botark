@@ -3233,4 +3233,7 @@ export const JA: Record<string, string> = {
   "Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.": "このプロジェクトを使うルームやチャットで終わったターンの短い要約です。ほかのチャットは最新のものを概要で見られます。PeerSync と Slack のルームからは集めません。",
   "No results yet": "まだ結果がありません",
   "Delete result": "結果を削除",
+  "Hermes is connected to this chat’s project files.": "Hermes はこのチャットのプロジェクトファイルに接続されています。",
+  "Connect Hermes so it can read this project’s files itself, without a workspace folder. It reaches only the project’s added folders and files. Reload Hermes after connecting.": "Hermes を接続すると、ワークスペースフォルダなしでこのプロジェクトのファイルを自分で読めます。開けるのはプロジェクトに追加したフォルダとファイルだけです。接続後に Hermes を再読み込みしてください。",
+  "Connect Hermes to project files": "Hermes をプロジェクトファイルに接続",
 }

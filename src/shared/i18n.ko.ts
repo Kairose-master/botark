@@ -3235,4 +3235,7 @@ export const KO: Record<string, string> = {
   "Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.": "이 프로젝트를 쓰는 방과 대화에서 끝난 턴의 짧은 요약이에요. 다른 대화는 최신 결과를 요약에서 봐요. PeerSync와 Slack 방은 모으지 않아요.",
   "No results yet": "아직 결과가 없어요",
   "Delete result": "결과 삭제",
+  "Hermes is connected to this chat’s project files.": "Hermes가 이 대화의 프로젝트 파일에 연결돼 있어요.",
+  "Connect Hermes so it can read this project’s files itself, without a workspace folder. It reaches only the project’s added folders and files. Reload Hermes after connecting.": "Hermes를 연결하면 작업 폴더 없이도 이 프로젝트의 파일을 직접 읽을 수 있어요. 프로젝트에 추가한 폴더와 파일만 열 수 있어요. 연결한 뒤 Hermes를 다시 불러와 주세요.",
+  "Connect Hermes to project files": "Hermes를 프로젝트 파일에 연결",
 }

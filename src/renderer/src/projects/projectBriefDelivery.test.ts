@@ -57,7 +57,9 @@ describe('project brief in 1:1 chats', () => {
   it('adds the brief to the outbound text of an attached chat, not to the visible bubble', async () => {
     const bot = makeBot('bot_hermes', 'hermes')
     const { request, sent } = await send(bot, true)
-    expect(request).toHaveBeenCalledWith({ op: 'brief', target: { kind: 'chat', botId: 'bot_hermes' }, access: 'tools' })
+    expect(request).toHaveBeenCalledWith({
+      op: 'brief', target: { kind: 'chat', botId: 'bot_hermes' }, access: 'tools', scope: 'bot_hermes:acc_bot_hermes'
+    })
     expect(sent).toEqual([`${BRIEF}\n\nhello there`])
     expect(useBotStore.getState().messages[bot.id]?.[0]?.text).toBe('hello there')
   })

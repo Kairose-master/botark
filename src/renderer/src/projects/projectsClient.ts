@@ -76,12 +76,21 @@ export function projectsAvailable(): boolean {
 }
 
 /** Short project brief for a turn, or '' when none applies or Projects are unavailable. Never throws. */
-export async function projectBriefText(target: ProjectTarget, access: ProjectToolAccess, botId?: string): Promise<string> {
+export async function projectBriefText(
+  target: ProjectTarget,
+  access: ProjectToolAccess,
+  /** `botId`: a room's member on this turn. `scope`: a 1:1 chat's hub scope, when its bot may have tools. */
+  context: { botId?: string; scope?: string } = {}
+): Promise<string> {
   if (target.kind === 'peer' || !getBridge()?.projects) return ''
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const brief = await Promise.race([
-      call<ProjectBrief | null>({ op: 'brief', target, access, ...(botId ? { botId } : {}) }),
+      call<ProjectBrief | null>({
+        op: 'brief', target, access,
+        ...(context.botId ? { botId: context.botId } : {}),
+        ...(context.scope ? { scope: context.scope } : {})
+      }),
       new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), BRIEF_TIMEOUT_MS) })
     ])
     return brief?.text ?? ''
