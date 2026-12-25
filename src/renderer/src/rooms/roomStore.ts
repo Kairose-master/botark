@@ -1217,6 +1217,22 @@ async function memberReply(
   }
   const hermesSessionKey = member.platform === 'hermes'
     ? member.hermesSessionKey || `${room.id}-${member.botId}` : undefined
+  // Store the session Hermes accepted the turn into right away, so a turn that ends
+  // without a completed reply (timeout, stop, stream failure, reload) still maps later
+  // results from that session back to this member. A stopped turn, or a member whose
+  // stored session changed since this turn began, is left untouched.
+  const rememberAcceptedSession = (next?: string) => {
+    if (!next || signal.aborted || next === sessionId) return
+    // A different session than requested starts empty: re-seed full context next turn.
+    const rotated = Boolean(requestedSessionId && next !== requestedSessionId)
+    sessionId = next
+    update(room.id, (r) => ({
+      ...r,
+      members: r.members.map((m) => m.botId === member.botId && m.sessionId === member.sessionId
+        ? { ...m, sessionId: next, ...(rotated ? { cursor: 0, briefKey: undefined } : {}) }
+        : m)
+    }))
+  }
   const cancel = () => {
     // Gemini's adapter aborts this exact room request via the supplied signal.
     if (member.platform === 'gemini') return
@@ -1319,8 +1335,9 @@ async function memberReply(
           agentId: member.agentId,
           hermesSessionKey,
           text: prompt,
-          onAccepted: () => {
+          onAccepted: (acceptedSessionId?: string) => {
             accepted = true
+            if (member.platform === 'hermes') rememberAcceptedSession(acceptedSessionId)
             hooks?.onAccepted?.()
           },
           signal
