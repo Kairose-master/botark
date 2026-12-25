@@ -64,6 +64,15 @@ import { fileTools, projectFile, workspaceFile } from './workspaceFiles'
 import { getProjectStore } from '../projects/projectIpc'
 import { isProjectTool, projectBotForScope, projectFileTools, projectToolBase, type Project } from '@shared/projects'
 
+/** Whether the room behind a scope is known to mirror to an outside audience (e.g. Slack); never throws. */
+function knownExternalRoom(scopeId: string): boolean {
+  try {
+    return getProjectStore().isExternalScope(scopeId)
+  } catch {
+    return false
+  }
+}
+
 /**
  * The project attached to (or defaulted for) a hub scope, if the calling bot
  * may use it; never throws. `anyBot` skips the bot list (owner views only).
@@ -794,6 +803,8 @@ async function invokeProjectTool(
   botId: string | undefined
 ): Promise<string> {
   // 1:1 chat scopes name their bot; rooms rely on the caller. An unknown bot fails a bot list.
+  // Callers that cannot say (Hermes over MCP) still get a room's known outside audience.
+  external ||= knownExternalRoom(scopeId)
   const options = { external, botId: projectBotForScope(scopeId) ?? botId }
   const project = scopeProject(scopeId, options)
   if (!project) throw new Error('No project is attached to this chat')
@@ -804,7 +815,9 @@ async function invokeProjectTool(
     if (!current || current.id !== project.id || current.sources !== sources) throw new Error('Project changed during the request')
     if (disposedScopes.has(scopeId)) throw new Error('工作区已关闭')
   }
-  if (base === 'write' || base === 'patch' || external) {
+  // Only these read the project. Anything else (write, patch, or any later edit or delete) asks.
+  const readOnly = base === 'list' || base === 'read' || base === 'search'
+  if (!readOnly || external) {
     await approve(
       win,
       nativeDisplayCopy('{0} 请求使用 {1}', '{0} is requesting permission to use {1}', [recipient, tool]),

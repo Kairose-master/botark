@@ -126,6 +126,12 @@ function uniqueLabel(project: Project, path: string): string {
  */
 export class ProjectStore {
   private state: ProjectsState | undefined
+  /**
+   * Rooms the renderer last reported as mirrored to an outside audience. Each
+   * room turn asks for a brief first, so callers that cannot tell (Hermes over
+   * MCP) still treat the room as external. Kept in memory only.
+   */
+  private readonly externalRooms = new Set<string>()
 
   constructor(private readonly file: string, private readonly home: string) {}
 
@@ -240,11 +246,23 @@ export class ProjectStore {
    */
   forScope(scope: string, options?: { external?: boolean; checkBot?: boolean; botId?: string }): Project | undefined {
     const target = projectTargetForScope(scope)
-    if (target?.kind === 'room' && options?.external) target.external = true
+    if (target?.kind === 'room' && (options?.external || this.externalRooms.has(target.id))) target.external = true
     const project = this.resolve(target)?.project
     if (!project || !options?.checkBot) return project
     const botId = target?.kind === 'chat' ? target.botId : options.botId
     return projectAllowsBot(project, botId) ? project : undefined
+  }
+
+  /** Whether a hub scope is a room last reported as mirrored to an outside audience. */
+  isExternalScope(scope: string): boolean {
+    const target = projectTargetForScope(scope)
+    return target?.kind === 'room' && this.externalRooms.has(target.id)
+  }
+
+  private noteAudience(target: ProjectTarget): void {
+    if (target.kind !== 'room' || !target.id) return
+    if (target.external) this.externalRooms.add(target.id)
+    else this.externalRooms.delete(target.id)
   }
 
   /** The project for a target if `botId` may use it (1:1 chats: the chat's bot). */
@@ -255,6 +273,7 @@ export class ProjectStore {
   }
 
   async brief(target: ProjectTarget, access: ProjectToolAccess, botId?: string): Promise<ProjectBrief | null> {
+    this.noteAudience(target)
     const resolved = this.resolveFor(target, botId)
     if (!resolved) return null
     const index = await projectIndex(resolved.project.sources)
@@ -280,7 +299,7 @@ export class ProjectStore {
     text: string
   }): boolean {
     const { target } = input
-    if (target.kind === 'peer' || (target.kind === 'room' && target.external)) return false
+    if (target.kind === 'peer' || (target.kind === 'room' && (target.external || this.externalRooms.has(target.id)))) return false
     const sourceKey = projectTargetKey(target)
     const botId = target.kind === 'chat' ? target.botId : input.botId
     if (!sourceKey || !botId) return false
