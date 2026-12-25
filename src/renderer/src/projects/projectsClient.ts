@@ -92,6 +92,26 @@ export async function projectBriefText(target: ProjectTarget, access: ProjectToo
   }
 }
 
+/**
+ * Hand a finished bot turn to the session's project. The main process keeps
+ * only a short, redacted summary, and only where a project applies to this
+ * bot. PeerSync and Slack-mirrored rooms are never collected. Never throws.
+ */
+export function collectProjectResult(input: {
+  target: ProjectTarget
+  botId: string
+  botName?: string
+  sourceName: string
+  text: string
+}): void {
+  const { target } = input
+  if (target.kind === 'peer' || (target.kind === 'room' && target.external) || !input.text.trim()) return
+  if (!getBridge()?.projects) return
+  void call<boolean>({ op: 'collect', ...input })
+    .then((kept) => { if (kept && useProjects.getState().loaded) void useProjects.getState().refresh() })
+    .catch(() => undefined)
+}
+
 export function listProjectFiles(id: string, path = '.'): Promise<ProjectFileEntry[]> {
   return call<ProjectFileEntry[]>({ op: 'files', id, path })
 }

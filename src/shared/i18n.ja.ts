@@ -3229,4 +3229,8 @@ export const JA: Record<string, string> = {
   "All my bots": "自分のすべてのボット",
   "No bots yet": "まだボットがありません",
   "This bot isn’t allowed to use this project. Change it in Projects.": "このボットはこのプロジェクトを使えません。「プロジェクト」で変更できます。",
+  "Collected results": "集めた結果",
+  "Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.": "このプロジェクトを使うルームやチャットで終わったターンの短い要約です。ほかのチャットは最新のものを概要で見られます。PeerSync と Slack のルームからは集めません。",
+  "No results yet": "まだ結果がありません",
+  "Delete result": "結果を削除",
 }

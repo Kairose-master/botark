@@ -86,6 +86,44 @@ function ProjectBotsSection({ project }: { project: Project }) {
   )
 }
 
+/** Short results collected from finished turns in attached sessions. The owner can delete any entry. */
+function ProjectResultsSection({ project }: { project: Project }) {
+  const tr = useT()
+  const mutate = useProjects((s) => s.mutate)
+  const results = project.results ?? []
+  return (
+    <section className="flex flex-col gap-1.5">
+      <h3 className="text-ui font-medium">{tr('Collected results')}</h3>
+      <p className="text-[12px] text-ink-secondary">
+        {tr('Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.')}
+      </p>
+      {results.length ? (
+        <ul className="flex max-h-56 flex-col gap-0.5 overflow-y-auto">
+          {results.map((result) => (
+            <li key={result.id} className="flex items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-hover">
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[11.5px] text-ink-muted">
+                  {[result.sourceName, result.botName, new Date(result.at).toLocaleString()].filter(Boolean).join(' · ')}
+                </span>
+                <span className="block text-[12.5px] break-words">{result.text}</span>
+              </span>
+              <IconButton
+                size="sm"
+                label={tr('Delete result')}
+                onClick={() => void mutate({ op: 'deleteResult', id: project.id, resultId: result.id }).catch(() => undefined)}
+              >
+                <X />
+              </IconButton>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-[12.5px] text-ink-muted">{tr('No results yet')}</p>
+      )}
+    </section>
+  )
+}
+
 function ProjectEditor({ project, isDefault }: { project: Project; isDefault: boolean }) {
   const tr = useT()
   const mutate = useProjects((s) => s.mutate)
@@ -170,6 +208,7 @@ function ProjectEditor({ project, isDefault }: { project: Project; isDefault: bo
           <p className="text-[12.5px] text-ink-muted">{tr('No files added yet')}</p>
         )}
       </section>
+      <ProjectResultsSection project={project} />
       <ProjectBotsSection project={project} />
       <div className="flex items-start gap-3 rounded-xl bg-hover/60 px-3 py-2.5">
         <div className="min-w-0 flex-1">
@@ -266,7 +305,7 @@ export function ProjectsDialog({ open, onOpenChange }: { open: boolean; onOpenCh
             ))}
           </ul>
         </aside>
-        <div className="min-w-0 flex-1">
+        <div className="max-h-[70vh] min-w-0 flex-1 overflow-y-auto pr-1">
           {project ? (
             <ProjectEditor key={project.id} project={project} isDefault={state.defaultProjectId === project.id} />
           ) : (

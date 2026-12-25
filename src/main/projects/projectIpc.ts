@@ -64,6 +64,20 @@ export async function handleProjectsRequest(request: ProjectsRequest, win: Brows
         request.id,
         Array.isArray(request.botIds) ? request.botIds.filter((id): id is string => typeof id === 'string') : null
       )
+    case 'collect': {
+      const botId = cleanBotId(request.botId)
+      if (!botId || typeof request.text !== 'string') return false
+      return projects.collect({
+        target: cleanTarget(request.target),
+        botId,
+        botName: typeof request.botName === 'string' ? request.botName : undefined,
+        sourceName: typeof request.sourceName === 'string' ? request.sourceName : '',
+        // Bound the input before summarizing; only a short summary is stored.
+        text: request.text.slice(0, 64 * 1024)
+      })
+    }
+    case 'deleteResult':
+      return projects.deleteResult(request.id, request.resultId)
     case 'brief':
       return projects.brief(
         cleanTarget(request.target),

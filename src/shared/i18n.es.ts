@@ -3103,4 +3103,8 @@ export const ES: Record<string, string> = {
   "All my bots": "Todos mis bots",
   "No bots yet": "Aún no hay bots",
   "This bot isn’t allowed to use this project. Change it in Projects.": "Este bot no puede usar este proyecto. Cámbialo en Proyectos.",
+  "Collected results": "Resultados reunidos",
+  "Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.": "Resúmenes breves de los turnos terminados en salas y chats que usan este proyecto. Los demás chats ven los más recientes en su resumen. Nunca se reúnen de salas de PeerSync ni de Slack.",
+  "No results yet": "Aún no hay resultados",
+  "Delete result": "Eliminar resultado",
 }

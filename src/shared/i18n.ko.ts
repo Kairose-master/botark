@@ -3231,4 +3231,8 @@ export const KO: Record<string, string> = {
   "All my bots": "내 모든 봇",
   "No bots yet": "아직 봇이 없어요",
   "This bot isn’t allowed to use this project. Change it in Projects.": "이 봇은 이 프로젝트를 쓸 수 없어요. 프로젝트에서 바꿀 수 있어요.",
+  "Collected results": "모인 결과",
+  "Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.": "이 프로젝트를 쓰는 방과 대화에서 끝난 턴의 짧은 요약이에요. 다른 대화는 최신 결과를 요약에서 봐요. PeerSync와 Slack 방은 모으지 않아요.",
+  "No results yet": "아직 결과가 없어요",
+  "Delete result": "결과 삭제",
 }

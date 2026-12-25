@@ -34,8 +34,26 @@ export interface Project {
    * (the slice 1 behaviour). A bot not listed gets no brief and no project tools.
    */
   allowedBotIds?: string[]
+  /** Short outcomes of finished bot turns in attached sessions, newest first. */
+  results?: ProjectResult[]
   createdAt: number
   updatedAt: number
+}
+
+/**
+ * The outcome of one finished bot turn, collected from a room or 1:1 chat the
+ * project is attached to. Only a short, redacted summary is kept — never the
+ * transcript — and each session/bot pair keeps its newest entry.
+ */
+export interface ProjectResult {
+  id: string
+  /** `room:<id>` or `chat:<botId>` — the session it came from. */
+  sourceKey: string
+  sourceName: string
+  botId: string
+  botName?: string
+  text: string
+  at: number
 }
 
 /**
@@ -82,6 +100,9 @@ export type ProjectsRequest =
   | { op: 'attach'; target: ProjectTarget; projectId: string | null }
   | { op: 'setDefault'; projectId: string | null }
   | { op: 'setBots'; id: string; botIds: string[] | null }
+  /** A bot turn finished in `target`; keep a short summary in its project. Resolves to whether it was kept. */
+  | { op: 'collect'; target: ProjectTarget; botId: string; botName?: string; sourceName: string; text: string }
+  | { op: 'deleteResult'; id: string; resultId: string }
   /** `botId`: the room member taking the turn (1:1 chats carry it in the target). */
   | { op: 'brief'; target: ProjectTarget; access: ProjectToolAccess; botId?: string }
   | { op: 'files'; id: string; path?: string }
@@ -185,6 +206,12 @@ export function resolveProjectFor(
 const BRIEF_INSTRUCTIONS_MAX = 1200
 const BRIEF_RESULTS_MAX = 600
 const BRIEF_INDEX_MAX = 40
+const BRIEF_COLLECTED_MAX = 3
+const BRIEF_COLLECTED_TEXT_MAX = 200
+/** Stored size of one collected result. */
+export const PROJECT_RESULT_TEXT_MAX = 300
+/** Collected results kept per project. */
+export const PROJECT_RESULTS_MAX = 30
 export const PROJECT_BRIEF_OPEN = '<botark-project>'
 export const PROJECT_BRIEF_CLOSE = '</botark-project>'
 
@@ -197,7 +224,13 @@ function clip(text: string, max: number): string {
  * The short per-turn project brief. Never includes file contents: only the
  * name, instructions, a bounded file index, and the latest results note.
  */
-export function formatProjectBrief(project: Project, index: readonly ProjectFileEntry[], access: ProjectToolAccess): string {
+export function formatProjectBrief(
+  project: Project,
+  index: readonly ProjectFileEntry[],
+  access: ProjectToolAccess,
+  /** The session the brief is for; its own results are left out (it already has them). */
+  forSourceKey?: string
+): string {
   const lines = [PROJECT_BRIEF_OPEN, `Project: ${clip(project.name, 120)}`]
   if (project.instructions.trim()) lines.push(`Instructions: ${clip(project.instructions, BRIEF_INSTRUCTIONS_MAX)}`)
   if (index.length) {
@@ -208,6 +241,14 @@ export function formatProjectBrief(project: Project, index: readonly ProjectFile
     lines.push('Files: (none added)')
   }
   if (project.latestResults?.trim()) lines.push(`Latest results: ${clip(project.latestResults, BRIEF_RESULTS_MAX)}`)
+  const recent = (project.results ?? []).filter((r) => r.sourceKey !== forSourceKey).slice(0, BRIEF_COLLECTED_MAX)
+  if (recent.length) {
+    lines.push('Recent results from other chats:')
+    for (const result of recent) {
+      const who = [result.sourceName, result.botName].filter(Boolean).map((part) => clip(part!, 60)).join(' · ')
+      lines.push(`- ${who}: ${clip(result.text, BRIEF_COLLECTED_TEXT_MAX)}`)
+    }
+  }
   lines.push(
     access === 'tools'
       ? 'To open a file, use the project_list, project_read, or project_search tools with the paths above. Writes need the owner’s approval.'

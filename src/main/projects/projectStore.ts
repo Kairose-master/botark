@@ -8,7 +8,10 @@ import {
   projectFile,
   projectIndex
 } from '../mcp/workspaceFiles'
+import { summarizeTurnResult } from './projectResults'
 import {
+  PROJECT_RESULT_TEXT_MAX,
+  PROJECT_RESULTS_MAX,
   formatProjectBrief,
   projectAllowsBot,
   projectTargetForScope,
@@ -17,6 +20,7 @@ import {
   type Project,
   type ProjectBrief,
   type ProjectFileEntry,
+  type ProjectResult,
   type ProjectSource,
   type ProjectsState,
   type ProjectTarget,
@@ -46,6 +50,27 @@ function cleanBotIds(raw: readonly unknown[]): string[] {
   return [...new Set(ids)].slice(0, BOTS_MAX)
 }
 
+function cleanResults(raw: readonly unknown[]): ProjectResult[] {
+  const out: ProjectResult[] = []
+  for (const value of raw) {
+    if (!value || typeof value !== 'object') continue
+    const r = value as Partial<ProjectResult>
+    if (typeof r.id !== 'string' || typeof r.sourceKey !== 'string' || typeof r.botId !== 'string' ||
+        typeof r.text !== 'string' || !r.text || typeof r.at !== 'number') continue
+    out.push({
+      id: r.id,
+      sourceKey: r.sourceKey.slice(0, 220),
+      sourceName: typeof r.sourceName === 'string' ? r.sourceName.slice(0, NAME_MAX) : '',
+      botId: r.botId.slice(0, BOT_ID_MAX),
+      ...(typeof r.botName === 'string' && r.botName ? { botName: r.botName.slice(0, NAME_MAX) } : {}),
+      text: r.text.slice(0, PROJECT_RESULT_TEXT_MAX + 2),
+      at: r.at
+    })
+    if (out.length >= PROJECT_RESULTS_MAX) break
+  }
+  return out
+}
+
 function sanitize(raw: unknown): ProjectsState {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyState()
   const value = raw as Partial<ProjectsState>
@@ -62,6 +87,7 @@ function sanitize(raw: unknown): ProjectsState {
       sources: sources.slice(0, SOURCES_MAX),
       ...(typeof item.latestResults === 'string' && item.latestResults ? { latestResults: item.latestResults.slice(0, RESULTS_MAX) } : {}),
       ...(Array.isArray(item.allowedBotIds) ? { allowedBotIds: cleanBotIds(item.allowedBotIds) } : {}),
+      ...(Array.isArray(item.results) && item.results.length ? { results: cleanResults(item.results) } : {}),
       createdAt: typeof item.createdAt === 'number' ? item.createdAt : 0,
       updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0
     })
@@ -236,8 +262,51 @@ export class ProjectStore {
       projectId: resolved.project.id,
       name: resolved.project.name,
       viaDefault: resolved.viaDefault,
-      text: formatProjectBrief(resolved.project, index, access)
+      text: formatProjectBrief(resolved.project, index, access, projectTargetKey(target))
     }
+  }
+
+  /**
+   * Keep a short summary of a finished bot turn in the session's project, so
+   * other attached sessions see it in their brief. Nothing is kept for
+   * PeerSync or Slack-mirrored rooms, for a bot the project does not allow,
+   * or when no project applies. Each session/bot pair keeps its newest entry.
+   */
+  collect(input: {
+    target: ProjectTarget
+    botId: string
+    botName?: string
+    sourceName: string
+    text: string
+  }): boolean {
+    const { target } = input
+    if (target.kind === 'peer' || (target.kind === 'room' && target.external)) return false
+    const sourceKey = projectTargetKey(target)
+    const botId = target.kind === 'chat' ? target.botId : input.botId
+    if (!sourceKey || !botId) return false
+    const resolved = this.resolveFor(target, botId)
+    if (!resolved) return false
+    const text = summarizeTurnResult(input.text)
+    if (!text) return false
+    const result: ProjectResult = {
+      id: 'res_' + randomUUID(),
+      sourceKey,
+      sourceName: input.sourceName.replace(/\s+/g, ' ').trim().slice(0, NAME_MAX),
+      botId: botId.slice(0, BOT_ID_MAX),
+      ...(input.botName?.trim() ? { botName: input.botName.replace(/\s+/g, ' ').trim().slice(0, NAME_MAX) } : {}),
+      text,
+      at: Date.now()
+    }
+    const project = resolved.project
+    const kept = (project.results ?? []).filter((r) => !(r.sourceKey === sourceKey && r.botId === result.botId))
+    this.replace({ ...project, results: [result, ...kept].slice(0, PROJECT_RESULTS_MAX) })
+    return true
+  }
+
+  deleteResult(id: string, resultId: string): ProjectsState {
+    const { results, ...project } = this.project(id)
+    const kept = (results ?? []).filter((r) => r.id !== resultId)
+    return this.replace(kept.length ? { ...project, results: kept } : project)
   }
 
   async files(id: string, path = '.'): Promise<ProjectFileEntry[]> {

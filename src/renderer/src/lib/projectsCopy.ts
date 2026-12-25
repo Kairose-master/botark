@@ -40,5 +40,9 @@ export const PROJECTS_STRINGS = [
   'Other bots get no brief and can’t open this project’s files.',
   'All my bots',
   'No bots yet',
-  'This bot isn’t allowed to use this project. Change it in Projects.'
+  'This bot isn’t allowed to use this project. Change it in Projects.',
+  'Collected results',
+  'Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.',
+  'No results yet',
+  'Delete result'
 ] as const

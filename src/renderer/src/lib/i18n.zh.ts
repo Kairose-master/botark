@@ -1605,4 +1605,8 @@ export const ZH: Record<string, string> = {
   "All my bots": "我的所有机器人",
   "No bots yet": "还没有机器人",
   "This bot isn’t allowed to use this project. Change it in Projects.": "这个机器人不能使用此项目。可在“项目”中更改。",
+  "Collected results": "已收集的结果",
+  "Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.": "使用此项目的房间和聊天中已完成回合的简短摘要。其他聊天会在简要说明中看到最新的几条。不会从 PeerSync 或 Slack 房间收集。",
+  "No results yet": "还没有结果",
+  "Delete result": "删除结果",
 }

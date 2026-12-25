@@ -38,7 +38,7 @@ import { cancelPlatformTurn } from './platformCancel'
 import { markStalledReply, replyWatchdog } from './replyWatchdog'
 import { useOutboxStore } from './outboxStore'
 import { isGroupChatBot } from '@/lib/sidebarSections'
-import { projectAccessFor, projectBriefText, projectsAvailable } from '@/projects/projectsClient'
+import { collectProjectResult, projectAccessFor, projectBriefText, projectsAvailable } from '@/projects/projectsClient'
 
 export interface SendOutboxMessageInput {
   itemId: string
@@ -1323,6 +1323,18 @@ export const useBotStore = create<BotHubState>()(
         hooks?.onAccepted?.()
       }
       applyReceipt(receipt)
+      if (projectBrief && !receipt.noReply) {
+        // The turn used the project: leave a short result for other attached sessions.
+        const list = get().messages[botId] ?? []
+        const sentAt = list.findIndex((m) => m.id === messageId)
+        const replyText = sentAt < 0 ? '' : list.slice(sentAt + 1)
+          .filter((m) => m.role === 'bot' && m.accountId === message.accountId && m.text.trim())
+          .map((m) => m.text)
+          .join('\n\n')
+        if (replyText) {
+          collectProjectResult({ target: { kind: 'chat', botId }, botId, botName: bot.name, sourceName: bot.name, text: replyText })
+        }
+      }
       return {
         ok: !receipt.noReply,
         accepted: true,

@@ -3230,4 +3230,8 @@ export const CA: Record<string, string> = {
   "All my bots": "Tots els meus bots",
   "No bots yet": "Encara no hi ha bots",
   "This bot isn’t allowed to use this project. Change it in Projects.": "Aquest bot no pot fer servir aquest projecte. Canvia-ho a Projectes.",
+  "Collected results": "Resultats recollits",
+  "Short summaries of finished turns in rooms and chats that use this project. Other chats see the newest ones in their brief. PeerSync and Slack rooms are never collected.": "Resums breus dels torns acabats a les sales i xats que fan servir aquest projecte. Els altres xats veuen els més recents al seu resum. Mai no es recullen de sales de PeerSync ni de Slack.",
+  "No results yet": "Encara no hi ha resultats",
+  "Delete result": "Elimina el resultat",
 }

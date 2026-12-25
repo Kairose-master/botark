@@ -49,7 +49,7 @@ import {
 import { createShardedRoomStorage } from './roomStorage'
 import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
-import { projectAccessFor, projectBriefText, projectsAvailable } from '@/projects/projectsClient'
+import { collectProjectResult, projectAccessFor, projectBriefText, projectsAvailable } from '@/projects/projectsClient'
 import { isProjectTool } from '@shared/projects'
 
 export interface RoomTurnProgress {
@@ -1215,8 +1215,9 @@ async function memberReply(
     const finalBubble = (member.platform === 'grok' || member.platform === 'meta-muse') &&
       cleanedTail && isFinal(cleanedTail) && !isFinal(reply.text) ? cleanedTail : undefined
     const sessionRotated = Boolean(requestedSessionId && finalSessionId && finalSessionId !== requestedSessionId)
-    return { ...reply, finalBubble, sessionId: finalSessionId, hermesSessionKey, sessionRotated }
+    return { ...reply, finalBubble, sessionId: finalSessionId, hermesSessionKey, sessionRotated, projectBriefed }
   }
+  let projectBriefed = false
   const hermesSessionKey = member.platform === 'hermes'
     ? member.hermesSessionKey || `${room.id}-${member.botId}` : undefined
   const cancel = () => {
@@ -1310,7 +1311,10 @@ async function memberReply(
         ),
         signal
       )
-      if (projectBrief) prompt += '\n\n' + projectBrief
+      if (projectBrief) {
+        prompt += '\n\n' + projectBrief
+        projectBriefed = true
+      }
       signal.throwIfAborted()
     }
     signal.addEventListener('abort', cancel, { once: true })
@@ -1757,6 +1761,16 @@ async function runRoomLoop(
         speakers: clearRoomSpeaker(s, id, member.name),
         liveReplies: { ...s.liveReplies, [id]: undefined }
       }))
+      // A finished turn that used the project leaves a short result for other attached sessions.
+      if (!toolRequest && reply.projectBriefed && !destination && !latest.slackChannel) {
+        collectProjectResult({
+          target: { kind: 'room', id },
+          botId: member.botId,
+          botName: member.name,
+          sourceName: latest.title,
+          text: postText
+        })
+      }
       if (done) break
       if (toolRequest) {
         let parsedTool: { name: string; args: Record<string, unknown> } | undefined
