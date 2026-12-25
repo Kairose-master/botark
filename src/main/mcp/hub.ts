@@ -62,13 +62,19 @@ import {
 } from './mcpStore'
 import { fileTools, projectFile, workspaceFile } from './workspaceFiles'
 import { getProjectStore } from '../projects/projectIpc'
-import { isProjectTool, projectFileTools, projectToolBase, type Project } from '@shared/projects'
+import { isProjectTool, projectBotForScope, projectFileTools, projectToolBase, type Project } from '@shared/projects'
 
-/** The project attached to (or defaulted for) a hub scope; never throws. */
-function scopeProject(scopeId: string, external?: boolean): Project | undefined {
+/**
+ * The project attached to (or defaulted for) a hub scope, if the calling bot
+ * may use it; never throws. `anyBot` skips the bot list (owner views only).
+ */
+function scopeProject(
+  scopeId: string,
+  options: { external?: boolean; botId?: string; anyBot?: boolean } = {}
+): Project | undefined {
   if (scopeId === GLOBAL_SCOPE) return undefined
   try {
-    return getProjectStore().forScope(scopeId, { external })
+    return getProjectStore().forScope(scopeId, { external: options.external, checkBot: !options.anyBot, botId: options.botId })
   } catch {
     return undefined
   }
@@ -292,12 +298,15 @@ function toServerView(entry: EffectiveEntry): WorkspaceServerView {
 function view(
   scopeId: string,
   binding?: Binding,
-  extras?: Partial<Pick<WorkspaceView, 'detectedConfigs' | 'lastReport' | 'canceled' | 'importedCount'>>
+  extras?: Partial<Pick<WorkspaceView, 'detectedConfigs' | 'lastReport' | 'canceled' | 'importedCount'>>,
+  /** The bot the tool list is for. A room listing without one (the owner's panel) ignores the bot list. */
+  forBotId?: string
 ): WorkspaceView {
   const entries = effectiveEntries(scopeId, binding)
   const externalTools = Array.from(advertisedTools(entries).values(), ({ tool }) => tool)
   const credentialTools = getCredentialWorkspaceTools()
-  const projectTools = scopeProject(scopeId) ? projectFileTools : []
+  const anyBot = !forBotId && !projectBotForScope(scopeId)
+  const projectTools = scopeProject(scopeId, { botId: forBotId, anyBot }) ? projectFileTools : []
   const tools = binding?.root
     ? [...fileTools, ...projectTools, ...credentialTools, ...externalTools]
     : [...projectTools, ...credentialTools, ...externalTools]
@@ -707,7 +716,9 @@ async function invoke(
 ): Promise<string | CallToolResult> {
   await ensureHydrated()
   if (disposedScopes.has(scopeId)) throw new Error('工作区已关闭')
-  if (isProjectTool(tool)) return invokeProjectTool(win, scopeId, tool, args, recipient, caller?.external === true)
+  if (isProjectTool(tool)) {
+    return invokeProjectTool(win, scopeId, tool, args, recipient, caller?.external === true, caller?.botId)
+  }
   const credentialResult = await runCredentialWorkspaceTool(scopeId, tool, args, caller, recipient)
   if (credentialResult !== undefined) return credentialResult
   const binding = scopes.get(scopeId)
@@ -779,14 +790,17 @@ async function invokeProjectTool(
   tool: string,
   args: Record<string, unknown>,
   recipient: string,
-  external: boolean
+  external: boolean,
+  botId: string | undefined
 ): Promise<string> {
-  const project = scopeProject(scopeId, external)
+  // 1:1 chat scopes name their bot; rooms rely on the caller. An unknown bot fails a bot list.
+  const options = { external, botId: projectBotForScope(scopeId) ?? botId }
+  const project = scopeProject(scopeId, options)
   if (!project) throw new Error('No project is attached to this chat')
   const base = projectToolBase(tool)
   const sources = project.sources
   const assertProject = () => {
-    const current = scopeProject(scopeId, external)
+    const current = scopeProject(scopeId, options)
     if (!current || current.id !== project.id || current.sources !== sources) throw new Error('Project changed during the request')
     if (disposedScopes.has(scopeId)) throw new Error('工作区已关闭')
   }
@@ -1808,7 +1822,8 @@ export function registerWorkspaceIpc(owner: () => BrowserWindow | null) {
           assertCurrent()
           binding.trusted = trusted
         }
-        return view(scopeId, binding)
+        const forBotId = typeof request.botId === 'string' && request.botId ? request.botId.slice(0, 160) : undefined
+        return view(scopeId, binding, undefined, forBotId)
       }
 
       case 'bind': {

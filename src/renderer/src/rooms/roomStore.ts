@@ -1284,7 +1284,7 @@ async function memberReply(
       const hub = getBridge()?.workspace
       const workspace = hub
         ? await boundedRoomStep(
-            (async () => hub.manage(room.id, { op: 'status' }))(),
+            (async () => hub.manage(room.id, { op: 'status', botId: member.botId }))(),
             signal,
             timeouts.prepMs,
             `@${member.name} 工作区准备超时`
@@ -1305,7 +1305,8 @@ async function memberReply(
       const projectBrief = await raceRoomAbort(
         projectBriefText(
           { kind: 'room', id: room.id, ...(room.slackChannel ? { external: true } : {}) },
-          projectAccessFor(member.platform, 'room')
+          projectAccessFor(member.platform, 'room'),
+          member.botId
         ),
         signal
       )

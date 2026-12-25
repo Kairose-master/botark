@@ -35,5 +35,10 @@ export const PROJECTS_STRINGS = [
   'A short note bots see with each turn',
   'Used by default in rooms and chats without their own project. Not used in PeerSync or Slack rooms.',
   'Choose a project',
-  'Delete this project? Its files stay where they are.'
+  'Delete this project? Its files stay where they are.',
+  'Bots that can use this project',
+  'Other bots get no brief and can’t open this project’s files.',
+  'All my bots',
+  'No bots yet',
+  'This bot isn’t allowed to use this project. Change it in Projects.'
 ] as const

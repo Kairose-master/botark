@@ -125,7 +125,7 @@ describe('project brief in rooms', () => {
     expect(prompts).toHaveLength(1)
     expect(prompts[0]).toContain(BRIEF)
     expect(prompts[0]).toContain('plan the launch')
-    expect(request).toHaveBeenCalledWith({ op: 'brief', target: { kind: 'room', id: 'room_p' }, access: 'tools' })
+    expect(request).toHaveBeenCalledWith({ op: 'brief', target: { kind: 'room', id: 'room_p' }, access: 'tools', botId: 'bot_m' })
   })
 
   it('tells platforms that refuse tools to ask for files, and marks Slack-mirrored rooms as external', async () => {

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { ChevronLeft, File, Folder, Loader2 } from 'lucide-react'
 import {
+  projectAllowsBot,
   projectTargetKey,
   resolveProjectFor,
   type ProjectFileEntry,
@@ -96,12 +97,18 @@ export function ProjectAttachPanel({
   target,
   access,
   onAttach,
+  botId,
+  children,
   className
 }: {
   target: Extract<ProjectTarget, { kind: 'room' } | { kind: 'chat' }>
   /** One entry per kind of member present; a room can mix both. */
   access: readonly ProjectToolAccess[]
   onAttach?: (reference: { label: string; text: string }) => void
+  /** The 1:1 chat's bot, to say when the project does not allow it. */
+  botId?: string
+  /** Extra controls shown while the bot may use the resolved project. */
+  children?: ReactNode
   className?: string
 }) {
   const tr = useT()
@@ -139,13 +146,22 @@ export function ProjectAttachPanel({
       </div>
       {resolved && (
         <>
-          {access.includes('tools') && (
-            <p className="text-[12px] text-ink-secondary">{tr('Bots here can read the project’s files. Writes still need your approval.')}</p>
-          )}
-          {access.includes('manual') && (
+          {botId && !projectAllowsBot(resolved.project, botId) ? (
             <p className="rounded-lg bg-status-attention/10 px-2.5 py-1.5 text-[12px] text-status-attention-ink">
-              {tr('This bot can’t open project files itself. Attach a file by hand.')}
+              {tr('This bot isn’t allowed to use this project. Change it in Projects.')}
             </p>
+          ) : (
+            <>
+              {access.includes('tools') && (
+                <p className="text-[12px] text-ink-secondary">{tr('Bots here can read the project’s files. Writes still need your approval.')}</p>
+              )}
+              {access.includes('manual') && (
+                <p className="rounded-lg bg-status-attention/10 px-2.5 py-1.5 text-[12px] text-status-attention-ink">
+                  {tr('This bot can’t open project files itself. Attach a file by hand.')}
+                </p>
+              )}
+              {children}
+            </>
           )}
           {onAttach && (
             <ProjectFilePicker

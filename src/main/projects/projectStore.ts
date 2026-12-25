@@ -10,6 +10,7 @@ import {
 } from '../mcp/workspaceFiles'
 import {
   formatProjectBrief,
+  projectAllowsBot,
   projectTargetForScope,
   projectTargetKey,
   resolveProjectFor,
@@ -27,6 +28,8 @@ const INSTRUCTIONS_MAX = 8000
 const RESULTS_MAX = 4000
 const SOURCES_MAX = 32
 const SHARE_MAX_BYTES = 96 * 1024
+const BOTS_MAX = 200
+const BOT_ID_MAX = 160
 
 function emptyState(): ProjectsState {
   return { projects: [], attachments: {} }
@@ -36,6 +39,11 @@ function cleanName(raw: unknown): string {
   const name = typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().slice(0, NAME_MAX) : ''
   if (!name) throw new Error('Enter a project name')
   return name
+}
+
+function cleanBotIds(raw: readonly unknown[]): string[] {
+  const ids = raw.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= BOT_ID_MAX)
+  return [...new Set(ids)].slice(0, BOTS_MAX)
 }
 
 function sanitize(raw: unknown): ProjectsState {
@@ -53,6 +61,7 @@ function sanitize(raw: unknown): ProjectsState {
       instructions: typeof item.instructions === 'string' ? item.instructions.slice(0, INSTRUCTIONS_MAX) : '',
       sources: sources.slice(0, SOURCES_MAX),
       ...(typeof item.latestResults === 'string' && item.latestResults ? { latestResults: item.latestResults.slice(0, RESULTS_MAX) } : {}),
+      ...(Array.isArray(item.allowedBotIds) ? { allowedBotIds: cleanBotIds(item.allowedBotIds) } : {}),
       createdAt: typeof item.createdAt === 'number' ? item.createdAt : 0,
       updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0
     })
@@ -143,6 +152,12 @@ export class ProjectStore {
     })
   }
 
+  /** `null` lets all of the owner's bots use the project again. */
+  setBots(id: string, botIds: readonly string[] | null): ProjectsState {
+    const { allowedBotIds: _drop, ...project } = this.project(id)
+    return this.replace(botIds === null ? project : { ...project, allowedBotIds: cleanBotIds(botIds) })
+  }
+
   delete(id: string): ProjectsState {
     const state = this.snapshot()
     const attachments = Object.fromEntries(Object.entries(state.attachments).filter(([, value]) => value !== id))
@@ -192,15 +207,29 @@ export class ProjectStore {
     return resolveProjectFor(this.snapshot(), target)
   }
 
-  /** The project a workspace hub scope uses (rooms: room id; 1:1 chats: `<botId>:<accountId>`). */
-  forScope(scope: string, options?: { external?: boolean }): Project | undefined {
+  /**
+   * The project a workspace hub scope uses (rooms: room id; 1:1 chats:
+   * `<botId>:<accountId>`). With `checkBot`, a bot the project does not allow
+   * gets none: 1:1 chats use the scope's bot, rooms the given `botId`.
+   */
+  forScope(scope: string, options?: { external?: boolean; checkBot?: boolean; botId?: string }): Project | undefined {
     const target = projectTargetForScope(scope)
     if (target?.kind === 'room' && options?.external) target.external = true
-    return this.resolve(target)?.project
+    const project = this.resolve(target)?.project
+    if (!project || !options?.checkBot) return project
+    const botId = target?.kind === 'chat' ? target.botId : options.botId
+    return projectAllowsBot(project, botId) ? project : undefined
   }
 
-  async brief(target: ProjectTarget, access: ProjectToolAccess): Promise<ProjectBrief | null> {
+  /** The project for a target if `botId` may use it (1:1 chats: the chat's bot). */
+  private resolveFor(target: ProjectTarget, botId?: string): { project: Project; viaDefault: boolean } | undefined {
     const resolved = this.resolve(target)
+    if (!resolved) return undefined
+    return projectAllowsBot(resolved.project, target.kind === 'chat' ? target.botId : botId) ? resolved : undefined
+  }
+
+  async brief(target: ProjectTarget, access: ProjectToolAccess, botId?: string): Promise<ProjectBrief | null> {
+    const resolved = this.resolveFor(target, botId)
     if (!resolved) return null
     const index = await projectIndex(resolved.project.sources)
     return {

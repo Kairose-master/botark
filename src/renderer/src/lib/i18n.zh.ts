@@ -1600,4 +1600,9 @@ export const ZH: Record<string, string> = {
   "Used by default in rooms and chats without their own project. Not used in PeerSync or Slack rooms.": "默认用于没有指定项目的房间和聊天。不会用于 PeerSync 或 Slack 房间。",
   "Choose a project": "选择项目",
   "Delete this project? Its files stay where they are.": "删除这个项目？文件会保留在原处。",
+  "Bots that can use this project": "可以使用此项目的机器人",
+  "Other bots get no brief and can’t open this project’s files.": "其他机器人不会收到简要说明，也无法打开此项目的文件。",
+  "All my bots": "我的所有机器人",
+  "No bots yet": "还没有机器人",
+  "This bot isn’t allowed to use this project. Change it in Projects.": "这个机器人不能使用此项目。可在“项目”中更改。",
 }

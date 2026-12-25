@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { resolveProjectFor } from '@shared/projects'
+import { projectAllowsBot, resolveProjectFor } from '@shared/projects'
 import type { Bot } from '@/types'
 import { ArkProjectStackSvg } from '@/components/ui/ArkGlyphs'
 import { Dialog } from '@/components/ui/Dialog'
@@ -27,7 +27,8 @@ export function ProjectComposerButton({
   }, [refresh])
   if (!isElectron || isGroupChatBot(bot)) return null
   const target = { kind: 'chat' as const, botId: bot.id }
-  const resolved = resolveProjectFor(state, target)
+  const found = resolveProjectFor(state, target)
+  const resolved = found && projectAllowsBot(found.project, bot.id) ? found : undefined
   const label = resolved ? `${tr('Project')}: ${resolved.project.name}` : tr('Project')
   return (
     <>
@@ -43,6 +44,7 @@ export function ProjectComposerButton({
         <ProjectAttachPanel
           target={target}
           access={[projectAccessFor(bot.platformId, 'chat')]}
+          botId={bot.id}
           onAttach={(reference) => {
             onAttach(reference)
             setOpen(false)

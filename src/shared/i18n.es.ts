@@ -3098,4 +3098,9 @@ export const ES: Record<string, string> = {
   "Used by default in rooms and chats without their own project. Not used in PeerSync or Slack rooms.": "Se usa por defecto en salas y chats sin proyecto propio. No se usa en salas de PeerSync ni de Slack.",
   "Choose a project": "Elige un proyecto",
   "Delete this project? Its files stay where they are.": "¿Eliminar este proyecto? Sus archivos se quedan donde están.",
+  "Bots that can use this project": "Bots que pueden usar este proyecto",
+  "Other bots get no brief and can’t open this project’s files.": "Los demás bots no reciben el resumen ni pueden abrir los archivos de este proyecto.",
+  "All my bots": "Todos mis bots",
+  "No bots yet": "Aún no hay bots",
+  "This bot isn’t allowed to use this project. Change it in Projects.": "Este bot no puede usar este proyecto. Cámbialo en Proyectos.",
 }

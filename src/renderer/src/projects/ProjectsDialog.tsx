@@ -8,6 +8,8 @@ import { Field, TextInput } from '@/components/ui/Field'
 import { IconButton } from '@/components/ui/IconButton'
 import { cn } from '@/lib/cn'
 import { useT } from '@/lib/i18n'
+import { isGroupChatBot } from '@/lib/sidebarSections'
+import { useBotStore } from '@/store/botStore'
 import { useProjects } from './projectsClient'
 
 const TEXTAREA =
@@ -24,6 +26,63 @@ export function ProjectSafetyNote({ className }: { className?: string }) {
         {tr('.env files, private keys, wallet backups, and credentials are refused.')}
       </span>
     </p>
+  )
+}
+
+/**
+ * Which of the owner's bots may use a project. "All my bots" keeps no list, so
+ * bots added later can use it too; picking bots stores an explicit list.
+ */
+function ProjectBotsSection({ project }: { project: Project }) {
+  const tr = useT()
+  const mutate = useProjects((s) => s.mutate)
+  const allBots = useBotStore((s) => s.bots)
+  const bots = allBots.filter((bot) => !isGroupChatBot(bot))
+  const all = !project.allowedBotIds
+  const allowed = new Set(project.allowedBotIds ?? bots.map((bot) => bot.id))
+  const setBots = (botIds: string[] | null) =>
+    void mutate({ op: 'setBots', id: project.id, botIds }).catch(() => undefined)
+  return (
+    <section className="flex flex-col gap-1.5">
+      <div className="flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <h3 className="text-ui font-medium">{tr('Bots that can use this project')}</h3>
+          <p className="text-[12px] text-ink-secondary">
+            {tr('Other bots get no brief and can’t open this project’s files.')}
+          </p>
+        </div>
+        <span className="text-[12px] text-ink-secondary">{tr('All my bots')}</span>
+        <SwitchPill
+          size="sm"
+          checked={all}
+          aria-label={tr('All my bots')}
+          onCheckedChange={(on) => setBots(on ? null : bots.map((bot) => bot.id))}
+        />
+      </div>
+      {!all && (
+        <ul className="flex max-h-40 flex-col overflow-y-auto">
+          {bots.map((bot) => (
+            <li key={bot.id}>
+              <label className="flex h-7 cursor-pointer items-center gap-2 rounded-md px-1.5 text-[12.5px] hover:bg-hover">
+                <input
+                  type="checkbox"
+                  checked={allowed.has(bot.id)}
+                  onChange={() => {
+                    const next = new Set(allowed)
+                    if (next.has(bot.id)) next.delete(bot.id)
+                    else next.add(bot.id)
+                    setBots([...next])
+                  }}
+                  className="size-3.5 shrink-0 accent-accent-600"
+                />
+                <span className="min-w-0 flex-1 truncate">{bot.name}</span>
+              </label>
+            </li>
+          ))}
+          {!bots.length && <li className="px-1.5 text-[12px] text-ink-muted">{tr('No bots yet')}</li>}
+        </ul>
+      )}
+    </section>
   )
 }
 
@@ -111,6 +170,7 @@ function ProjectEditor({ project, isDefault }: { project: Project; isDefault: bo
           <p className="text-[12.5px] text-ink-muted">{tr('No files added yet')}</p>
         )}
       </section>
+      <ProjectBotsSection project={project} />
       <div className="flex items-start gap-3 rounded-xl bg-hover/60 px-3 py-2.5">
         <div className="min-w-0 flex-1">
           <div className="text-ui font-medium">{tr('Default for my chats')}</div>

@@ -25,6 +25,10 @@ function cleanTarget(raw: unknown): ProjectTarget {
   return { kind: 'peer', roomId: id('roomId') }
 }
 
+function cleanBotId(raw: unknown): string | undefined {
+  return typeof raw === 'string' && raw ? raw.slice(0, 160) : undefined
+}
+
 export async function handleProjectsRequest(request: ProjectsRequest, win: BrowserWindow | null): Promise<unknown> {
   const projects = getProjectStore()
   switch (request.op) {
@@ -55,8 +59,17 @@ export async function handleProjectsRequest(request: ProjectsRequest, win: Brows
       return projects.attach(cleanTarget(request.target), request.projectId)
     case 'setDefault':
       return projects.setDefault(request.projectId)
+    case 'setBots':
+      return projects.setBots(
+        request.id,
+        Array.isArray(request.botIds) ? request.botIds.filter((id): id is string => typeof id === 'string') : null
+      )
     case 'brief':
-      return projects.brief(cleanTarget(request.target), request.access === 'tools' ? 'tools' : 'manual')
+      return projects.brief(
+        cleanTarget(request.target),
+        request.access === 'tools' ? 'tools' : 'manual',
+        cleanBotId(request.botId)
+      )
     case 'files':
       return projects.files(request.id, request.path)
     case 'readFile':

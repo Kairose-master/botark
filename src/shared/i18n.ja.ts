@@ -3224,4 +3224,9 @@ export const JA: Record<string, string> = {
   "Used by default in rooms and chats without their own project. Not used in PeerSync or Slack rooms.": "独自のプロジェクトがないルームとチャットで既定として使われます。PeerSync や Slack のルームでは使われません。",
   "Choose a project": "プロジェクトを選択",
   "Delete this project? Its files stay where they are.": "このプロジェクトを削除しますか？ファイルはそのまま残ります。",
+  "Bots that can use this project": "このプロジェクトを使えるボット",
+  "Other bots get no brief and can’t open this project’s files.": "ほかのボットには概要が届かず、このプロジェクトのファイルも開けません。",
+  "All my bots": "自分のすべてのボット",
+  "No bots yet": "まだボットがありません",
+  "This bot isn’t allowed to use this project. Change it in Projects.": "このボットはこのプロジェクトを使えません。「プロジェクト」で変更できます。",
 }

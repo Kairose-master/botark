@@ -3226,4 +3226,9 @@ export const KO: Record<string, string> = {
   "Used by default in rooms and chats without their own project. Not used in PeerSync or Slack rooms.": "자체 프로젝트가 없는 방과 대화에 기본으로 쓰여요. PeerSync나 Slack 방에는 쓰이지 않아요.",
   "Choose a project": "프로젝트 선택",
   "Delete this project? Its files stay where they are.": "이 프로젝트를 삭제할까요? 파일은 그대로 남아요.",
+  "Bots that can use this project": "이 프로젝트를 쓸 수 있는 봇",
+  "Other bots get no brief and can’t open this project’s files.": "다른 봇은 요약을 받지 않고 이 프로젝트의 파일도 열 수 없어요.",
+  "All my bots": "내 모든 봇",
+  "No bots yet": "아직 봇이 없어요",
+  "This bot isn’t allowed to use this project. Change it in Projects.": "이 봇은 이 프로젝트를 쓸 수 없어요. 프로젝트에서 바꿀 수 있어요.",
 }

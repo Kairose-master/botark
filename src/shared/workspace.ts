@@ -93,7 +93,9 @@ export interface WorkspaceApprovalView {
 }
 
 export type WorkspaceRequest =
-  | { op: 'status' | 'unbind' | 'dispose' }
+  | { op: 'unbind' | 'dispose' }
+  /** `botId`: list tools as that bot may use them (a project can limit which bots use it). */
+  | { op: 'status'; botId?: string }
   | { op: 'clearApprovals'; all?: boolean }
   | { op: 'bind'; directory?: string }
   | { op: 'import'; targetScope?: McpConfigScope; autoStart?: boolean }

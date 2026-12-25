@@ -76,12 +76,12 @@ export function projectsAvailable(): boolean {
 }
 
 /** Short project brief for a turn, or '' when none applies or Projects are unavailable. Never throws. */
-export async function projectBriefText(target: ProjectTarget, access: ProjectToolAccess): Promise<string> {
+export async function projectBriefText(target: ProjectTarget, access: ProjectToolAccess, botId?: string): Promise<string> {
   if (target.kind === 'peer' || !getBridge()?.projects) return ''
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const brief = await Promise.race([
-      call<ProjectBrief | null>({ op: 'brief', target, access }),
+      call<ProjectBrief | null>({ op: 'brief', target, access, ...(botId ? { botId } : {}) }),
       new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), BRIEF_TIMEOUT_MS) })
     ])
     return brief?.text ?? ''

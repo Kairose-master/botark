@@ -29,6 +29,11 @@ export interface Project {
   sources: ProjectSource[]
   /** Short free-text "latest results" note. Extension point for a later results list. */
   latestResults?: string
+  /**
+   * Which of the owner's bots may use this project. Absent means all of them
+   * (the slice 1 behaviour). A bot not listed gets no brief and no project tools.
+   */
+  allowedBotIds?: string[]
   createdAt: number
   updatedAt: number
 }
@@ -76,7 +81,9 @@ export type ProjectsRequest =
   | { op: 'removeSource'; id: string; sourceId: string }
   | { op: 'attach'; target: ProjectTarget; projectId: string | null }
   | { op: 'setDefault'; projectId: string | null }
-  | { op: 'brief'; target: ProjectTarget; access: ProjectToolAccess }
+  | { op: 'setBots'; id: string; botIds: string[] | null }
+  /** `botId`: the room member taking the turn (1:1 chats carry it in the target). */
+  | { op: 'brief'; target: ProjectTarget; access: ProjectToolAccess; botId?: string }
   | { op: 'files'; id: string; path?: string }
   | { op: 'readFile'; id: string; path: string }
   | { op: 'sharePeer'; id: string; paths: string[] }
@@ -139,6 +146,21 @@ export function projectTargetForScope(scope: string): ProjectTarget | undefined 
   const colon = id.indexOf(':')
   if (colon > 0) return { kind: 'chat', botId: id.slice(0, colon) }
   return { kind: 'room', id }
+}
+
+/** The bot behind a 1:1 chat hub scope (`<botId>:<accountId>`); rooms have none. */
+export function projectBotForScope(scope: string): string | undefined {
+  const target = projectTargetForScope(scope)
+  return target?.kind === 'chat' ? target.botId : undefined
+}
+
+/**
+ * Whether a bot may use a project. Without a list every bot may; with a list
+ * an unknown bot never may (fail closed).
+ */
+export function projectAllowsBot(project: Pick<Project, 'allowedBotIds'>, botId: string | undefined): boolean {
+  if (!project.allowedBotIds) return true
+  return Boolean(botId) && project.allowedBotIds.includes(botId!)
 }
 
 /** Which project applies to a target: explicit attachment first, then the app default. */

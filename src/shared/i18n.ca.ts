@@ -3225,4 +3225,9 @@ export const CA: Record<string, string> = {
   "Used by default in rooms and chats without their own project. Not used in PeerSync or Slack rooms.": "S’usa per defecte a les sales i xats sense projecte propi. No s’usa a les sales de PeerSync ni de Slack.",
   "Choose a project": "Tria un projecte",
   "Delete this project? Its files stay where they are.": "Vols eliminar aquest projecte? Els fitxers es queden on són.",
+  "Bots that can use this project": "Bots que poden fer servir aquest projecte",
+  "Other bots get no brief and can’t open this project’s files.": "Els altres bots no reben el resum ni poden obrir els fitxers d’aquest projecte.",
+  "All my bots": "Tots els meus bots",
+  "No bots yet": "Encara no hi ha bots",
+  "This bot isn’t allowed to use this project. Change it in Projects.": "Aquest bot no pot fer servir aquest projecte. Canvia-ho a Projectes.",
 }
