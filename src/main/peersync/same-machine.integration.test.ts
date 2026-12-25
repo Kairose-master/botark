@@ -209,7 +209,7 @@ describe('PeerSync recovery after a peer changed ports', () => {
     await dialer.service.stop()
     await silentWebSocket(38475)
     await silentWebSocket(38480)
-    const again = boot(dialer.dir)
+    const again = boot(dialer.dir, 200)
     await again.service.start()
     // Measured on a fresh sweep: the one from start() may already be running.
     await waitFor(() => internals(again.service).dialing.size === 0)
@@ -226,7 +226,7 @@ describe('PeerSync recovery after a peer changed ports', () => {
     await target.service.stop()
     await dialer.service.stop()
 
-    const again = boot(dialer.dir)
+    const again = boot(dialer.dir, 200)
     await again.service.start()
     await new Promise((resolve) => setTimeout(resolve, 3_000))
     // Redials keep running at their usual pace, but only the first sweeps reach other listeners.
