@@ -181,10 +181,11 @@ describe('PeerSync listener bind fault tolerance (#282)', () => {
     const service = boot(['192.168.1.23'])
     const state = await service.start()
     expect(state.running).toBe(true)
-    expect(state.port).toBe(38472)
+    // 38472 is the default self-hosted relay port, so the fallback window skips it.
+    expect(state.port).toBe(38473)
     expect(state.hosts).toEqual(['192.168.1.23'])
     const invite = decodeInvite(service.rotateInvite().inviteToken!)
-    expect(invite.endpoints).toEqual(['192.168.1.23:38472'])
+    expect(invite.endpoints).toEqual(['192.168.1.23:38473'])
     expect(httpState.servers[0]!.closed).toBe(true)
     expect(httpState.servers[1]!.listening).toBe(true)
   })

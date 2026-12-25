@@ -62,6 +62,13 @@ export class HandshakeAdmission {
     }
   }
 
+  /** Count one attempt against the IP rate limit without reserving a handshake slot. */
+  tryCharge(ip: string): boolean {
+    const release = this.tryAdmit(ip)
+    release?.()
+    return release !== null
+  }
+
   /** Drop idle IP buckets and forget the oldest ones past the cap. */
   private prune(now: number): void {
     for (const [ip, stamps] of this.hits) {

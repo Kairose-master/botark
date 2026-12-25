@@ -1,7 +1,11 @@
 /** Direct PeerSync listener. Not mobile sync's 19472 and not `/api/mobile/v1/ws`. */
 export const PEER_SYNC_PORT = 38471
-/** Recovery probes after a saved peer port refuses the connection. */
+/** Applies to each step of a recovery probe: opening the socket, then the first handshake reply. */
 export const PEER_SYNC_RECOVERY_TIMEOUT_MS = 400
+/** Ports probed at the same time on one host during a recovery sweep. */
+export const PEER_SYNC_RECOVERY_BATCH = 8
+export const PEER_SYNC_RECOVERY_BACKOFF_BASE_MS = 2_000
+export const PEER_SYNC_RECOVERY_BACKOFF_MAX_MS = 60_000
 export const PEER_SYNC_PATH = '/peer-sync/v1'
 /** Set on the WebSocket server at construction, before any frame is buffered. */
 export const PEER_SYNC_MAX_PAYLOAD = 65536
@@ -14,7 +18,10 @@ export const CONNECT_TIMEOUT_MS = 10_000
 export const OUTBOX_BUFFER_CAP = 65536
 export const HANDSHAKE_TIMEOUT_MS = 10_000
 export const MAX_CONCURRENT_HANDSHAKES = 4
+/** Pairing attempts per IP. These carry an invite. */
 export const IP_ATTEMPT_LIMIT = 20
+/** All direct upgrades per IP. Reconnects carry no invite, so they only count here. */
+export const IP_UPGRADE_LIMIT = 120
 export const IP_ATTEMPT_WINDOW_MS = 60_000
 export const STRIKE_LIMIT = 5
 
