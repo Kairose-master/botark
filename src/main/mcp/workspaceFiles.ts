@@ -169,8 +169,21 @@ const PROJECT_SENSITIVE_NAME_RE = new RegExp([
   String.raw`^.*\.(ppk|keystore|asc|gpg|age|ovpn|keychain|keychain-db|kdb|wallet)$`
 ].join('|'), 'i')
 
-/** Sensitive paths for projects: everything the portal blocks plus wallets, seeds, keystores and tokens. */
+/**
+ * Sensitive paths for projects: everything the portal blocks plus wallets, seeds, keystores and tokens.
+ *
+ * Also checks the NFKC form, so look-alike characters that a case-insensitive
+ * file system folds onto an ASCII name (U+017F "ſ" for "s", fullwidth dots)
+ * cannot dodge the list. Callers still check the canonical on-disk path, which
+ * is what actually decides for files that exist.
+ */
 export function isSensitiveProjectPath(rawPath: string): boolean {
+  if (sensitiveProjectPath(rawPath)) return true
+  const folded = rawPath.normalize('NFKC')
+  return folded !== rawPath && sensitiveProjectPath(folded)
+}
+
+function sensitiveProjectPath(rawPath: string): boolean {
   if (isSensitivePortalPath(rawPath)) return true
   const normalized = normalizePortalRelPath(rawPath)
   if (normalized === '.') return false
@@ -210,11 +223,41 @@ function sourceFor(sources: readonly ProjectRootSource[], label: string): Projec
   return source
 }
 
+/**
+ * A folder source must still be the same real directory that was added. Its
+ * path was canonical when added, so if it (or any folder above it) has since
+ * been replaced by a symlink, the canonical path no longer matches and the
+ * folder is refused instead of following the link somewhere else.
+ */
 async function folderRoot(source: ProjectRootSource): Promise<string> {
-  const root = await realpath(source.path)
-  const info = await lstat(root)
+  const info = await lstat(source.path)
   if (!info.isDirectory()) throw new Error('Project folder is no longer available')
+  const root = await realpath(source.path)
+  if (root !== source.path) throw new Error('Project folder is no longer available')
   return root
+}
+
+const PROTECTED = 'This file is protected and cannot be opened in a project'
+
+/**
+ * Refuse a path inside a folder source whose canonical location is a secret,
+ * even when the name the caller used is not (a symlinked alias folder, or a
+ * case- or Unicode-folded spelling the file system resolves to the same file).
+ * For edits the target may not exist yet: then its folder is resolved and the
+ * new name is checked as given.
+ */
+async function assertCanonicalNotSensitive(root: string, rest: string, editing: boolean): Promise<void> {
+  const lexical = resolve(root, rest || '.')
+  let canonical: string
+  try {
+    canonical = await realpath(lexical)
+  } catch (error) {
+    if (!editing || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    canonical = join(await realpath(dirname(lexical)), basename(lexical))
+  }
+  within(root, canonical)
+  const rel = relative(root, canonical).split(sep).join('/')
+  if (rel && isSensitiveProjectPath(rel)) throw new Error(PROTECTED)
 }
 
 /** A file source must still be the same regular file, not a link to somewhere else. */
@@ -279,10 +322,10 @@ export async function projectFile(
   }
   const source = sourceFor(sources, label)
   const virtual = rest ? `${source.label}/${rest}` : source.label
-  if (rest && isSensitiveProjectPath(rest)) throw new Error('This file is protected and cannot be opened in a project')
+  if (rest && isSensitiveProjectPath(rest)) throw new Error(PROTECTED)
   if (source.kind === 'file') {
     if (rest) throw new Error('Path is outside the project')
-    if (isSensitiveProjectPath(basename(source.path))) throw new Error('This file is protected and cannot be opened in a project')
+    if (isSensitiveProjectPath(basename(source.path))) throw new Error(PROTECTED)
     if (name === 'list') return source.label
     if (name === 'search') return source.label.toLowerCase().includes(query) ? source.label : ''
     const file = await fileSourcePath(source)
@@ -290,15 +333,9 @@ export async function projectFile(
     return editing ? `Saved ${virtual}` : result
   }
   const root = await folderRoot(source)
-  if (name === 'read') {
-    // The lexical name was checked above; also check where a link inside the folder points.
-    const canonical = await realpath(resolve(root, rest || '.'))
-    within(root, canonical)
-    if (isSensitiveProjectPath(relative(root, canonical).split(sep).join('/'))) {
-      throw new Error('This file is protected and cannot be opened in a project')
-    }
-  }
   if (editing && !rest) throw new Error('Select a file inside the project')
+  // The lexical name was checked above; also check where it really lands on disk.
+  await assertCanonicalNotSensitive(root, rest, editing)
   const result = await workspaceFile(root, name, { ...args, path: rest || '.' }, assertCurrent)
   if (name === 'list' || name === 'search') return toProjectLines(source.label, result).join('\n')
   return editing ? `Saved ${virtual}` : result

@@ -43,8 +43,10 @@ export async function handleProjectsRequest(request: ProjectsRequest, win: Brows
     case 'delete':
       return projects.delete(request.id)
     case 'addSource': {
+      // The path always comes from the native dialog; the renderer only picks folder or file.
       if (!win) throw new Error('Desktop window required')
-      const folder = request.kind === 'folder'
+      const kind = request.kind === 'folder' ? 'folder' : 'file'
+      const folder = kind === 'folder'
       const pick = await dialog.showOpenDialog(win, {
         title: folder
           ? nativeDisplayCopy('添加项目文件夹', 'Add a project folder')
@@ -52,7 +54,7 @@ export async function handleProjectsRequest(request: ProjectsRequest, win: Brows
         properties: folder ? ['openDirectory'] : ['openFile']
       })
       if (pick.canceled || !pick.filePaths[0]) return projects.snapshot()
-      return projects.addSource(request.id, pick.filePaths[0], request.kind)
+      return projects.addSource(request.id, pick.filePaths[0], kind)
     }
     case 'removeSource':
       return projects.removeSource(request.id, request.sourceId)
@@ -102,11 +104,19 @@ export async function handleProjectsRequest(request: ProjectsRequest, win: Brows
 }
 
 export function registerProjectsIpc(owner: () => BrowserWindow | null): void {
-  ipcMain.handle(PROJECTS_CHANNEL, async (event, request: ProjectsRequest) => {
+  ipcMain.handle(PROJECTS_CHANNEL, async (event, request: unknown) => {
+    // Only the main window's own top-level page: never another window, a webview, or a subframe.
     const win = owner()
-    if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) {
+    if (
+      !win ||
+      win.isDestroyed() ||
+      !event.senderFrame ||
+      event.sender !== win.webContents ||
+      event.senderFrame !== win.webContents.mainFrame
+    ) {
       throw new Error('Desktop window required')
     }
-    return handleProjectsRequest(request, win)
+    if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Unknown project request')
+    return handleProjectsRequest(request as ProjectsRequest, win)
   })
 }
