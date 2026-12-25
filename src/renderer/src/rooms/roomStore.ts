@@ -49,6 +49,8 @@ import {
 import { createShardedRoomStorage } from './roomStorage'
 import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
+import { projectAccessFor, projectBriefText, projectsAvailable } from '@/projects/projectsClient'
+import { isProjectTool } from '@shared/projects'
 
 export interface RoomTurnProgress {
   turn: number
@@ -1299,6 +1301,17 @@ async function memberReply(
       }
     }
     signal.throwIfAborted()
+    if (projectsAvailable()) {
+      const projectBrief = await raceRoomAbort(
+        projectBriefText(
+          { kind: 'room', id: room.id, ...(room.slackChannel ? { external: true } : {}) },
+          projectAccessFor(member.platform, 'room')
+        ),
+        signal
+      )
+      if (projectBrief) prompt += '\n\n' + projectBrief
+      signal.throwIfAborted()
+    }
     signal.addEventListener('abort', cancel, { once: true })
     dispatched = true
     requestedSessionId = sessionId
@@ -1442,7 +1455,8 @@ async function executeWorkspaceTool(
     const recipient = roomRecipient(room, destination ? `Slack ${destination.channel}` : undefined)
     resultText = await bridge.run(id, toolName, toolArgs, recipient, {
       botId: member.botId,
-      accountId: member.accountId
+      accountId: member.accountId,
+      ...(isProjectTool(toolName) && (destination || room.slackChannel) ? { external: true } : {})
     })
   } catch (error) {
     signal.throwIfAborted()

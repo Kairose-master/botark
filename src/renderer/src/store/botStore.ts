@@ -37,6 +37,8 @@ import { historyRefreshCoordinator, historyScopeKey, type HistoryRefreshReason }
 import { cancelPlatformTurn } from './platformCancel'
 import { markStalledReply, replyWatchdog } from './replyWatchdog'
 import { useOutboxStore } from './outboxStore'
+import { isGroupChatBot } from '@/lib/sidebarSections'
+import { projectAccessFor, projectBriefText, projectsAvailable } from '@/projects/projectsClient'
 
 export interface SendOutboxMessageInput {
   itemId: string
@@ -1282,10 +1284,15 @@ export const useBotStore = create<BotHubState>()(
     }
 
     try {
-      const outboundText =
+      const quotedText =
         message.replyQuote && bot.platformId !== 'grok'
           ? `> ${message.replyQuote.replace(/\n/g, '\n> ')}\n\n${message.text}`
           : message.text
+      // The brief rides along with the outbound text only; the chat bubble keeps what the owner typed.
+      const projectBrief = isGroupChatBot(bot) || !projectsAvailable()
+        ? ''
+        : await projectBriefText({ kind: 'chat', botId }, projectAccessFor(bot.platformId, 'chat'))
+      const outboundText = projectBrief ? `${projectBrief}\n\n${quotedText}` : quotedText
       const receipt = await withTimeout(
         adapter.sendMessage({
           userMessageId: messageId,

@@ -46,6 +46,8 @@ import {
 import { encodeRoomMemberDrag, ROOM_MEMBER_DRAG_MIME } from './roomDnd'
 import { SlackPanel } from './SlackPanel'
 import { WorkspaceTools } from './WorkspaceTools'
+import { ProjectAttachPanel } from '@/projects/ProjectAttachPanel'
+import { projectAccessFor } from '@/projects/projectsClient'
 
 type RoomTab = 'overview' | 'workspace' | 'slack'
 
@@ -507,6 +509,20 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
             </>
           )}
 
+          {tab === 'workspace' && (
+            <ProjectAttachPanel
+              className="mb-4"
+              target={{ kind: 'room', id: room.id, ...(room.slackChannel ? { external: true } : {}) }}
+              access={[...new Set(room.members.map((m) => projectAccessFor(m.platform, 'room')))]}
+              onAttach={(reference) =>
+                window.dispatchEvent(
+                  new CustomEvent('botark:room-append-draft', {
+                    detail: { roomId: room.id, reference }
+                  })
+                )
+              }
+            />
+          )}
           {tab === 'workspace' && (
             <WorkspaceTools
               scope={room.id}

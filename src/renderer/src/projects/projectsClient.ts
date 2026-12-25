@@ -1,0 +1,105 @@
+import { create } from 'zustand'
+import type { PlatformId } from '@adapters/types'
+import { getBridge } from '@/lib/bridge'
+import {
+  resolveProjectFor,
+  type ProjectBrief,
+  type ProjectFileEntry,
+  type ProjectsRequest,
+  type ProjectsState,
+  type ProjectTarget,
+  type ProjectToolAccess
+} from '@shared/projects'
+
+const EMPTY: ProjectsState = { projects: [], attachments: {} }
+const BRIEF_TIMEOUT_MS = 4_000
+
+async function call<T>(request: ProjectsRequest): Promise<T> {
+  const bridge = getBridge()?.projects
+  if (!bridge) throw new Error('Projects are available in the desktop app')
+  return (await bridge.request(request)) as T
+}
+
+interface ProjectsStore {
+  state: ProjectsState
+  loaded: boolean
+  error?: string
+  refresh: () => Promise<void>
+  /** Run a request that returns the new projects state, and keep it. */
+  mutate: (request: ProjectsRequest) => Promise<void>
+}
+
+export const useProjects = create<ProjectsStore>((set) => ({
+  state: EMPTY,
+  loaded: false,
+  refresh: async () => {
+    if (!getBridge()?.projects) return
+    try {
+      set({ state: await call<ProjectsState>({ op: 'list' }), loaded: true, error: undefined })
+    } catch (error) {
+      set({ error: error instanceof Error ? error.message : String(error) })
+    }
+  },
+  mutate: async (request) => {
+    try {
+      const next = await call<ProjectsState>(request)
+      set({ state: next, loaded: true, error: undefined })
+    } catch (error) {
+      set({ error: error instanceof Error ? error.message : String(error) })
+      throw error
+    }
+  }
+}))
+
+export function useProjectFor(target: ProjectTarget | undefined) {
+  const state = useProjects((s) => s.state)
+  return resolveProjectFor(state, target)
+}
+
+/** Explicit project id for a target: a project id, `''` (off), or undefined (follows the default). */
+export function attachmentValue(state: ProjectsState, key: string | undefined): string | undefined {
+  return key && Object.hasOwn(state.attachments, key) ? state.attachments[key] : undefined
+}
+
+/**
+ * Whether the bot on this turn can open project files itself.
+ * Room members get the `[TOOL]` protocol (except Hark, which refuses it);
+ * Hermes reaches the hub through its MCP endpoint. Other 1:1 chats cannot.
+ */
+export function projectAccessFor(platform: PlatformId, where: 'room' | 'chat'): ProjectToolAccess {
+  if (where === 'room') return platform === 'hark' ? 'manual' : 'tools'
+  return platform === 'hermes' ? 'tools' : 'manual'
+}
+
+export function projectsAvailable(): boolean {
+  return Boolean(getBridge()?.projects)
+}
+
+/** Short project brief for a turn, or '' when none applies or Projects are unavailable. Never throws. */
+export async function projectBriefText(target: ProjectTarget, access: ProjectToolAccess): Promise<string> {
+  if (target.kind === 'peer' || !getBridge()?.projects) return ''
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const brief = await Promise.race([
+      call<ProjectBrief | null>({ op: 'brief', target, access }),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), BRIEF_TIMEOUT_MS) })
+    ])
+    return brief?.text ?? ''
+  } catch {
+    return ''
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+export function listProjectFiles(id: string, path = '.'): Promise<ProjectFileEntry[]> {
+  return call<ProjectFileEntry[]>({ op: 'files', id, path })
+}
+
+export function readProjectFile(id: string, path: string): Promise<string> {
+  return call<string>({ op: 'readFile', id, path })
+}
+
+export function sharePeerProjectFiles(id: string, paths: string[]): Promise<string> {
+  return call<string>({ op: 'sharePeer', id, paths })
+}
