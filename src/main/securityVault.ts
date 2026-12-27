@@ -10,7 +10,7 @@
  * 3. Shared macOS `Developer ID Application` code-signature detector for `updater.ts`.
  */
 import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, ipcMain, safeStorage } from 'electron'
 import { PROMPT_TEMPLATES_FILE } from '@shared/promptTemplates'
@@ -65,6 +65,7 @@ const AUDITED_STORES: ReadonlyArray<{ id: string; label: string; fileName: strin
   { id: 'credential-policies', label: '密码库访问范围策略', fileName: 'botark-credential-policies.json' },
   { id: 'credential-audit', label: '密码库使用审计日志', fileName: 'botark-credential-audit.json' },
   { id: 'mini-apps', label: '智能体小程序注册库', fileName: 'botark-mini-apps.json' },
+  { id: 'projects', label: '项目', fileName: 'projects.json' },
   { id: 'prompt-templates', label: '提示词模板库', fileName: PROMPT_TEMPLATES_FILE }
 ]
 
@@ -323,15 +324,16 @@ export function inspectMacCodeSignature(): Promise<MacSignatureInfo> {
   return signaturePromise
 }
 
-function countEntriesInStore(filePath: string): number {
+function countEntriesInStore(filePath: string, strict: boolean): number {
   try {
-    const parsed = readJsonFile<unknown>(filePath, null, (r) => r !== null && typeof r === 'object')
+    const parsed = readJsonFile<unknown>(filePath, null, (r) => r !== null && typeof r === 'object', { strict })
     if (!parsed) return 0
     if (Array.isArray(parsed)) return parsed.length
     const obj = parsed as Record<string, unknown>
     if (obj['accounts'] && typeof obj['accounts'] === 'object' && !Array.isArray(obj['accounts'])) {
       return Object.keys(obj['accounts'] as Record<string, unknown>).length
     }
+    if (Array.isArray(obj['projects'])) return obj['projects'].length
     if (Array.isArray(obj['templates'])) return obj['templates'].length
     return Object.keys(obj).length
   } catch {
@@ -353,7 +355,8 @@ function auditStoreFile(spec: { id: string; label: string; fileName: string }): 
     }
   }
   try {
-    const st = statSync(fullPath)
+    const st = lstatSync(fullPath)
+    if (!st.isFile()) throw new Error('Expected a regular file')
     const perm = st.mode & 0o777
     const ownerOnly = process.platform === 'win32' ? true : (perm & 0o077) === 0
     return {
@@ -363,7 +366,7 @@ function auditStoreFile(spec: { id: string; label: string; fileName: string }): 
       exists: true,
       modeOctal: `0${perm.toString(8)}`,
       ownerOnly,
-      entryCount: countEntriesInStore(fullPath)
+      entryCount: countEntriesInStore(fullPath, spec.id === 'projects')
     }
   } catch {
     return {
@@ -390,7 +393,8 @@ export function hardenVaultFilePermissions(): number {
     const fullPath = join(userDataDir(), name)
     if (!existsSync(fullPath)) continue
     try {
-      const st = statSync(fullPath)
+      const st = lstatSync(fullPath)
+      if (!st.isFile()) continue
       if ((st.mode & 0o077) !== 0) {
         chmodSync(fullPath, 0o600)
         repaired += 1

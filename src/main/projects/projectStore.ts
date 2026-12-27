@@ -1,7 +1,7 @@
-import { readFileSync } from 'node:fs'
-import { basename } from 'node:path'
+import { readdirSync, rmSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { writeJsonAtomic } from '../jsonFile'
+import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 import {
   assertAddableProjectSource,
   isSensitiveProjectPath,
@@ -125,6 +125,7 @@ function uniqueLabel(project: Project, path: string): string {
  * user data folder; file contents are never copied into it.
  */
 export class ProjectStore {
+  private disposed = false
   private state: ProjectsState | undefined
   /**
    * Rooms the renderer last reported as mirrored to an outside audience. Each
@@ -135,20 +136,34 @@ export class ProjectStore {
 
   constructor(private readonly file: string, private readonly home: string) {}
 
+  purge(): void {
+    // A pending picker or source validation may still hold this instance.
+    this.disposed = true
+    this.state = undefined
+    this.externalRooms.clear()
+    rmSync(this.file, { force: true })
+    const dir = dirname(this.file)
+    const prefix = basename(this.file) + '.corrupt-'
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith(prefix)) rmSync(join(dir, name), { force: true })
+    }
+  }
+
   snapshot(): ProjectsState {
+    if (this.disposed) throw new Error('Project store was reset')
     if (!this.state) {
-      try {
-        this.state = sanitize(JSON.parse(readFileSync(this.file, 'utf8')))
-      } catch {
-        this.state = emptyState()
-      }
+      this.state = sanitize(readJsonFile(this.file, emptyState(),
+        (raw) => Array.isArray((raw as Partial<ProjectsState> | null)?.projects),
+        { strict: true }
+      ))
     }
     return this.state
   }
 
   private commit(next: ProjectsState): ProjectsState {
-    this.state = next
+    if (this.disposed) throw new Error('Project store was reset')
     writeJsonAtomic(this.file, { version: 1, ...next })
+    this.state = next
     return next
   }
 

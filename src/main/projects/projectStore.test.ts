@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { PROJECT_BRIEF_CLOSE, PROJECT_BRIEF_OPEN, stripProjectBrief } from '@shared/projects'
 import { isSensitiveProjectPath, projectFile } from '../mcp/workspaceFiles'
+import { JsonStoreReadError } from '../jsonFile'
 import { ProjectStore } from './projectStore'
 
 let base: string
@@ -211,5 +212,46 @@ describe('PeerSync isolation', () => {
     await expect(store.sharePeer(project.id, [])).rejects.toThrow()
     await expect(store.sharePeer(project.id, ['docs/.env'])).rejects.toThrow()
     await expect(store.sharePeer(project.id, ['docs/../outside.txt'])).rejects.toThrow()
+  })
+})
+
+describe('project registry recovery', () => {
+  it('blocks mutations after a read failure and retries when the file becomes readable', async () => {
+    const file = join(base, 'projects.json')
+    const saved = join(base, 'saved')
+    store.create('Original')
+    const retry = new ProjectStore(file, home)
+    await rename(file, saved)
+    await mkdir(file)
+    expect(() => retry.snapshot()).toThrow(JsonStoreReadError)
+    expect(() => retry.create('Blocked')).toThrow(JsonStoreReadError)
+    await rm(file, { recursive: true })
+    await rename(saved, file)
+    retry.create('New')
+    expect(new ProjectStore(file, home).snapshot().projects.map(p => p.name)).toEqual(['Original', 'New'])
+  })
+
+  it('keeps malformed JSON for recovery before writing a new registry', async () => {
+    await writeFile(join(base, 'projects.json'), '{broken')
+    store.create('New')
+    const backup = (await readdir(base)).find(name => name.startsWith('projects.json.corrupt-'))
+    expect(await readFile(join(base, backup!), 'utf8')).toBe('{broken')
+  })
+
+  it('blocks replacement if the backup cannot be created', async () => {
+    // Adding the recovery suffix exceeds the filesystem component length limit.
+    const file = join(base, 'x'.repeat(250))
+    await writeFile(file, '{broken')
+    const registry = new ProjectStore(file, home)
+    expect(() => registry.create('Blocked')).toThrow(JsonStoreReadError)
+    expect(await readFile(file, 'utf8')).toBe('{broken')
+  })
+
+  it('refuses a symlinked registry without reading or replacing it', async () => {
+    const file = join(base, 'projects.json')
+    await symlink(notes, file)
+    expect(() => store.create('Blocked')).toThrow(JsonStoreReadError)
+    expect(await realpath(file)).toBe(notes)
+    expect(await readFile(notes, 'utf8')).toBe('loose notes')
   })
 })

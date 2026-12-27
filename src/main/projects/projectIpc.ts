@@ -33,6 +33,9 @@ function cleanBotId(raw: unknown): string | undefined {
 export async function handleProjectsRequest(request: ProjectsRequest, win: BrowserWindow | null): Promise<unknown> {
   const projects = getProjectStore()
   switch (request.op) {
+    case 'purge':
+      store = undefined
+      return projects.purge()
     case 'list':
       return projects.snapshot()
     case 'create':

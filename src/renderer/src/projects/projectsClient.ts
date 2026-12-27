@@ -14,13 +14,19 @@ import {
 const EMPTY: ProjectsState = { projects: [], attachments: {} }
 const BRIEF_TIMEOUT_MS = 4_000
 
+// A reply from before a wipe must never repopulate the renderer cache.
+let generation = 0
+let wiping = false
+
 async function call<T>(request: ProjectsRequest): Promise<T> {
+  if (wiping && request.op !== 'purge') throw new Error('Project cleanup in progress')
   const bridge = getBridge()?.projects
   if (!bridge) throw new Error('Projects are available in the desktop app')
   return (await bridge.request(request)) as T
 }
 
 interface ProjectsStore {
+  wipeAll: () => Promise<void>
   state: ProjectsState
   loaded: boolean
   error?: string
@@ -32,20 +38,33 @@ interface ProjectsStore {
 export const useProjects = create<ProjectsStore>((set) => ({
   state: EMPTY,
   loaded: false,
-  refresh: async () => {
-    if (!getBridge()?.projects) return
+  wipeAll: async () => {
+    const started = ++generation
+    wiping = true
     try {
-      set({ state: await call<ProjectsState>({ op: 'list' }), loaded: true, error: undefined })
+      set({ state: EMPTY, loaded: false, error: undefined })
+      if (getBridge()?.projects) await call({ op: 'purge' })
+    } finally {
+      if (started === generation) wiping = false
+    }
+  },
+  refresh: async () => {
+    const started = generation
+    if (wiping || !getBridge()?.projects) return
+    try {
+      const state = await call<ProjectsState>({ op: 'list' })
+      if (started === generation) set({ state, loaded: true, error: undefined })
     } catch (error) {
-      set({ error: error instanceof Error ? error.message : String(error) })
+      if (!wiping && started === generation) set({ error: error instanceof Error ? error.message : String(error) })
     }
   },
   mutate: async (request) => {
+    const started = generation
     try {
       const next = await call<ProjectsState>(request)
-      set({ state: next, loaded: true, error: undefined })
+      if (started === generation) set({ state: next, loaded: true, error: undefined })
     } catch (error) {
-      set({ error: error instanceof Error ? error.message : String(error) })
+      if (!wiping && started === generation) set({ error: error instanceof Error ? error.message : String(error) })
       throw error
     }
   }
@@ -83,6 +102,7 @@ export async function projectBriefText(
   context: { botId?: string; scope?: string } = {}
 ): Promise<string> {
   if (target.kind === 'peer' || !getBridge()?.projects) return ''
+  const started = generation
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const brief = await Promise.race([
@@ -93,7 +113,7 @@ export async function projectBriefText(
       }),
       new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), BRIEF_TIMEOUT_MS) })
     ])
-    return brief?.text ?? ''
+    return started === generation ? brief?.text ?? '' : ''
   } catch {
     return ''
   } finally {

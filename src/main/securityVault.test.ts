@@ -147,6 +147,19 @@ describe('securityVault', () => {
     await expect(setVaultSecret('../escape', 'x')).rejects.toBeInstanceOf(TypeError)
   })
 
+  it('audits project counts and repairs registry permissions', async () => {
+    const file = join(dir, 'projects.json')
+    writeFileSync(file, JSON.stringify({ projects: [{ id: 'p' }], attachments: {} }))
+    chmodSync(file, 0o644)
+    const audit = (await getSecurityVaultStatus()).stores.find(s => s.id === 'projects')
+    expect(audit).toMatchObject({ exists: true, entryCount: 1 })
+    if (process.platform !== 'win32') {
+      expect(audit?.ownerOnly).toBe(false)
+      hardenVaultFilePermissions()
+      expect(statSync(file).mode & 0o777).toBe(0o600)
+    }
+  })
+
   it('audits and repairs loose file permissions to 0600', async () => {
     const looseFile = join(dir, 'dot-accounts.json')
     writeFileSync(looseFile, JSON.stringify({ acc_1: { encTokens: 'abc' } }), { mode: 0o644 })

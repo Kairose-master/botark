@@ -12,6 +12,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { useT, t } from '@/lib/i18n'
+import { useProjects } from '@/projects/projectsClient'
 import { clearVaultCredentials } from '@/lib/vaultClient'
 import { clearRoomPersistence, stopRoom, useRooms } from '@/rooms/roomStore'
 import { clearWorkspacePersistence, useBotStore } from '@/store/botStore'
@@ -178,13 +179,17 @@ async function purgeCredentials() {
       throw new Error(t('Could not clear registered mini apps'))
     }
   })
+  await attempt(t('Projects'), useProjects.getState().wipeAll)
   await attempt(t('Security vault'), clearVaultCredentials)
   const vault = bridge?.vault
   if (vault?.status) {
     await attempt(t('Security vault'), async () => {
       const { stores } = await vault.status()
       for (const store of stores) {
-        if (PURGED_VAULT_STORES.has(store.id) && (store.entryCount > 0 || (store.exists && store.modeOctal === null))) {
+        const uncleared = store.id === 'projects'
+          ? store.exists
+          : PURGED_VAULT_STORES.has(store.id) && (store.entryCount > 0 || (store.exists && store.modeOctal === null))
+        if (uncleared) {
           failures.push(t('Could not verify that {file} is empty', { file: store.fileName }))
         }
       }

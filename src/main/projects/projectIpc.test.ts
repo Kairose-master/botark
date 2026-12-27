@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -13,10 +13,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock('electron', () => ({
   ipcMain: { handle: mocks.handle },
   dialog: { showOpenDialog: mocks.showOpenDialog },
-  app: { getPath: () => tmpdir() }
+  app: { getPath: () => base }
 }))
 
-import { registerProjectsIpc, setProjectStoreForTests } from './projectIpc'
+import { getProjectStore, registerProjectsIpc, setProjectStoreForTests } from './projectIpc'
 import { ProjectStore } from './projectStore'
 
 const mainFrame = { name: 'main' }
@@ -50,6 +50,23 @@ afterEach(async () => {
 })
 
 describe('projects IPC', () => {
+  it('purges the registry and backups, invalidates pending writes and preserves sources', async () => {
+    const project = store.create('Old')
+    await store.addSource(project.id, folder, 'folder')
+    store.setDefault(project.id)
+    const source = join(folder, 'notes.txt')
+    await writeFile(source, 'keep')
+    for (const suffix of ['1', '2']) await writeFile(join(base, 'projects.json.corrupt-' + suffix), 'old')
+    const pending = store.addSource(project.id, source, 'file')
+    await handler()({ sender, senderFrame: mainFrame }, { op: 'purge' })
+    await expect(pending).rejects.toThrow('reset')
+    expect(() => store.create('Stale')).toThrow('reset')
+    expect(getProjectStore()).not.toBe(store)
+    expect(getProjectStore().snapshot()).toEqual({ projects: [], attachments: {} })
+    expect(await readdir(base)).toEqual(['home'])
+    expect(await readFile(source, 'utf8')).toBe('keep')
+  })
+
   it('only answers the main window’s main frame', async () => {
     const list = { op: 'list' }
     await expect(handler()({ sender, senderFrame: mainFrame }, list)).resolves.toEqual(store.snapshot())

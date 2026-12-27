@@ -91,6 +91,7 @@ export interface ProjectFileEntry {
 }
 
 export type ProjectsRequest =
+  | { op: 'purge' }
   | { op: 'list' }
   | { op: 'create'; name: string }
   | { op: 'update'; id: string; name?: string; instructions?: string; latestResults?: string }
