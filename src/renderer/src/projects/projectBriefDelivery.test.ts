@@ -6,7 +6,7 @@ import { resolveProjectFor, type ProjectsRequest } from '@shared/projects'
 import type { Bot, BotAccount } from '@/types'
 import { useBotStore } from '@/store/botStore'
 import type { CollabRoom, RoomMember } from '@/rooms/model'
-import { flushRoomPersistence, roomProjectTarget, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
+import { branchRoom, flushRoomPersistence, roomProjectTarget, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
 
 const BRIEF = '<botark-project>\nProject: Launch site\nFiles:\n- docs/\n</botark-project>'
 
@@ -142,12 +142,27 @@ describe('project brief in rooms', () => {
     expect(resolveProjectFor(defaults, roomProjectTarget(room))).toBeUndefined()
   })
 
+  it('requests a quarter of the compact room budget', async () => {
+    const { request } = await runRoom('dot', { promptBudget: { preset: 'compact' } })
+    expect(request.mock.calls[0]![0]).toMatchObject({ op: 'brief', maxChars: 1500 })
+  })
+
+  it('does not publish a branch if copying the parent project setting fails', async () => {
+    await runRoom('dot')
+    const parent = useRooms.getState().rooms[0]!
+    const request = vi.fn().mockRejectedValue(new Error('Registry unavailable'))
+    vi.stubGlobal('window', { electron: { projects: { request } } })
+    expect(await branchRoom(parent.id, parent.messages[0]!.id)).toBeUndefined()
+    expect(request).toHaveBeenCalledWith({ op: 'branchRoom', parentId: parent.id, roomId: expect.any(String) })
+    expect(useRooms.getState().rooms).toHaveLength(1)
+  })
+
   it('adds the brief to every turn of an attached room', async () => {
     const { request, prompts } = await runRoom('dot')
     expect(prompts).toHaveLength(1)
     expect(prompts[0]).toContain(BRIEF)
     expect(prompts[0]).toContain('plan the launch')
-    expect(request).toHaveBeenCalledWith({ op: 'brief', target: { kind: 'room', id: 'room_p' }, access: 'tools', botId: 'bot_m' })
+    expect(request).toHaveBeenCalledWith({ op: 'brief', target: { kind: 'room', id: 'room_p' }, access: 'tools', botId: 'bot_m', maxChars: 3000 })
   })
 
   it('tells platforms that refuse tools to ask for files, and marks Slack-mirrored rooms as external', async () => {

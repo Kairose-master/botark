@@ -98,6 +98,7 @@ export type ProjectsRequest =
   | { op: 'delete'; id: string }
   | { op: 'addSource'; id: string; kind: 'folder' | 'file' }
   | { op: 'removeSource'; id: string; sourceId: string }
+  | { op: 'branchRoom'; parentId: string; roomId: string }
   | { op: 'attach'; target: ProjectTarget; projectId: string | null }
   | { op: 'setDefault'; projectId: string | null }
   | { op: 'setBots'; id: string; botIds: string[] | null }
@@ -109,7 +110,7 @@ export type ProjectsRequest =
    * `scope`: a 1:1 chat's hub scope (`<botId>:<accountId>`); `tools` access there
    * holds only while that scope's bot can reach the project tools.
    */
-  | { op: 'brief'; target: ProjectTarget; access: ProjectToolAccess; botId?: string; scope?: string }
+  | { op: 'brief'; maxChars?: number; target: ProjectTarget; access: ProjectToolAccess; botId?: string; scope?: string }
   | { op: 'files'; id: string; path?: string }
   | { op: 'readFile'; id: string; path: string }
   | { op: 'sharePeer'; id: string; paths: string[] }
@@ -234,40 +235,65 @@ export function formatProjectBrief(
   index: readonly ProjectFileEntry[],
   access: ProjectToolAccess,
   /** The session the brief is for; its own results are left out (it already has them). */
-  forSourceKey?: string
+  forSourceKey?: string,
+  maxChars = Infinity
 ): string {
-  const lines = [PROJECT_BRIEF_OPEN, `Project: ${clip(project.name, 120)}`]
-  if (project.instructions.trim()) lines.push(`Instructions: ${clip(project.instructions, BRIEF_INSTRUCTIONS_MAX)}`)
-  if (index.length) {
-    lines.push('Files:')
-    for (const entry of index.slice(0, BRIEF_INDEX_MAX)) lines.push(`- ${entry.path}${entry.directory ? '/' : ''}`)
-    if (index.length > BRIEF_INDEX_MAX) lines.push(`- … ${index.length - BRIEF_INDEX_MAX} more`)
-  } else {
-    lines.push('Files: (none added)')
+  const guidance = access === 'tools'
+    ? 'To open a file, use the project_list, project_read, or project_search tools with the paths above. Writes need the owner’s approval.'
+    : 'You cannot open these files yourself here. Ask the owner to attach a file if you need its contents.'
+  const lines = [PROJECT_BRIEF_OPEN, guidance, PROJECT_BRIEF_CLOSE]
+  let remaining = maxChars - lines.join('\n').length
+  function add(line: string, position = lines.length - 2): boolean {
+    if (line.length + 1 > remaining) return false
+    lines.splice(position, 0, line.replace(/<\/?botark-project>/gi, tag => '‹' + tag.slice(1, -1) + '›'))
+    remaining -= line.length + 1
+    return true
   }
-  if (project.latestResults?.trim()) lines.push(`Latest results: ${clip(project.latestResults, BRIEF_RESULTS_MAX)}`)
+
+  if (!add(`Project: ${clip(project.name, Math.min(120, Math.floor(maxChars / 5)))}`)) return ''
+  if (project.instructions.trim()) {
+    add(`Instructions: ${clip(project.instructions, Math.min(BRIEF_INSTRUCTIONS_MAX, Math.floor(remaining * 0.45)))}`)
+  }
+  let filesAt = lines.length - 2
+  if (project.latestResults?.trim()) {
+    add(`Latest results: ${clip(project.latestResults, Math.min(BRIEF_RESULTS_MAX, Math.floor(remaining / 3)))}`)
+  }
   const recent = (project.results ?? []).filter((r) => r.sourceKey !== forSourceKey).slice(0, BRIEF_COLLECTED_MAX)
-  if (recent.length) {
-    lines.push('Recent results from other chats:')
-    for (const result of recent) {
-      const who = [result.sourceName, result.botName].filter(Boolean).map((part) => clip(part!, 60)).join(' · ')
-      lines.push(`- ${who}: ${clip(result.text, BRIEF_COLLECTED_TEXT_MAX)}`)
-    }
+  const reservedForFiles = index.length ? remaining / 2 : 0
+  for (const result of recent) {
+    const who = [result.sourceName, result.botName].filter(Boolean).map((part) => clip(part!, 60)).join(' · ')
+    const heading = result === recent[0] ? 'Recent results from other chats:\n' : ''
+    const line = `${heading}- ${who}: ${clip(result.text, BRIEF_COLLECTED_TEXT_MAX)}`
+    if (remaining - line.length - 1 < reservedForFiles || !add(line)) break
   }
-  lines.push(
-    access === 'tools'
-      ? 'To open a file, use the project_list, project_read, or project_search tools with the paths above. Writes need the owner’s approval.'
-      : 'You cannot open these files yourself here. Ask the owner to attach a file if you need its contents.'
-  )
-  lines.push(PROJECT_BRIEF_CLOSE)
+  // Spend the remaining space on complete paths. Never truncate the tool guidance or closing tag.
+  if (!index.length) add('Files: (none added)', filesAt)
+  else if (add('Files:', filesAt)) {
+    filesAt++
+    let shown = 0
+    for (const entry of index.slice(0, BRIEF_INDEX_MAX)) {
+      if (!add(`- ${entry.path}${entry.directory ? '/' : ''}`, filesAt)) break
+      filesAt++
+      shown++
+    }
+    if (shown < index.length) add(`- … ${index.length - shown} more`, filesAt)
+  }
   return lines.join('\n')
 }
 
-/** Remove a project brief block from text (e.g. when a provider echoes the prompt back in history). */
+/** Remove every complete project brief echoed in history. */
 export function stripProjectBrief(text: string): string {
-  const start = text.indexOf(PROJECT_BRIEF_OPEN)
-  if (start < 0) return text
-  const end = text.indexOf(PROJECT_BRIEF_CLOSE, start)
-  if (end < 0) return text
-  return (text.slice(0, start) + text.slice(end + PROJECT_BRIEF_CLOSE.length)).replace(/^\s+/, '')
+  let cursor = 0
+  const parts: string[] = []
+  while (cursor < text.length) {
+    const start = text.indexOf(PROJECT_BRIEF_OPEN, cursor)
+    if (start < 0) break
+    const end = text.indexOf(PROJECT_BRIEF_CLOSE, start + PROJECT_BRIEF_OPEN.length)
+    if (end < 0) break
+    parts.push(text.slice(cursor, start))
+    cursor = end + PROJECT_BRIEF_CLOSE.length
+  }
+  if (!cursor) return text
+  parts.push(text.slice(cursor))
+  return parts.join('').trimStart()
 }

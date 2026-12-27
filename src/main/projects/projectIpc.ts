@@ -61,6 +61,13 @@ export async function handleProjectsRequest(request: ProjectsRequest, win: Brows
     }
     case 'removeSource':
       return projects.removeSource(request.id, request.sourceId)
+    case 'branchRoom': {
+      const { parentId, roomId } = request
+      if (typeof parentId !== 'string' || !parentId || typeof roomId !== 'string' || !roomId) throw new Error('Invalid room')
+      const state = projects.snapshot()
+      const explicit = state.attachments['room:' + parentId]
+      return explicit === undefined ? state : projects.attach({ kind: 'room', id: roomId }, explicit)
+    }
     case 'attach':
       return projects.attach(cleanTarget(request.target), request.projectId)
     case 'setDefault':
@@ -93,7 +100,9 @@ export async function handleProjectsRequest(request: ProjectsRequest, win: Brows
         const scope = typeof request.scope === 'string' ? request.scope.slice(0, 400) : ''
         if (!scope.startsWith(target.botId + ':') || !projectToolsReachable(scope)) access = 'manual'
       }
-      return projects.brief(target, access, cleanBotId(request.botId))
+      const maxChars = target.kind === 'room' && typeof request.maxChars === 'number' && Number.isFinite(request.maxChars)
+        ? Math.max(0, Math.floor(request.maxChars)) : undefined
+      return projects.brief(target, access, cleanBotId(request.botId), maxChars)
     }
     case 'files':
       return projects.files(request.id, request.path)

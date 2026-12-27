@@ -992,8 +992,8 @@ export function RoomView({ id }: { id: string }) {
       externalAudiences: audience ? { [id]: audience } : undefined
     })
   )
-  const handleBranch = useCallback((messageId: string) => {
-    const created = branchRoom(id, messageId)
+  const handleBranch = useCallback(async (messageId: string) => {
+    const created = await branchRoom(id, messageId)
     if (created) selectBot(created.id)
   }, [id, selectBot])
 

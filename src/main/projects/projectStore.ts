@@ -287,7 +287,7 @@ export class ProjectStore {
     return projectAllowsBot(resolved.project, target.kind === 'chat' ? target.botId : botId) ? resolved : undefined
   }
 
-  async brief(target: ProjectTarget, access: ProjectToolAccess, botId?: string): Promise<ProjectBrief | null> {
+  async brief(target: ProjectTarget, access: ProjectToolAccess, botId?: string, maxChars?: number): Promise<ProjectBrief | null> {
     this.noteAudience(target)
     const resolved = this.resolveFor(target, botId)
     if (!resolved) return null
@@ -296,7 +296,7 @@ export class ProjectStore {
       projectId: resolved.project.id,
       name: resolved.project.name,
       viaDefault: resolved.viaDefault,
-      text: formatProjectBrief(resolved.project, index, access, projectTargetKey(target))
+      text: formatProjectBrief(resolved.project, index, access, projectTargetKey(target), maxChars)
     }
   }
 

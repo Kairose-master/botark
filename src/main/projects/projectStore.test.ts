@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { PROJECT_BRIEF_CLOSE, PROJECT_BRIEF_OPEN, stripProjectBrief } from '@shared/projects'
-import { isSensitiveProjectPath, projectFile } from '../mcp/workspaceFiles'
+import { assertAddableProjectSource, isSensitiveProjectPath, projectFile } from '../mcp/workspaceFiles'
 import { JsonStoreReadError } from '../jsonFile'
 import { ProjectStore } from './projectStore'
 
@@ -254,4 +254,15 @@ describe('project registry recovery', () => {
     expect(await realpath(file)).toBe(notes)
     expect(await readFile(notes, 'utf8')).toBe('loose notes')
   })
+})
+
+it.skipIf(process.platform === 'win32')('rejects broad directories and aliases while allowing specific subfolders', async () => {
+  const alias = join(home, 'temp-link')
+  await symlink('/tmp', alias, 'dir')
+  const paths = ['/tmp', '/etc', alias]
+  if (process.platform === 'darwin') paths.push('/Users', '/private/tmp', '/private/etc')
+  for (const path of paths) {
+    await expect(assertAddableProjectSource(path, 'folder', home)).rejects.toThrow('smaller folder')
+  }
+  await expect(assertAddableProjectSource(docs, 'folder', home)).resolves.toBe(docs)
 })

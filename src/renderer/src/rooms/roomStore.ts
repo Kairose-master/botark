@@ -43,6 +43,7 @@ import {
   advanceRoomMemory,
   normalizeRoomMemory,
   normalizeRoomPromptBudget,
+  resolveRoomPromptBudget,
   rebuildRoomMemory,
   setRoomMemoryNotes
 } from './roomMemory'
@@ -59,7 +60,7 @@ import {
 } from './roomRelayCaps'
 import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
-import { collectProjectResult, projectAccessFor, projectBriefText, projectsAvailable } from '@/projects/projectsClient'
+import { collectProjectResult, projectAccessFor, projectBriefText, projectsAvailable, useProjects } from '@/projects/projectsClient'
 import { isProjectTool } from '@shared/projects'
 
 export interface RoomTurnProgress {
@@ -885,17 +886,27 @@ export function canBranchRoomById(roomId: string): boolean {
  * Creates an independent local room branched from `messageId` in `roomId` (#272).
  * Leaves the parent room untouched and never starts a turn in the new branch.
  */
-export function branchRoom(
+export async function branchRoom(
   roomId: string,
   messageId: string,
   options: { title?: string } = {}
-): CollabRoom | undefined {
+): Promise<CollabRoom | undefined> {
   const state = useRooms.getState()
   const parent = state.rooms.find((r) => r.id === roomId)
   if (!parent || !canBranchRoom(parent, state)) return undefined
   const title = options.title?.trim() || t('Branch of {room}', { room: parent.title })
   const branched = createBranchedRoom(parent, messageId, { title })
   if (!branched) return undefined
+  // Persist even an explicit opt-out before the branch can start a turn.
+  if (projectsAvailable()) {
+    try {
+      await useProjects.getState().mutate({ op: 'branchRoom', parentId: parent.id, roomId: branched.id })
+    } catch (error) {
+      setError(roomId, error instanceof Error ? error.message : String(error))
+      return undefined
+    }
+    if (!canBranchRoomById(roomId)) return undefined
+  }
   useRooms.setState((s) => ({ rooms: [...s.rooms, branched] }))
   return branched
 }
@@ -1419,7 +1430,7 @@ async function memberReply(
         projectBriefText(
           roomProjectTarget(room),
           projectAccessFor(member.platform, 'room'),
-          { botId: member.botId }
+          { botId: member.botId, maxChars: Math.floor(resolveRoomPromptBudget(room.promptBudget).maxChars / 4) }
         ),
         signal
       )

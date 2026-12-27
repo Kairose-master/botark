@@ -34,7 +34,7 @@ const SECRET_PATTERNS: RegExp[] = [
 
 /** `password = hunter2`, `API_KEY: abc`, `"token": "abc"` — keep the name, drop the value. */
 const SECRET_ASSIGNMENT =
-  /\b([A-Za-z0-9_.-]*?(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)(?:[_.-][A-Za-z0-9]+)*)(["']?\s*[:=]\s*["']?)([^\s"',;]{4,})/gi
+  /\b([A-Za-z0-9_.-]*?(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)(?:[_.-][A-Za-z0-9]+)*)(["']?\s*[:=]\s*)(?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|'(?:\\[\s\S]|[^'\\])*(?:'|\\?$)|[^\s"',;]{4,})/gi
 
 const SEED_HINT = /\b(seed|mnemonic|recovery|secret)\s*(phrase|words)?\b|\bprivate\s*key\b/i
 /** Twelve or more short lowercase words in a row: a likely BIP-39 phrase when a seed is mentioned. */

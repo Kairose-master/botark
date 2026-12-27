@@ -121,6 +121,13 @@ describe('result summaries', () => {
     expect(long.endsWith(' …')).toBe(true)
   })
 
+  it('redacts whole quoted assignments including escaped quotes and truncated values', () => {
+    expect(redactSecrets('password: "my secret phrase"; done')).toBe('password: [redacted]; done')
+    expect(redactSecrets(String.raw`"token": "a \"quoted\" value", ok`)).toBe('"token": [redacted], ok')
+    expect(redactSecrets(String.raw`secret='it\'s a secret' ok`)).toBe('secret=[redacted] ok')
+    expect(redactSecrets('api_key="cut off here')).toBe('api_key=[redacted]')
+  })
+
   it('redacts keys, tokens, credentials, and seed phrases', () => {
     const text = redactSecrets([
       'key sk-ant-api03-abcdefghijklmnopqrstuvwx',

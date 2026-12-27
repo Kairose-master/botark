@@ -381,10 +381,13 @@ export async function assertAddableProjectSource(path: string, kind: 'folder' | 
   const parsedRoot = resolve(canonical, '/')
   let canonicalHome = home
   try { canonicalHome = await realpath(home) } catch { /* keep as given */ }
-  if (canonical === parsedRoot || canonical === canonicalHome) {
+  const rel = canonical.slice(parsedRoot.length).split(sep).join('/')
+  // Compare the whole root-relative path after realpath, including macOS and Windows aliases.
+  const broad = /^(?:etc|users|tmp|private\/(?:etc|tmp))$/i.test(rel) ||
+    (process.platform === 'win32' && /^(?:temp|windows\/temp|documents and settings)$/i.test(rel))
+  if (canonical === parsedRoot || canonical === canonicalHome || (kind === 'folder' && broad)) {
     throw new Error('Choose a smaller folder than the whole disk or home folder')
   }
-  const rel = canonical.slice(parsedRoot.length).split(sep).join('/')
   if (isSensitiveProjectPath(rel)) throw new Error('This location holds keys or secrets and cannot be added to a project')
   return canonical
 }

@@ -67,6 +67,30 @@ describe('projects IPC', () => {
     expect(await readFile(source, 'utf8')).toBe('keep')
   })
 
+  it('applies the requested room allowance without clipping the closing delimiter', async () => {
+    const project = store.create('Launch')
+    store.update(project.id, { instructions: 'long '.repeat(500) })
+    store.setDefault(project.id)
+    const brief = await handler()({ sender, senderFrame: mainFrame }, {
+      op: 'brief', target: { kind: 'room', id: 'room_compact' }, access: 'tools', maxChars: 300
+    }) as { text: string }
+    expect(brief.text.length).toBeLessThanOrEqual(300)
+    expect(brief.text).toContain('Instructions:')
+    expect(brief.text.endsWith('</botark-project>')).toBe(true)
+  })
+
+  it('copies an explicit room project or opt-out and leaves default followers unattached', async () => {
+    const project = store.create('Explicit')
+    store.setDefault(store.create('Default').id)
+    for (const [i, choice] of [project.id, '', null].entries()) {
+      store.attach({ kind: 'room', id: 'room_parent' }, choice)
+      const roomId = 'room_child_' + i
+      await handler()({ sender, senderFrame: mainFrame }, { op: 'branchRoom', parentId: 'room_parent', roomId })
+      const saved = new ProjectStore(join(base, 'projects.json'), join(base, 'home')).snapshot()
+      expect(saved.attachments['room:' + roomId]).toBe(choice ?? undefined)
+    }
+  })
+
   it('only answers the main window’s main frame', async () => {
     const list = { op: 'list' }
     await expect(handler()({ sender, senderFrame: mainFrame }, list)).resolves.toEqual(store.snapshot())

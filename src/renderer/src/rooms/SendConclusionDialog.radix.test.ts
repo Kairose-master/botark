@@ -421,7 +421,7 @@ describe('SendConclusionDialog with real @radix-ui/react-dialog (#272)', () => {
   })
 
   it('mounts via real Radix Dialog and dispatches only once on rapid double-click, then resets on reopen', async () => {
-    const branched = branchRoom('room-parent', 'm1')!
+    const branched = (await branchRoom('room-parent', 'm1'))!
     const onSent = vi.fn()
 
     await act(async () => {

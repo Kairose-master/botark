@@ -991,7 +991,7 @@ describe('Relay loop-prevention caps (#330)', () => {
       expect(bad3).toMatchObject({ maxRelayHops: 6, maxRevisitsPerMember: 3 })
     })
 
-    it('branched rooms inherit relay cap settings and start with zeroed counters and no pause', () => {
+    it('branched rooms inherit relay cap settings and start with zeroed counters and no pause', async () => {
       const parent: CollabRoom = {
         id: 'room-parent',
         title: 'Parent Room',
@@ -1015,7 +1015,7 @@ describe('Relay loop-prevention caps (#330)', () => {
         }
       })
 
-      const branched = branchRoom(parent.id, 'm2')!
+      const branched = (await branchRoom(parent.id, 'm2'))!
       expect(branched.maxRelayHops).toBe(12)
       expect(branched.maxRevisitsPerMember).toBe(4)
       expect(branched.allowRelayReturn).toBe(false)

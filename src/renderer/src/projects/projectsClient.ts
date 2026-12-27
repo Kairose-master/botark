@@ -99,7 +99,7 @@ export async function projectBriefText(
   target: ProjectTarget,
   access: ProjectToolAccess,
   /** `botId`: a room's member on this turn. `scope`: a 1:1 chat's hub scope, when its bot may have tools. */
-  context: { botId?: string; scope?: string } = {}
+  context: { botId?: string; scope?: string; maxChars?: number } = {}
 ): Promise<string> {
   if (target.kind === 'peer' || !getBridge()?.projects) return ''
   const started = generation
@@ -108,6 +108,7 @@ export async function projectBriefText(
     const brief = await Promise.race([
       call<ProjectBrief | null>({
         op: 'brief', target, access,
+        ...(context.maxChars !== undefined ? { maxChars: context.maxChars } : {}),
         ...(context.botId ? { botId: context.botId } : {}),
         ...(context.scope ? { scope: context.scope } : {})
       }),
