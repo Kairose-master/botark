@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HermesAdapter } from '@adapters/hermes/HermesAdapter'
 import { adapterRegistry } from '@adapters/registry'
 import type { IncomingMessage, OutgoingMessage, PlatformAdapter, PlatformId, SendReceipt } from '@adapters/types'
-import type { ProjectsRequest } from '@shared/projects'
+import { resolveProjectFor, type ProjectsRequest } from '@shared/projects'
 import type { Bot, BotAccount } from '@/types'
 import { useBotStore } from '@/store/botStore'
 import type { CollabRoom, RoomMember } from '@/rooms/model'
-import { flushRoomPersistence, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
+import { flushRoomPersistence, roomProjectTarget, stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
 
 const BRIEF = '<botark-project>\nProject: Launch site\nFiles:\n- docs/\n</botark-project>'
 
@@ -87,15 +87,23 @@ describe('project brief in rooms', () => {
   afterEach(() => {
     for (const room of useRooms.getState().rooms) stopRoom(room.id)
     flushRoomPersistence()
+    useRooms.setState({ slackDestinations: {} })
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
   })
 
-  async function runRoom(platform: PlatformId, extra: Partial<CollabRoom> = {}) {
-    const request = stubProjects((req) => req.target.kind === 'room' && req.target.id === 'room_p')
+  const defaults = {
+    defaultProjectId: 'proj_1', attachments: {},
+    projects: [{ id: 'proj_1', name: 'Launch site', instructions: '', sources: [], createdAt: 1, updatedAt: 1 }]
+  }
+
+  async function runRoom(platform: PlatformId, extra: Partial<CollabRoom> = {}, bound = false) {
+    const request = stubProjects((req) => req.target.kind === 'room' && req.target.id === 'room_p' && !!resolveProjectFor(defaults, req.target))
+    const run = vi.fn(async () => 'Approval denied')
+    Object.assign(window.electron!, { workspace: { run } })
     const member: RoomMember = { botId: 'bot_m', name: 'Mira', accountId: 'acc_m', platform, cursor: 0, sessionId: 'sess' }
     const room: CollabRoom = { id: 'room_p', title: 'Launch', brief: '', members: [member], mode: 'manual', limit: 4, messages: [], ...extra }
-    useRooms.setState({ rooms: [room], speakers: {}, liveReplies: {}, turnProgress: {}, errors: {}, slackDestinations: {} })
+    useRooms.setState({ rooms: [room], speakers: {}, liveReplies: {}, turnProgress: {}, errors: {}, slackDestinations: bound ? { room_p: { channel: 'C1' } } : {} })
     useBotStore.setState({
       bots: [makeBot('bot_m', platform, { name: 'Mira', accountIds: ['acc_m'], activeAccountId: 'acc_m' })],
       accounts: { acc_m: account('acc_m', platform) }, typing: {}, activity: {}
@@ -112,15 +120,27 @@ describe('project brief in rooms', () => {
         prompts.push(message.text)
         message.onAccepted?.()
         for (const listener of [...listeners]) {
-          listener({ id: 'r1', conversationId: message.conversationId, accountId: message.accountId, text: '[FINAL]\nDone.', createdAt: Date.now() })
+          listener({ id: 'r1', conversationId: message.conversationId, accountId: message.accountId, text: bound && prompts.length === 1
+            ? '[TOOL] {"name":"project_list","args":{}}'
+            : '[FINAL]\nDone.', createdAt: Date.now() })
         }
         return { messageId: 'receipt', acceptedAt: Date.now(), sessionId: 'sess' }
       }
     } as unknown as PlatformAdapter
     vi.spyOn(adapterRegistry, 'get').mockReturnValue(adapter)
     await submitBrief('room_p', '@Mira plan the launch')
-    return { request, prompts }
+    return { request, prompts, run, room }
   }
+
+  it('excludes the default from prompts and the inspector and flags reads for approval on a Slack binding', async () => {
+    const { request, prompts, run, room } = await runRoom('dot', {}, true)
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({
+      op: 'brief', target: { kind: 'room', id: room.id, external: true }
+    }))
+    expect(prompts.join(' ')).not.toContain('<botark-project>')
+    expect(run).toHaveBeenCalledWith(room.id, 'project_list', {}, expect.anything(), expect.objectContaining({ external: true }))
+    expect(resolveProjectFor(defaults, roomProjectTarget(room))).toBeUndefined()
+  })
 
   it('adds the brief to every turn of an attached room', async () => {
     const { request, prompts } = await runRoom('dot')

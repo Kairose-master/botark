@@ -45,6 +45,7 @@ import {
   removeMember,
   renameRoom,
   resetRoomAppearance,
+  roomProjectTarget,
   roomSlackDestination,
   setRoomAvatar,
   setRoomCharacter,
@@ -69,6 +70,7 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
   const speaker = useRooms((s) => s.speakers[room.id])
   const relayPause = useRooms((s) => s.roundLimitPauses[room.id])
   const audience = useRooms((s) => s.externalAudiences[room.id])
+  const binding = useRooms((s) => s.slackDestinations[room.slackParent ?? room.id])
   const slackDestination = roomSlackDestination(room)
   const allRooms = useRooms((s) => s.rooms)
   const relayCaps = resolveRoomRelayCaps(room)
@@ -577,7 +579,7 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
           {tab === 'workspace' && (
             <ProjectAttachPanel
               className="mb-4"
-              target={{ kind: 'room', id: room.id, ...(room.slackChannel ? { external: true } : {}) }}
+              target={roomProjectTarget(room, binding)}
               access={[...new Set(room.members.map((m) => projectAccessFor(m.platform, 'room')))]}
               onAttach={(reference) =>
                 window.dispatchEvent(

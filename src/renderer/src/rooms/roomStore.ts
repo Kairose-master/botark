@@ -510,6 +510,13 @@ export function roomSlackDestination(room: CollabRoom): SlackDestination | undef
   return binding
 }
 
+export function roomProjectTarget(room: CollabRoom, destination?: SlackDestination) {
+  const external = Boolean(
+    room.slackChannel || destination || roomSlackDestination(room) || useRooms.getState().externalAudiences[room.id]
+  )
+  return { kind: 'room' as const, id: room.id, ...(external ? { external: true } : {}) }
+}
+
 export function isViewingRoom(id: string): boolean {
   const state = useBotStore.getState()
   if (state.selectedBotId !== id || state.settingsOpen || state.canvasOpen || state.liveRunsOpen || state.webSessionOpen) return false
@@ -1410,7 +1417,7 @@ async function memberReply(
     if (projectsAvailable()) {
       const projectBrief = await raceRoomAbort(
         projectBriefText(
-          { kind: 'room', id: room.id, ...(room.slackChannel ? { external: true } : {}) },
+          roomProjectTarget(room),
           projectAccessFor(member.platform, 'room'),
           { botId: member.botId }
         ),
@@ -1567,7 +1574,7 @@ async function executeWorkspaceTool(
     resultText = await bridge.run(id, toolName, toolArgs, recipient, {
       botId: member.botId,
       accountId: member.accountId,
-      ...(isProjectTool(toolName) && (destination || room.slackChannel) ? { external: true } : {})
+      ...(isProjectTool(toolName) && roomProjectTarget(room, destination).external ? { external: true } : {})
     })
   } catch (error) {
     signal.throwIfAborted()
@@ -1895,7 +1902,7 @@ async function runRoomLoop(
         liveReplies: { ...s.liveReplies, [id]: undefined }
       }))
       // A finished turn that used the project leaves a short result for other attached sessions.
-      if (!toolRequest && reply.projectBriefed && !destination && !latest.slackChannel) {
+      if (!toolRequest && reply.projectBriefed && !roomProjectTarget(latest, destination).external) {
         collectProjectResult({
           target: { kind: 'room', id },
           botId: member.botId,
