@@ -128,6 +128,7 @@ describe('dispatchDecisionSource', () => {
 
   it('localizes approval card copy across all six supported locales', () => {
     const locales: Locale[] = ['zh', 'en', 'ja', 'es', 'ko', 'ca']
+    usePrefsStore.setState({ locale: 'en' })
     const englishTitle = mapDispatchApprovalToDecision(sampleCard()).title
     for (const locale of locales) {
       usePrefsStore.setState({ locale })

@@ -20,8 +20,10 @@ import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { BotAccount } from '@/types'
 import { ApprovalsSection } from './ApprovalsSection'
+import { ConnectorsSection } from './ConnectorsSection'
 import { GoalsSection } from './GoalsSection'
 import { clearIdeaCardsCache, IdeaCardsSection } from './IdeaCardsSection'
+import { MemorySection } from './MemorySection'
 import { ProxySection, validateProxyDraft } from './ProxySection'
 import { SchedulesSection } from './SchedulesSection'
 import { SessionsSection } from './SessionsSection'
@@ -910,5 +912,110 @@ describe('Muse info sections account isolation and status-flip dedup', () => {
     expect(container.textContent).not.toContain('Suggestion started')
     expect(listCalls()).toBe(2)
     expect(container.textContent).not.toContain('Running…')
+  })
+
+  it('ConnectorsSection shows reconnect and unavailable states instead of a misleading empty list', async () => {
+    useBotStore.setState({
+      accounts: {
+        acc_a: makeAccount('acc_a'),
+        acc_b: makeAccount('acc_b'),
+        acc_off: makeAccount('acc_off', 'offline')
+      }
+    })
+    const listConnectors = vi.fn(async () => [{ id: 'github', name: 'GitHub', connected: true }])
+    Object.assign(window, { electron: { muse: { listConnectors } } })
+
+    await act(async () => {
+      root.render(createElement(ConnectorsSection, { accountId: 'acc_off' }))
+      await Promise.resolve()
+    })
+    expect(listConnectors).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('Reconnect this account to load Connectors.')
+    expect(container.textContent).not.toContain('No connectors yet')
+
+    // Incompatible upstream API -> quiet unavailable state, not "No connectors yet".
+    listConnectors.mockImplementationOnce(async () => {
+      throw new Error('HTTP 404 unknown_method')
+    })
+    await act(async () => {
+      root.render(createElement(ConnectorsSection, { accountId: 'acc_a' }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(container.textContent).toContain('Connectors aren’t available for this account.')
+    expect(container.textContent).not.toContain('No connectors yet')
+
+    // Missing bridge method -> unavailable rather than empty.
+    Object.assign(window, { electron: { muse: {} } })
+    await act(async () => {
+      root.render(createElement(ConnectorsSection, { accountId: 'acc_b' }))
+      await Promise.resolve()
+    })
+    expect(container.textContent).toContain('Connectors aren’t available for this account.')
+    expect(container.textContent).not.toContain('No connectors yet')
+  })
+
+  it('Goals, IdeaCards, Memory, and Skills show an explicit reconnect state while offline', async () => {
+    clearIdeaCardsCache()
+    useBotStore.setState({ accounts: { acc_off: makeAccount('acc_off', 'offline') } })
+    const rpc = vi.fn(async () => ({}))
+    Object.assign(window, { electron: { muse: { rpc } } })
+
+    const cases: Array<[ReturnType<typeof createElement>, string, string]> = [
+      [createElement(GoalsSection, { accountId: 'acc_off' }), 'Reconnect this account to load Goals.', 'No long-term goals yet'],
+      [createElement(IdeaCardsSection, { accountId: 'acc_off' }), 'Reconnect this account to load Smart advice.', 'No advice yet'],
+      [createElement(MemorySection, { accountId: 'acc_off' }), 'Reconnect this account to load Muse memory.', 'No memory hits'],
+      [createElement(SkillsSection, { accountId: 'acc_off' }), 'Reconnect this account to load Muse skills.', 'No skills']
+    ]
+    for (const [element, expected, misleading] of cases) {
+      await act(async () => {
+        root.render(element)
+        await Promise.resolve()
+      })
+      expect(container.textContent).toContain(expected)
+      expect(container.textContent).not.toContain(misleading)
+    }
+    expect(rpc).not.toHaveBeenCalled()
+  })
+
+  it('SkillsSection degrades quietly to unavailable on incompatible API errors without a red error wall', async () => {
+    const rpc = vi.fn(async () => {
+      throw new Error('HTTP 501 unimplemented: skills.list')
+    })
+    Object.assign(window, { electron: { muse: { rpc } } })
+    await act(async () => {
+      root.render(createElement(SkillsSection, { accountId: 'acc_a' }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(container.textContent).toContain('Skills unavailable')
+    expect(container.textContent).not.toContain('501')
+    expect(allNodes(container).some((n) => n.attributes.role === 'alert')).toBe(false)
+  })
+
+  it('Connectors, Goals, and Skills show only the error message (no empty-state line) on genuine failures', async () => {
+    const listConnectors = vi.fn(async () => {
+      throw new Error('network exploded')
+    })
+    const rpc = vi.fn(async () => {
+      throw new Error('network exploded')
+    })
+    Object.assign(window, { electron: { muse: { rpc, listConnectors } } })
+
+    const cases: Array<[ReturnType<typeof createElement>, string]> = [
+      [createElement(ConnectorsSection, { accountId: 'acc_a' }), 'No connectors yet'],
+      [createElement(GoalsSection, { accountId: 'acc_a' }), 'No long-term goals yet'],
+      [createElement(SkillsSection, { accountId: 'acc_a' }), 'No skills']
+    ]
+    for (const [element, emptyCopy] of cases) {
+      await act(async () => {
+        root.render(element)
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(container.textContent).toContain('network exploded')
+      expect(container.textContent).not.toContain(emptyCopy)
+      expect(container.textContent).not.toContain('unavailable')
+    }
   })
 })

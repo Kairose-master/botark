@@ -1,50 +1,14 @@
 /** Pure decision for the GitHub "latest release" check (testable without Electron). */
+import { isNewerSemver, parseSemver } from '@shared/updatePrompt'
 
 export type LatestReleaseOutcome =
   | { type: 'not-available' }
   | { type: 'available'; version: string; releaseNotes?: string }
   | { type: 'error'; message: string }
 
-interface ParsedSemver {
-  core: [number, number, number]
-  prerelease: Array<number | string>
-}
-
-function parseSemver(version: string): ParsedSemver | null {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([\da-z-]+(?:\.[\da-z-]+)*))?(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?$/i.exec(version.trim())
-  if (!match) return null
-  const prerelease = match[4]
-    ? match[4].split('.').map((part) => (/^\d+$/.test(part) ? Number(part) : part))
-    : []
-  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], prerelease }
-}
-
 /** Semver 2.0 precedence: a stable release outranks its own prereleases; build metadata is ignored. */
 export function isNewerVersion(remote: string, current: string): boolean {
-  const r = parseSemver(remote)
-  const c = parseSemver(current)
-  if (!r) return false
-  if (!c) return true
-  for (let i = 0; i < 3; i++) {
-    if (r.core[i]! > c.core[i]!) return true
-    if (r.core[i]! < c.core[i]!) return false
-  }
-  if (r.prerelease.length === 0 && c.prerelease.length === 0) return false
-  if (r.prerelease.length === 0) return true
-  if (c.prerelease.length === 0) return false
-  const len = Math.max(r.prerelease.length, c.prerelease.length)
-  for (let i = 0; i < len; i++) {
-    const ri = r.prerelease[i]
-    const ci = c.prerelease[i]
-    if (ri === undefined) return false
-    if (ci === undefined) return true
-    if (ri === ci) continue
-    if (typeof ri === 'number' && typeof ci === 'number') return ri > ci
-    if (typeof ri === 'number') return false
-    if (typeof ci === 'number') return true
-    return ri > ci
-  }
-  return false
+  return isNewerSemver(remote, current)
 }
 
 export function interpretLatestRelease(

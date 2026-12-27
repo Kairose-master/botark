@@ -1,10 +1,25 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
 import { autoUpdater, type UpdateInfo } from 'electron-updater'
 import { UPDATE_CHANNELS, type UpdateStatusEvent } from '@shared/ipc'
+import {
+  UPDATE_PREFERENCES_FILE,
+  UpdatePromptGate,
+  normalizeSemver,
+  sanitizeReleaseNotes,
+  type UpdatePromptPhase
+} from '@shared/updatePrompt'
 import { checkFailedMessage, interpretLatestRelease, canPlatformAutoInstall, isNewerVersion } from './updateCheck'
 import { inspectMacCodeSignature } from './securityVault'
+import { UpdatePromptStore } from './updatePromptStore'
+import {
+  closeUpdateWindow,
+  configureUpdateWindow,
+  showUpdateWindow,
+  updateUpdateWindowInfo,
+  type UpdatePromptDraft
+} from './updateWindow'
 
 const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
 const GITHUB_OWNER = 'qybaihe'
@@ -19,6 +34,16 @@ let latestVersionTag: string | null = null
 let downloaded = false
 let installing = false
 let nativeCheckInFlight = false
+let downloadInFlight = false
+let installWhenDownloaded = false
+let mainWindowProvider: () => BrowserWindow | null = () => null
+let promptGate: UpdatePromptGate | null = null
+let promptRawNotes: unknown
+let promptNotesVersion: string | null = null
+let promptManualInstall = false
+let promptPhase: UpdatePromptPhase = 'available'
+let promptWasSkipped = false
+let lastSentPercent = -1
 
 interface UpdateCheck {
   manual: boolean
@@ -69,6 +94,104 @@ function openReleasePage(version?: string): void {
   void shell.openExternal(releaseUrl(version ?? latestVersionTag ?? lastInfo?.version))
 }
 
+function getPromptGate(): UpdatePromptGate {
+  if (!promptGate) {
+    const store = new UpdatePromptStore(join(app.getPath('userData'), UPDATE_PREFERENCES_FILE))
+    promptGate = new UpdatePromptGate({
+      load: () => store.load(),
+      save: (prefs) => store.save(prefs)
+    })
+  }
+  return promptGate
+}
+
+function buildPromptDraft(version: string): UpdatePromptDraft {
+  const normalized = normalizeSemver(version) ?? version.trim()
+  const notes =
+    promptNotesVersion === normalized ? sanitizeReleaseNotes(promptRawNotes) : { text: '', truncated: false }
+  return {
+    currentVersion: app.getVersion(),
+    version,
+    releaseNotes: notes.text,
+    releaseNotesTruncated: notes.truncated,
+    manualInstall: promptManualInstall,
+    phase: promptPhase,
+    ...(promptPhase === 'downloading' && lastSentPercent >= 0 ? { percent: lastSentPercent } : {}),
+    wasSkipped: promptWasSkipped
+  }
+}
+
+/**
+ * Remember raw release notes (keyed by version) / install mode and open the dedicated popup when
+ * the session gate allows it (once per version per session for background checks; always for manual).
+ * Untrusted notes are sanitized lazily in `buildPromptDraft`, so suppressed checks never scan them.
+ */
+function maybeShowUpdatePopup(
+  version: string,
+  opts: { manual: boolean; releaseNotes?: unknown; manualInstall: boolean; phase?: UpdatePromptPhase }
+): void {
+  const gate = getPromptGate()
+  const decision = gate.evaluate(version, { manual: opts.manual })
+  promptRawNotes = opts.releaseNotes
+  promptNotesVersion = normalizeSemver(version) ?? version.trim()
+  promptManualInstall = opts.manualInstall
+  if (!decision.show) return
+  promptWasSkipped = decision.wasSkipped
+  promptPhase =
+    opts.phase ?? (downloaded ? 'downloaded' : opts.manualInstall ? 'available' : downloadInFlight ? 'downloading' : 'available')
+  showUpdateWindow(buildPromptDraft(version))
+  gate.markPrompted(version)
+}
+
+async function handleUpdateNow(): Promise<void> {
+  const version = latestVersionTag ?? lastInfo?.version
+  if (version) getPromptGate().clearSkip(version)
+  const auto = await canAutoInstall()
+  if (auto && downloaded) {
+    promptPhase = 'installing'
+    updateUpdateWindowInfo({ phase: 'installing' })
+    await installOrOpenRelease()
+    return
+  }
+  if (!auto || promptManualInstall) {
+    promptManualInstall = true
+    await installOrOpenRelease()
+    promptPhase = 'opened-release'
+    updateUpdateWindowInfo({ phase: 'opened-release', manualInstall: true, percent: undefined })
+    return
+  }
+  // Auto-install is supported: install as soon as the (possibly already running) download finishes.
+  installWhenDownloaded = true
+  promptPhase = 'downloading'
+  updateUpdateWindowInfo({ phase: 'downloading' })
+  if (downloadInFlight) return
+  downloadInFlight = true
+  try {
+    await autoUpdater.downloadUpdate()
+  } catch (error) {
+    downloadInFlight = false
+    installWhenDownloaded = false
+    promptPhase = 'error'
+    updateUpdateWindowInfo({ phase: 'error', errorMessage: checkFailedMessage(error), percent: undefined })
+  }
+}
+
+function assertPrimarySender(event: IpcMainInvokeEvent): void {
+  const win = mainWindowProvider()
+  const contents = win?.webContents
+  if (
+    !win ||
+    win.isDestroyed() ||
+    !contents ||
+    contents.isDestroyed() ||
+    event.sender !== contents ||
+    !event.senderFrame ||
+    event.senderFrame !== contents.mainFrame
+  ) {
+    throw new Error('Desktop window required')
+  }
+}
+
 async function checkViaGitHubApi(attempt: UpdateCheck): Promise<void> {
   const currentVersion = app.getVersion()
   try {
@@ -88,15 +211,31 @@ async function checkViaGitHubApi(attempt: UpdateCheck): Promise<void> {
         (await canAutoInstall())
       ) {
         latestVersionTag = outcome.version
+        const notes = outcome.releaseNotes ?? (typeof lastInfo.releaseNotes === 'string' ? lastInfo.releaseNotes : undefined)
+        if (attempt.manual) {
+          maybeShowUpdatePopup(outcome.version, {
+            manual: true,
+            releaseNotes: notes,
+            manualInstall: false,
+            phase: 'downloaded'
+          })
+        }
         broadcast({
           type: 'downloaded',
           version: outcome.version,
-          releaseNotes: outcome.releaseNotes ?? (typeof lastInfo.releaseNotes === 'string' ? lastInfo.releaseNotes : undefined)
+          releaseNotes: notes
         })
         return
       }
       latestVersionTag = outcome.version
       downloaded = false
+      downloadInFlight = false
+      maybeShowUpdatePopup(outcome.version, {
+        manual: attempt.manual,
+        releaseNotes: outcome.releaseNotes,
+        manualInstall: true,
+        phase: 'available'
+      })
       broadcast({ type: 'available', version: outcome.version, releaseNotes: outcome.releaseNotes, manualInstall: true })
     } else if (attempt.manual) {
       broadcast(outcome.type === 'error' ? { type: 'error', message: outcome.message } : { type: 'not-available', version: currentVersion })
@@ -118,6 +257,14 @@ async function configure(): Promise<void> {
     lastInfo = info
     latestVersionTag = info.version
     downloaded = false
+    downloadInFlight = auto
+    lastSentPercent = -1
+    maybeShowUpdatePopup(info.version, {
+      manual: activeCheck?.manual ?? false,
+      releaseNotes: info.releaseNotes,
+      manualInstall: !auto,
+      phase: auto ? 'downloading' : 'available'
+    })
     broadcast({
       type: 'available',
       version: info.version,
@@ -127,6 +274,13 @@ async function configure(): Promise<void> {
   })
 
   autoUpdater.on('download-progress', (progress) => {
+    downloadInFlight = true
+    const rounded = Math.round(progress.percent)
+    if (rounded !== lastSentPercent) {
+      lastSentPercent = rounded
+      promptPhase = 'downloading'
+      updateUpdateWindowInfo({ phase: 'downloading', percent: rounded })
+    }
     broadcast({
       type: 'downloading',
       percent: progress.percent,
@@ -140,11 +294,21 @@ async function configure(): Promise<void> {
     lastInfo = info
     latestVersionTag = info.version
     downloaded = true
+    downloadInFlight = false
+    lastSentPercent = 100
+    promptPhase = 'downloaded'
+    updateUpdateWindowInfo({ phase: 'downloaded', version: info.version, percent: undefined })
     broadcast({
       type: 'downloaded',
       version: info.version,
       releaseNotes: typeof info.releaseNotes === 'string' ? info.releaseNotes : undefined
     })
+    if (installWhenDownloaded) {
+      installWhenDownloaded = false
+      promptPhase = 'installing'
+      updateUpdateWindowInfo({ phase: 'installing' })
+      void installOrOpenRelease()
+    }
   })
 
   autoUpdater.on('error', (error) => {
@@ -153,12 +317,17 @@ async function configure(): Promise<void> {
     // background checks before the fallback has run.
     if (nativeCheckInFlight) return
     const raw = error?.message || String(error)
+    downloadInFlight = false
+    installWhenDownloaded = false
     if (SIGNING_ERROR.test(raw) || downloaded || installing) {
       // Signature failures (macOS) and failed in-place installs (e.g. a read-only
       // AppImage path, after which electron-updater latches quitAndInstallCalled)
       // must fall back to a manual download instead of leaving a dead Restart button.
       downloaded = false
       installing = false
+      promptManualInstall = true
+      promptPhase = 'available'
+      updateUpdateWindowInfo({ phase: 'available', manualInstall: true, percent: undefined })
       broadcast({
         type: 'available',
         version: latestVersionTag ?? lastInfo?.version ?? app.getVersion(),
@@ -166,7 +335,10 @@ async function configure(): Promise<void> {
       })
       return
     }
-    broadcast({ type: 'error', message: checkFailedMessage(error) })
+    promptPhase = 'error'
+    const message = checkFailedMessage(error)
+    updateUpdateWindowInfo({ phase: 'error', errorMessage: message, percent: undefined })
+    broadcast({ type: 'error', message })
   })
 }
 
@@ -218,6 +390,9 @@ async function installOrOpenRelease(): Promise<void> {
     } catch {
       installing = false
       downloaded = false
+      promptManualInstall = true
+      promptPhase = 'available'
+      updateUpdateWindowInfo({ phase: 'available', manualInstall: true, percent: undefined })
       broadcast({
         type: 'available',
         version: latestVersionTag ?? lastInfo?.version ?? app.getVersion(),
@@ -229,16 +404,79 @@ async function installOrOpenRelease(): Promise<void> {
   openReleasePage(latestVersionTag ?? lastInfo?.version)
 }
 
-export function registerUpdaterIpc(): void {
-  ipcMain.handle(UPDATE_CHANNELS.check, async () => {
+export function registerUpdaterIpc(getWindow: () => BrowserWindow | null): void {
+  mainWindowProvider = getWindow
+  configureUpdateWindow({
+    getMainWindow: () => mainWindowProvider(),
+    callbacks: {
+      onUpdateNow: handleUpdateNow,
+      onRemindLater: (version) => getPromptGate().remindLater(version),
+      onSkipVersion: (version) => getPromptGate().skipVersion(version)
+    }
+  })
+  ipcMain.handle(UPDATE_CHANNELS.check, async (event) => {
+    assertPrimarySender(event)
     await check(true)
     return { ok: true as const }
   })
-  ipcMain.handle(UPDATE_CHANNELS.install, async () => {
+  ipcMain.handle(UPDATE_CHANNELS.install, async (event) => {
+    assertPrimarySender(event)
     await installOrOpenRelease()
     return { ok: true as const }
   })
-  ipcMain.handle(UPDATE_CHANNELS.version, () => app.getVersion())
+  ipcMain.handle(UPDATE_CHANNELS.version, (event) => {
+    assertPrimarySender(event)
+    return app.getVersion()
+  })
+  ipcMain.handle(UPDATE_CHANNELS.openPrompt, (event) => {
+    assertPrimarySender(event)
+    const version = latestVersionTag ?? lastInfo?.version
+    if (version) {
+      const phase: UpdatePromptPhase = downloaded
+        ? 'downloaded'
+        : promptManualInstall
+          ? 'available'
+          : downloadInFlight
+            ? 'downloading'
+            : 'available'
+      maybeShowUpdatePopup(version, { manual: true, manualInstall: promptManualInstall, phase })
+    }
+    return { ok: true as const }
+  })
+}
+
+export function resetUpdaterForTests(): void {
+  closeUpdateWindow()
+  started = false
+  configured = undefined
+  lastInfo = null
+  latestVersionTag = null
+  downloaded = false
+  installing = false
+  nativeCheckInFlight = false
+  downloadInFlight = false
+  installWhenDownloaded = false
+  mainWindowProvider = () => null
+  promptGate = null
+  promptRawNotes = undefined
+  promptNotesVersion = null
+  promptManualInstall = false
+  promptPhase = 'available'
+  promptWasSkipped = false
+  lastSentPercent = -1
+  activeCheck = undefined
+  for (const channel of [
+    UPDATE_CHANNELS.check,
+    UPDATE_CHANNELS.install,
+    UPDATE_CHANNELS.version,
+    UPDATE_CHANNELS.openPrompt
+  ]) {
+    try {
+      ipcMain.removeHandler(channel)
+    } catch {
+      /* not registered */
+    }
+  }
 }
 
 export function startAutoUpdater(): void {

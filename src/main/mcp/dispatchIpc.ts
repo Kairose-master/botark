@@ -8,6 +8,7 @@ import {
   type DispatchAgentTarget,
   type DispatchMcpRequest,
   type DispatchMcpStateView,
+  type DispatchTailscaleStatusView,
   type DispatchTokenView,
   type DispatchTunnelMode
 } from '@shared/dispatchMcp'
@@ -60,6 +61,16 @@ import {
   type StoredDispatchMcpConfig,
   type StoredDispatchToken
 } from './dispatchStore'
+import {
+  buildTailscaleServeMcpUrl,
+  detectTailscaleStatus,
+  isValidTailscalePort,
+  readTailscaleServeMarker,
+  setupTailscaleServe,
+  teardownTailscaleServe,
+  type TailscaleDetectDeps,
+  type TailscaleServeDeps
+} from './tailscaleTunnel'
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000
 const LOOPBACK_HOST = '127.0.0.1'
@@ -164,6 +175,7 @@ interface ActiveConnector {
   tunnel: ChildProcessByStdio<null, Readable, Readable> | null
   tunnelMode: DispatchTunnelMode
   mcpUrl: string
+  tailscaleServeActive?: boolean
   persistent: boolean
   idleTimeoutMs: number
   expiresAt?: number
@@ -184,6 +196,7 @@ interface PendingStart {
   abortController: AbortController
   server?: RunningDispatchServer
   tunnel?: ChildProcessByStdio<null, Readable, Readable> | null
+  tailscaleServeCreated?: boolean
 }
 
 let active: ActiveConnector | undefined
@@ -201,7 +214,20 @@ let hasVaultTunnelToken = false
 let vaultTunnelTokenLoaded = false
 let accessVerifier: CloudflareAccessVerifier | undefined
 let accessVerifierKey = ''
+let tailscaleServeQueue: Promise<unknown> = Promise.resolve()
+let tailscaleRecoveryPromise: Promise<void> | undefined
+let tailscaleDetectDepsOverride: TailscaleDetectDeps | undefined
+let tailscaleServeDepsOverride: TailscaleServeDeps | undefined
 const lastUsedPersistedAt = new Map<string, number>()
+
+function withTailscaleServeLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = tailscaleServeQueue.then(fn, fn)
+  tailscaleServeQueue = run.then(
+    () => undefined,
+    () => undefined
+  )
+  return run
+}
 
 function config(): StoredDispatchMcpConfig {
   if (!cachedConfig) cachedConfig = loadDispatchMcpConfig()
@@ -451,12 +477,28 @@ function tokenViews(cfg: StoredDispatchMcpConfig): DispatchTokenView[] {
   return views
 }
 
-function stateView(opts: { includeToken?: boolean; error?: string } = {}): DispatchMcpStateView {
+function stateView(
+  opts: { includeToken?: boolean; error?: string; tailscaleStatus?: DispatchTailscaleStatusView } = {}
+): DispatchMcpStateView {
   const cfg = config()
   const envHash = active?.envTokenHash
   const def = defaultToken(cfg)
   const error = opts.error ?? (!active ? lastRuntimeError : undefined)
   const revealable = isDefaultTokenRevealable(cfg)
+  let configuredMcpUrl: string | undefined
+  if (!active) {
+    if (cfg.tunnelMode === 'tailscale') {
+      if (cfg.tailscale.serveHttps && opts.tailscaleStatus?.dnsName) {
+        try {
+          configuredMcpUrl = buildTailscaleServeMcpUrl(opts.tailscaleStatus.dnsName, cfg.tailscale.httpsPort)
+        } catch {
+          configuredMcpUrl = undefined
+        }
+      }
+    } else if (cfg.namedTunnel.publicUrl) {
+      configuredMcpUrl = `${cfg.namedTunnel.publicUrl}/mcp`
+    }
+  }
   return {
     config: {
       allowedTargets: cfg.allowedTargets.map((target) => ({ ...target })),
@@ -471,18 +513,50 @@ function stateView(opts: { includeToken?: boolean; error?: string } = {}): Dispa
         hasToken: hasVaultTunnelToken,
         persistent: cfg.namedTunnel.persistent
       },
-      cloudflareAccess: { ...cfg.cloudflareAccess }
+      cloudflareAccess: { ...cfg.cloudflareAccess },
+      tailscale: { ...cfg.tailscale }
     },
     runtime: {
       running: Boolean(active),
       ...(active ? { mcpUrl: active.mcpUrl } : {}),
-      ...(!active && cfg.namedTunnel.publicUrl ? { configuredMcpUrl: `${cfg.namedTunnel.publicUrl}/mcp` } : {}),
+      ...(configuredMcpUrl ? { configuredMcpUrl } : {}),
       tunnelMode: active ? active.tunnelMode : cfg.tunnelMode,
       ...(active?.expiresAt !== undefined ? { expiresAt: active.expiresAt } : {}),
       ...(error ? { error } : {})
     },
+    ...(opts.tailscaleStatus ? { tailscaleStatus: opts.tailscaleStatus } : {}),
     ...(opts.includeToken && sessionToken && !envHash && revealable ? { token: sessionToken, tokenId: 'default' } : {})
   }
+}
+
+async function withTailscaleStatus(
+  opts: { includeToken?: boolean; error?: string; status?: DispatchTailscaleStatusView } = {}
+): Promise<DispatchMcpStateView> {
+  const status = opts.status ?? (await detectTailscaleStatus(tailscaleDetectDepsOverride))
+  return stateView({
+    ...(opts.includeToken !== undefined ? { includeToken: opts.includeToken } : {}),
+    ...(opts.error !== undefined ? { error: opts.error } : {}),
+    tailscaleStatus: status
+  })
+}
+
+function tailscaleUnavailableMessage(status: DispatchTailscaleStatusView): string {
+  if (status.backendState === 'not_installed') {
+    return nativeDisplayCopy(
+      '未检测到 Tailscale。请先安装 Tailscale 并连接到你的 Tailnet 后再启用 Tailscale 模式。',
+      'Tailscale was not detected. Install Tailscale and connect to your tailnet before enabling Tailscale mode.'
+    )
+  }
+  if (status.backendState === 'needs_login') {
+    return nativeDisplayCopy(
+      'Tailscale 尚未登录。请先登录 Tailscale 并连接到你的 Tailnet 后再开启连接器。',
+      'Tailscale is not signed in. Sign in to Tailscale and connect to your tailnet before enabling the connector.'
+    )
+  }
+  return nativeDisplayCopy(
+    '未找到活跃的 Tailscale 接口（100.64.0.0/10）。请先连接 Tailscale 到你的 Tailnet 后再开启连接器。',
+    'No active Tailscale interface (100.64.0.0/10) was found. Connect Tailscale to your tailnet before enabling the connector.'
+  )
 }
 
 async function confirmPublicTunnel(
@@ -490,32 +564,51 @@ async function confirmPublicTunnel(
   agentCount: number,
   mode: DispatchTunnelMode = 'quick',
   publicUrl?: string,
-  persistent = false
+  persistent = false,
+  tailscaleInfo?: { ipv4: string; serveOrigin?: string }
 ): Promise<boolean> {
   const idleMinutes = Math.max(1, Math.round(idleTimeoutMs / 60_000))
   const accessOn = config().cloudflareAccess.enabled
   const intro =
-    mode === 'named' && publicUrl
+    mode === 'tailscale' && tailscaleInfo
+      ? tailscaleInfo.serveOrigin
+        ? nativeDisplayCopy(
+            '开启后将仅在你的 Tailscale Tailnet 内通过 {0}/mcp 发布专用 MCP 连接器（绝不暴露到公网），供你在 ChatGPT / Dot 私聊中把任务委派给已授权的 {1} 个 Grok Bot 智能体。\n\n',
+            'This publishes a dedicated MCP connector at {0}/mcp exclusively on your Tailscale tailnet (never the public internet) so you can delegate tasks from a ChatGPT / Dot private chat to your {1} allowed Grok Bot agents.\n\n',
+            [tailscaleInfo.serveOrigin, agentCount]
+          )
+        : nativeDisplayCopy(
+            '开启后将把专用 MCP 连接器绑定到本机 Tailscale 地址（{0}）及 127.0.0.1，仅你的 Tailnet 内设备可访问（绝不暴露到公网），供你把任务委派给已授权的 {1} 个 Grok Bot 智能体。\n\n',
+            'This binds a dedicated MCP connector to your Tailscale interface ({0}) and 127.0.0.1 — reachable only from devices on your Tailscale tailnet, never from the public internet — so you can delegate tasks to your {1} allowed Grok Bot agents.\n\n',
+            [tailscaleInfo.ipv4, agentCount]
+          )
+      : mode === 'named' && publicUrl
+        ? nativeDisplayCopy(
+            '开启后将通过你自己的 Cloudflare 命名隧道在 {0}/mcp 发布专用 MCP 连接器，供你在 ChatGPT / Dot 私聊中把任务委派给已授权的 {1} 个 Grok Bot 智能体。\n\n',
+            'This publishes a dedicated MCP connector at {0}/mcp through your own named Cloudflare Tunnel so you can delegate tasks from a ChatGPT / Dot private chat to your {1} allowed Grok Bot agents.\n\n',
+            [publicUrl, agentCount]
+          )
+        : nativeDisplayCopy(
+            '开启后将通过临时 HTTPS 隧道（trycloudflare.com）发布一个专用 MCP 连接器，供你在 ChatGPT / Dot 私聊中把任务委派给已授权的 {0} 个 Grok Bot 智能体。\n\n',
+            'This publishes a dedicated MCP connector through a temporary HTTPS tunnel (trycloudflare.com) so you can delegate tasks from a ChatGPT / Dot private chat to your {0} allowed Grok Bot agents.\n\n',
+            [agentCount]
+          )
+  const closing =
+    mode === 'tailscale'
       ? nativeDisplayCopy(
-          '开启后将通过你自己的 Cloudflare 命名隧道在 {0}/mcp 发布专用 MCP 连接器，供你在 ChatGPT / Dot 私聊中把任务委派给已授权的 {1} 个 Grok Bot 智能体。\n\n',
-          'This publishes a dedicated MCP connector at {0}/mcp through your own named Cloudflare Tunnel so you can delegate tasks from a ChatGPT / Dot private chat to your {1} allowed Grok Bot agents.\n\n',
-          [publicUrl, agentCount]
+          '• 仅允许回环地址与 Tailscale（100.64.0.0/10）来源访问，其他地址一律拒绝（HTTP 403）；点击停止、切换模式、删除账号或退出 BotArk 时立即关闭并移除 BotArk 创建的 tailscale serve 规则',
+          '• Accepts only loopback and Tailscale (100.64.0.0/10) peers (all others receive HTTP 403); closes immediately when you click Stop, switch modes, remove an account, or quit BotArk, removing any tailscale serve rule BotArk created.'
         )
-      : nativeDisplayCopy(
-          '开启后将通过临时 HTTPS 隧道（trycloudflare.com）发布一个专用 MCP 连接器，供你在 ChatGPT / Dot 私聊中把任务委派给已授权的 {0} 个 Grok Bot 智能体。\n\n',
-          'This publishes a dedicated MCP connector through a temporary HTTPS tunnel (trycloudflare.com) so you can delegate tasks from a ChatGPT / Dot private chat to your {0} allowed Grok Bot agents.\n\n',
-          [agentCount]
-        )
-  const closing = persistent
-    ? nativeDisplayCopy(
-        '• 持续运行（无空闲自动关闭）；点击停止、切换为关闭、删除账号或退出应用时立即关闭',
-        '• Runs persistently (no idle auto-shutdown); closes immediately when you click Stop, switch tunnel Off, remove an account, or quit BotArk.'
-      )
-    : nativeDisplayCopy(
-        '• 空闲 {0} 分钟后或点击停止、退出应用时自动关闭',
-        '• Closes automatically after {0} minutes of inactivity, when you click Stop, or when BotArk quits.',
-        [idleMinutes]
-      )
+      : persistent
+        ? nativeDisplayCopy(
+            '• 持续运行（无空闲自动关闭）；点击停止、切换为关闭、删除账号或退出应用时立即关闭',
+            '• Runs persistently (no idle auto-shutdown); closes immediately when you click Stop, switch tunnel Off, remove an account, or quit BotArk.'
+          )
+        : nativeDisplayCopy(
+            '• 空闲 {0} 分钟后或点击停止、退出应用时自动关闭',
+            '• Closes automatically after {0} minutes of inactivity, when you click Stop, or when BotArk quits.',
+            [idleMinutes]
+          )
   const accessNote = accessOn
     ? nativeDisplayCopy(
         '\n• 已在源站启用 Cloudflare Access JWT 校验，绕过 Access 的直连请求将被拒绝（403）',
@@ -566,7 +659,7 @@ async function startConnectorInternal(
   const cfg = config()
   // Apply env overrides strictly for headless autostart; manual UI starts always use explicit desktop defaults.
   const envCfg = isHeadless ? (options.envConfig ?? readDispatchServerEnvConfig()) : undefined
-  const host = envCfg?.host ?? LOOPBACK_HOST
+  let host = envCfg?.host ?? LOOPBACK_HOST
   const port = envCfg?.port ?? 0
   const tunnelMode: DispatchTunnelMode = envCfg
     ? envCfg.tunnel
@@ -583,9 +676,10 @@ async function startConnectorInternal(
       : idleTimeoutMs
   const persistent = Boolean(envCfg?.persistent || namedPersistent || effectiveIdleTimeoutMs <= 0)
 
-  const failStart = (error: string): DispatchMcpStateView => {
+  const failStart = (error: string, status?: DispatchTailscaleStatusView): Promise<DispatchMcpStateView> => {
     lastRuntimeError = error
-    return stateView({ error })
+    emitConnectorState(Boolean(active))
+    return withTailscaleStatus({ error, ...(status ? { status } : {}) })
   }
 
   if (cfg.allowedTargets.length === 0) {
@@ -600,7 +694,7 @@ async function startConnectorInternal(
     touchConnector()
     const hasEnvToken = Boolean(active.envTokenHash)
     if (!hasEnvToken) ensureSessionToken()
-    return stateView({ includeToken: !hasEnvToken })
+    return withTailscaleStatus({ includeToken: !hasEnvToken })
   }
 
   let namedTunnelToken: string | undefined
@@ -630,20 +724,59 @@ async function startConnectorInternal(
     namedTunnelToken = storedToken
   }
 
+  let tailscaleStatus: DispatchTailscaleStatusView | undefined
+  let tailscaleServeOrigin: string | undefined
+  if (tunnelMode === 'tailscale') {
+    if (tailscaleRecoveryPromise) await tailscaleRecoveryPromise.catch(() => undefined)
+    if (!isCurrent()) return stateView()
+    tailscaleStatus = await detectTailscaleStatus(tailscaleDetectDepsOverride)
+    if (!isCurrent()) return stateView()
+    if (!tailscaleStatus.canBind || !tailscaleStatus.tailscaleIpv4) {
+      return failStart(tailscaleUnavailableMessage(tailscaleStatus), tailscaleStatus)
+    }
+    if (cfg.tailscale.serveHttps) {
+      if (!tailscaleStatus.cliInstalled) {
+        return failStart(
+          nativeDisplayCopy(
+            '未找到 tailscale CLI，无法启用 tailscale serve HTTPS。请安装 Tailscale CLI 或关闭 tailscale serve HTTPS。',
+            'The tailscale CLI is required for tailscale serve HTTPS. Install the Tailscale CLI or turn off tailscale serve HTTPS.'
+          ),
+          tailscaleStatus
+        )
+      }
+      if (!tailscaleStatus.serveAvailable || !tailscaleStatus.dnsName) {
+        return failStart(
+          nativeDisplayCopy(
+            'tailscale serve HTTPS 需要 Tailscale 处于已连接状态并已启用 MagicDNS。',
+            'tailscale serve HTTPS requires Tailscale to be connected with MagicDNS enabled.'
+          ),
+          tailscaleStatus
+        )
+      }
+      tailscaleServeOrigin = new URL(
+        buildTailscaleServeMcpUrl(tailscaleStatus.dnsName, cfg.tailscale.httpsPort)
+      ).origin
+    }
+    host = tailscaleStatus.tailscaleIpv4
+  }
+
   if (tunnelMode !== 'off' && !isHeadless) {
     if (!owner) {
-      return failStart(nativeDisplayCopy('已取消开启跨平台调度连接器。', 'Connector setup was canceled.'))
+      return failStart(nativeDisplayCopy('已取消开启跨平台调度连接器。', 'Connector setup was canceled.'), tailscaleStatus)
     }
     const approved = await confirmPublicTunnel(
       owner,
       cfg.allowedTargets.length,
       tunnelMode,
       cfg.namedTunnel.publicUrl,
-      persistent
+      persistent,
+      tunnelMode === 'tailscale' && tailscaleStatus?.tailscaleIpv4
+        ? { ipv4: tailscaleStatus.tailscaleIpv4, ...(tailscaleServeOrigin ? { serveOrigin: tailscaleServeOrigin } : {}) }
+        : undefined
     )
     if (!isCurrent()) return stateView()
     if (!approved) {
-      return failStart(nativeDisplayCopy('已取消开启跨平台调度连接器。', 'Connector setup was canceled.'))
+      return failStart(nativeDisplayCopy('已取消开启跨平台调度连接器。', 'Connector setup was canceled.'), tailscaleStatus)
     }
   }
 
@@ -686,12 +819,13 @@ async function startConnectorInternal(
       stopRun: stopRendererRun,
       host,
       port,
+      ...(tunnelMode === 'tailscale' ? { remoteAddressPolicy: 'tailscale' as const, alsoListenLoopback: true } : {}),
       onActivity: touchConnector
     })
   } catch (error) {
     namedTunnelToken = undefined
     if (!isCurrent()) return stateView()
-    return failStart(error instanceof Error ? error.message : String(error))
+    return failStart(error instanceof Error ? error.message : String(error), tailscaleStatus)
   }
   pending.server = server
   if (!isCurrent()) {
@@ -702,7 +836,7 @@ async function startConnectorInternal(
 
   let tunnel: ChildProcessByStdio<null, Readable, Readable> | null = null
   let mcpUrl = server.mcpUrl
-  if (tunnelMode !== 'off') {
+  if (tunnelMode === 'quick' || tunnelMode === 'named') {
     const hooks = {
       signal: pending.abortController.signal,
       onSpawn: (proc: ChildProcessByStdio<null, Readable, Readable>) => {
@@ -731,10 +865,38 @@ async function startConnectorInternal(
       if (!isCurrent()) return stateView()
       return failStart(error instanceof Error ? error.message : String(error))
     }
+  } else if (tunnelMode === 'tailscale') {
+    mcpUrl = server.tailscaleMcpUrl ?? `http://${host}:${server.port}/mcp`
+    if (cfg.tailscale.serveHttps && tailscaleStatus?.dnsName) {
+      try {
+        const serveHandle = await withTailscaleServeLock(() =>
+          setupTailscaleServe(
+            {
+              localPort: server.port,
+              httpsPort: cfg.tailscale.httpsPort,
+              dnsName: tailscaleStatus.dnsName!,
+              signal: pending.abortController.signal
+            },
+            tailscaleServeDepsOverride
+          )
+        )
+        pending.tailscaleServeCreated = true
+        mcpUrl = serveHandle.mcpUrl
+      } catch (error) {
+        await withTailscaleServeLock(() => teardownTailscaleServe(tailscaleServeDepsOverride).catch(() => undefined))
+        await server.close()
+        if (!isCurrent()) return stateView()
+        return failStart(error instanceof Error ? error.message : String(error), tailscaleStatus)
+      }
+    }
   }
   namedTunnelToken = undefined
   if (!isCurrent()) {
     stopCloudflaredTunnel(tunnel)
+    if (pending.tailscaleServeCreated) {
+      pending.tailscaleServeCreated = false
+      await withTailscaleServeLock(() => teardownTailscaleServe(tailscaleServeDepsOverride).catch(() => undefined))
+    }
     await server.close()
     return stateView()
   }
@@ -745,6 +907,7 @@ async function startConnectorInternal(
     tunnel,
     tunnelMode,
     mcpUrl,
+    ...(pending.tailscaleServeCreated ? { tailscaleServeActive: true } : {}),
     persistent,
     idleTimeoutMs: effectiveIdleTimeoutMs,
     ...(persistent ? {} : { expiresAt: Date.now() + effectiveIdleTimeoutMs }),
@@ -752,11 +915,15 @@ async function startConnectorInternal(
     ...(candidateEnvTokenHash ? { envTokenHash: candidateEnvTokenHash, envTokenCreatedAtMs: Date.now() } : {})
   }
   active = connector
+  emitConnectorState(true)
   tunnel?.once('exit', () => {
     if (active === connector) void stopDispatchConnector()
   })
   touchConnector()
-  return stateView({ includeToken: !connector.envTokenHash })
+  return withTailscaleStatus({
+    includeToken: !connector.envTokenHash,
+    ...(tailscaleStatus ? { status: tailscaleStatus } : {})
+  })
 }
 
 function launchConnectorStart(
@@ -779,6 +946,7 @@ function launchConnectorStart(
       const msg = error instanceof Error ? error.message : String(error)
       options.onError?.(msg)
       lastRuntimeError = msg
+      emitConnectorState(Boolean(active))
       return stateView({ error: msg })
     })
     .finally(() => {
@@ -821,25 +989,44 @@ export async function maybeStartDispatchConnectorFromEnv(
   })
 }
 
+let connectorStateListener: ((running: boolean) => void) | null = null
+
+/** Additive read-only observer for background tray status (#324); never alters connector lifecycle. */
+export function setDispatchConnectorStateListener(listener: ((running: boolean) => void) | null): void {
+  connectorStateListener = listener
+}
+
+function emitConnectorState(running: boolean): void {
+  try {
+    connectorStateListener?.(running)
+  } catch {
+    /* status observers must never break connector start/stop */
+  }
+}
+
 export async function stopDispatchConnector(opts: { awaitPending?: boolean } = {}): Promise<void> {
   stopGeneration += 1
   lastRuntimeError = undefined
   const inflight = pendingStart
   const connector = active
   active = undefined
+  emitConnectorState(false)
   approvals?.cancelAll()
   miniAppService?.stopAll()
   if (inflight) {
     inflight.abortController.abort()
     stopCloudflaredTunnel(inflight.tunnel)
+    inflight.tailscaleServeCreated = false
   }
   const closes: Promise<void>[] = []
   if (inflight?.server) closes.push(inflight.server.close())
   if (connector) {
     if (connector.idleTimer) clearTimeout(connector.idleTimer)
     stopCloudflaredTunnel(connector.tunnel)
+    connector.tailscaleServeActive = false
     if (connector.server !== inflight?.server) closes.push(connector.server.close())
   }
+  closes.push(withTailscaleServeLock(() => teardownTailscaleServe(tailscaleServeDepsOverride).then(() => undefined).catch(() => undefined)))
   await Promise.allSettled(closes)
   if (opts.awaitPending && inflight?.promise) {
     await inflight.promise.catch(() => undefined)
@@ -879,6 +1066,14 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
   currentOwner = owner
   registerDispatchRuntimeIpc(owner)
   registerLiveRunsIpc(owner, { stopLocalRun: (runId) => active?.server.stopLocalRun(runId) === true })
+  if (!tailscaleRecoveryPromise) {
+    // Startup crash recovery: if BotArk previously crashed after creating a `tailscale serve` rule,
+    // remove only that exact recorded rule (never user-owned serve rules).
+    tailscaleRecoveryPromise = withTailscaleServeLock(async () => {
+      if (!readTailscaleServeMarker(tailscaleServeDepsOverride?.markerPath)) return
+      await teardownTailscaleServe(tailscaleServeDepsOverride).catch(() => undefined)
+    })
+  }
   if (registered) return
   registered = true
 
@@ -890,10 +1085,10 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
     switch (request.op) {
       case 'getState':
         await ensureVaultTunnelTokenLoaded()
-        return stateView()
+        return withTailscaleStatus()
       case 'listAgents': {
         const [agents] = await Promise.all([listGrokAgentsForAccounts(), ensureVaultTunnelTokenLoaded()])
-        return { ...stateView(), agents }
+        return { ...(await withTailscaleStatus()), agents }
       }
       case 'setAllowlist': {
         const cfg = config()
@@ -1087,14 +1282,14 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
       }
       case 'setTunnelMode': {
         const mode = request.mode
-        if (mode !== 'off' && mode !== 'quick' && mode !== 'named') {
-          return stateView({ error: 'Invalid tunnel mode.' })
+        if (mode !== 'off' && mode !== 'quick' && mode !== 'named' && mode !== 'tailscale') {
+          return withTailscaleStatus({ error: 'Invalid tunnel mode.' })
         }
         if (pendingStart || (active && active.tunnelMode !== mode)) {
           await stopDispatchConnector()
         }
         persist({ ...config(), tunnelMode: mode })
-        return stateView()
+        return withTailscaleStatus()
       }
       case 'setNamedTunnelConfig': {
         let publicUrl: string
@@ -1160,13 +1355,48 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         })
         return stateView()
       }
+      case 'setTailscaleConfig': {
+        const prev = config()
+        if (request.serveHttps !== undefined && typeof request.serveHttps !== 'boolean') {
+          return withTailscaleStatus({
+            error: nativeDisplayCopy(
+              'tailscale serve HTTPS 开关必须是布尔值。',
+              'tailscale serve HTTPS toggle must be a boolean.'
+            )
+          })
+        }
+        if (request.httpsPort !== undefined && !isValidTailscalePort(request.httpsPort)) {
+          return withTailscaleStatus({
+            error: nativeDisplayCopy(
+              'Tailscale HTTPS 端口必须是 1–65535 之间的整数。',
+              'Tailscale HTTPS port must be an integer between 1 and 65535.'
+            )
+          })
+        }
+        const serveHttps = request.serveHttps ?? prev.tailscale.serveHttps
+        const httpsPort = request.httpsPort ?? prev.tailscale.httpsPort
+        const changed = serveHttps !== prev.tailscale.serveHttps || httpsPort !== prev.tailscale.httpsPort
+        if (
+          changed &&
+          ((active && active.tunnelMode === 'tailscale') || (pendingStart && prev.tunnelMode === 'tailscale'))
+        ) {
+          await stopDispatchConnector()
+        }
+        persist({
+          ...config(),
+          tailscale: { serveHttps, httpsPort }
+        })
+        return withTailscaleStatus()
+      }
+      case 'refreshTailscaleStatus':
+        return withTailscaleStatus()
       case 'start': {
         if (pendingStart && pendingStart.generation === stopGeneration && pendingStart.promise) return pendingStart.promise
         return launchConnectorStart(win)
       }
       case 'stop': {
         await stopDispatchConnector()
-        return stateView()
+        return withTailscaleStatus()
       }
       default:
         throw new Error('Unknown dispatch connector operation')
@@ -1195,6 +1425,14 @@ export function setDispatchApprovalTimeoutMs(ms: number): void {
   }
 }
 
+export function setDispatchTailscaleDepsForTests(deps: {
+  detect?: TailscaleDetectDeps
+  serve?: TailscaleServeDeps
+}): void {
+  tailscaleDetectDepsOverride = deps.detect
+  tailscaleServeDepsOverride = deps.serve
+}
+
 export function resetDispatchMcpForTests(): void {
   stopGeneration += 1
   pendingStart?.abortController.abort()
@@ -1215,5 +1453,9 @@ export function resetDispatchMcpForTests(): void {
   vaultTunnelTokenLoaded = false
   accessVerifier = undefined
   accessVerifierKey = ''
+  tailscaleServeQueue = Promise.resolve()
+  tailscaleRecoveryPromise = undefined
+  tailscaleDetectDepsOverride = undefined
+  tailscaleServeDepsOverride = undefined
   lastUsedPersistedAt.clear()
 }

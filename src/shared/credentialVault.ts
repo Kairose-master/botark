@@ -46,6 +46,7 @@ export type CredentialAuditAction =
   | 'entry_delete'
   | 'scope_update'
   | 'provider_configure'
+  | 'kdbx_write'
 
 export type CredentialAuditDecision =
   | 'ok'
@@ -55,7 +56,14 @@ export type CredentialAuditDecision =
   | 'locked'
   | 'out_of_scope'
   | 'domain_mismatch'
+  | 'conflict'
+  | 'verified'
+  | 'rolled_back'
   | 'failed'
+
+export type KdbxWriteMode = 'create' | 'update'
+
+export type KdbxWriteField = 'Title' | 'UserName' | 'Password' | 'URL'
 
 export interface CredentialAuditEntry {
   id: string
@@ -70,12 +78,32 @@ export interface CredentialAuditEntry {
   callerLabel?: string
   /** Scheme + host (+ non-default port) only; paths, queries, and fragments are stripped. */
   targetOrigin?: string
+  /** KeePass write metadata (never carries secret values or full local paths). */
+  kdbxMode?: KdbxWriteMode
+  kdbxGroupPath?: string
   decision: CredentialAuditDecision
   errorCode?: string
 }
 
+export type CredentialApprovalKind = 'autofill' | 'kdbx_write'
+
+/** Renderer- and mobile-safe summary of a pending KeePass write. Plaintext secrets never appear here. */
+export interface KdbxWriteApprovalSummary {
+  mode: KdbxWriteMode
+  /** Basename only (e.g. `Personal.kdbx`), never a full local path. */
+  databaseFileName: string
+  /** Slash-separated KeePass group path including the root group name (e.g. `Root/Accounts`). */
+  groupPath: string
+  url?: string
+  changedFields: KdbxWriteField[]
+  /** True when the Password field will be set or replaced; the value itself is always masked. */
+  passwordChanged: boolean
+}
+
 export interface CredentialApprovalDecisionView {
   id: string
+  /** Defaults to `autofill` when omitted. */
+  kind?: CredentialApprovalKind
   callerLabel: string
   botId: string
   accountId: string
@@ -90,6 +118,7 @@ export interface CredentialApprovalDecisionView {
   createdAtMs: number
   expiresAtMs: number
   status: 'pending'
+  kdbxWrite?: KdbxWriteApprovalSummary
 }
 
 export interface CredentialDecideResult {
@@ -124,6 +153,11 @@ export type CredentialVaultErrorCode =
   | 'kdbx_not_configured'
   | 'kdbx_unsupported'
   | 'kdbx_corrupt'
+  | 'kdbx_write_disabled'
+  | 'kdbx_conflict'
+  | 'kdbx_group_not_found'
+  | 'kdbx_verify_failed'
+  | 'kdbx_write_failed'
   | 'operation_superseded'
 
 export interface CredentialOperationResult {
@@ -166,6 +200,40 @@ export interface KdbxConnectionView {
   hasKeyFile: boolean
   keyFileName?: string
   lastUnlockedAtMs?: number
+  /** Opt-in (default false): allow per-write-approved add/update writes to this specific `.kdbx` file. */
+  writesEnabled: boolean
+}
+
+/**
+ * Request to add or update one entry in the unlocked local KeePass `.kdbx` database.
+ * `password` is write-only: it stays in main-process memory and is never returned,
+ * logged, synced to mobile, or included in Decision Inbox payloads.
+ */
+export interface KdbxWriteRequest {
+  mode: KdbxWriteMode
+  /** Required for `update` (`kdbx:<uuid>` from `vault_list_entries`). */
+  entryId?: string
+  /** Slash-separated KeePass group path relative to the root group; empty means the root group. */
+  groupPath?: string
+  title?: string
+  username?: string
+  url?: string
+  /** Write-only secret: required for `create`, optional for `update` (omitted keeps the current password). */
+  password?: string
+  botId: string
+  accountId: string
+  roomId?: string
+  callerLabel?: string
+}
+
+/** Never contains plaintext secrets. */
+export interface KdbxWriteResult {
+  ok: boolean
+  code?: CredentialVaultErrorCode
+  message?: string
+  mode?: KdbxWriteMode
+  entryId?: string
+  backupFileName?: string
 }
 
 export interface CredentialVaultStateView {
@@ -187,6 +255,7 @@ export interface CredentialVaultStateView {
   kdbxEntryCount: number
   operationResult?: CredentialOperationResult
   autofillResult?: CredentialAutofillResult
+  kdbxWriteResult?: KdbxWriteResult
   decisionResult?: CredentialDecideResult
   decisions?: CredentialApprovalDecisionView[]
   auditLog?: CredentialAuditEntry[]
@@ -235,6 +304,8 @@ export type CredentialVaultRequest =
   | { op: 'configureKdbx'; databasePath: string; keyFilePath?: string }
   | { op: 'clearKdbx' }
   | { op: 'unlockKdbx'; masterPassword?: string }
+  | { op: 'setKdbxWritesEnabled'; enabled: boolean }
+  | { op: 'requestKdbxWrite'; request: KdbxWriteRequest }
   | { op: 'lock' }
   | { op: 'purge' }
   | { op: 'setIdleTimeout'; idleTimeoutMinutes: number }

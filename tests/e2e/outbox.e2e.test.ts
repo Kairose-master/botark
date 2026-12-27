@@ -302,6 +302,7 @@ describe('E2E: queued follow-ups / mailbox & one-shot watch (#244)', () => {
     const connected: MobileSyncStateView = {
       running: true, port: 19472, hosts: [], primaryHost: null, hostName: '', fingerprint: '',
       pairUri: null, pairExpiresAtMs: null, includeDirectCredentials: false,
+      bindMode: 'all', tailscaleDetected: false, recommendTailscaleBind: false,
       devices: [{ deviceId: 'phone', deviceName: 'Phone', pairedAtMs: 1, lastSeenAtMs: 1, connected: true }]
     }
     const snapshots: MobileWorkspaceSnapshotUpdate[] = []

@@ -49,6 +49,9 @@ import {
 } from '@main/mcp/dispatchIpc'
 import { registerWorkspaceIpc, stopWorkspaces } from '@main/mcp/hub'
 import { buildKdbx4Fixture } from '@main/credentials/kdbxTestFixture'
+import { parseKdbx4Database } from '@main/credentials/kdbxProvider'
+import { listKdbxBackups } from '@main/credentials/kdbxWriter'
+import { zeroizeEntries } from '@main/credentials/localVaultProvider'
 import { registerVaultIpc } from '@main/securityVault'
 import { attachWebViewManager, registerWebViewIpc } from '@main/webViewIpc'
 import { webViewId } from '@main/webContentsViewManager'
@@ -524,7 +527,7 @@ describe('E2E: Unified Credential Vault broker, Decision Inbox approval & non-pl
     electronHarness.showOpenDialogMock.mockResolvedValueOnce({ canceled: false, filePaths: [dbPath] })
     const picked = await vaultIpc({ op: 'selectKdbxFile' })
     expect(picked.operationResult).toEqual({ ok: true })
-    expect(picked.kdbx).toEqual({ configured: true, fileName: 'E2E-Team.kdbx', hasKeyFile: false })
+    expect(picked.kdbx).toEqual({ configured: true, fileName: 'E2E-Team.kdbx', hasKeyFile: false, writesEnabled: false })
 
     electronHarness.showOpenDialogMock.mockResolvedValueOnce({ canceled: false, filePaths: [keyPath] })
     const keyed = await vaultIpc({ op: 'selectKdbxKeyFile' })
@@ -624,6 +627,208 @@ describe('E2E: Unified Credential Vault broker, Decision Inbox approval & non-pl
     expect(JSON.stringify(audit)).not.toContain(kdbxSecret)
     expect(await readFile(join(userData, 'botark-credential-kdbx.json'), 'utf8')).not.toContain(kdbxSecret)
     expect(await readFile(dbPath)).toEqual(bytes)
+  })
+
+  it('performs opt-in, per-write-approved KeePass .kdbx writes via room [TOOL] with backup, verification, IPC guard, and zero plaintext leakage (#326)', async () => {
+    const kdbxMaster = 'E2E-Write-Master!42'
+    const originalSecret = 'E2E-Original-Entry!111'
+    const canary = 'E2E-CANARY-WRITE-SECRET!zzz999'
+    const rotated = 'E2E-CANARY-ROTATED-SECRET!yyy888'
+    const { bytes } = buildKdbx4Fixture({
+      kdf: 'argon2id',
+      cipher: 'aes256',
+      innerStream: 'chacha20',
+      password: kdbxMaster,
+      entries: [
+        {
+          uuid: '55555555-6666-4777-8888-999999999999',
+          title: 'Existing Login',
+          username: 'existing@example.com',
+          password: originalSecret,
+          url: 'https://existing.example.com/login'
+        }
+      ]
+    })
+    const userData = electronHarness.ensureUserDataDir()
+    const dbPath = join(userData, 'E2E-Write.kdbx')
+    await writeFile(dbPath, bytes)
+
+    await vaultIpc({ op: 'configureKdbx', databasePath: dbPath })
+    const unlocked = await vaultIpc({ op: 'unlockKdbx', masterPassword: kdbxMaster })
+    expect(unlocked.operationResult).toEqual({ ok: true })
+    expect(unlocked.kdbx.writesEnabled).toBe(false)
+
+    // Read-only by default: the write tool is not advertised and direct calls are refused.
+    const beforeEnable = (await workspaceIpc('room-1', { op: 'status' })) as WorkspaceView
+    expect(beforeEnable.tools.map((t) => t.name)).toContain('vault_autofill')
+    expect(beforeEnable.tools.map((t) => t.name)).not.toContain('vault_store_credential')
+    const refused = JSON.parse((await workspaceIpc('room-1', {
+      op: 'run',
+      tool: 'vault_store_credential',
+      args: { mode: 'create', title: 'Nope', password: canary },
+      recipient: 'Room 1',
+      caller: { botId: 'bot-1', accountId: 'acc-1' }
+    })) as string)
+    expect(refused).toMatchObject({ ok: false, code: 'kdbx_write_disabled' })
+    expect(JSON.stringify(refused)).not.toContain(canary)
+
+    // IPC sender validation: non-primary webContents and sub-frames are rejected.
+    const handler = electronHarness.ipcHandlers.get(CREDENTIAL_VAULT_CHANNEL)!
+    const otherWin = electronHarness.ensurePrimaryWindow()
+    await expect(
+      handler({ sender: {}, senderFrame: otherWin.webContents.mainFrame }, { op: 'setKdbxWritesEnabled', enabled: true })
+    ).rejects.toThrow(/Desktop window required/)
+    await expect(
+      handler({ sender: otherWin.webContents, senderFrame: { id: -1 } }, { op: 'setKdbxWritesEnabled', enabled: true })
+    ).rejects.toThrow(/Desktop window required/)
+    expect((await vaultIpc({ op: 'getState' })).kdbx.writesEnabled).toBe(false)
+
+    // Explicit opt-in (persisted 0600, no secrets on disk).
+    const enabled = await vaultIpc({ op: 'setKdbxWritesEnabled', enabled: true })
+    expect(enabled.operationResult).toEqual({ ok: true })
+    expect(enabled.kdbx.writesEnabled).toBe(true)
+    const kdbxConfigPath = join(userData, 'botark-credential-kdbx.json')
+    if (process.platform !== 'win32') expect((await stat(kdbxConfigPath)).mode & 0o777).toBe(0o600)
+    const kdbxConfigRaw = await readFile(kdbxConfigPath, 'utf8')
+    expect(kdbxConfigRaw).toContain('"allowWrites": true')
+    expect(kdbxConfigRaw).not.toContain(kdbxMaster)
+
+    const afterEnable = (await workspaceIpc('room-1', { op: 'status' })) as WorkspaceView
+    expect(afterEnable.tools.map((t) => t.name)).toContain('vault_store_credential')
+
+    // Room [TOOL] create -> Decision Inbox card -> approve -> verified atomic write.
+    const pendingCreate = workspaceIpc('room-1', {
+      op: 'run',
+      tool: 'vault_store_credential',
+      args: {
+        mode: 'create',
+        title: 'Agent Registered',
+        username: 'bot@example.com',
+        url: 'https://app.example.com/login',
+        password: canary
+      },
+      recipient: 'Room · Signup',
+      caller: { botId: 'bot-1', accountId: 'acc-1' }
+    })
+    let pendingCards: CredentialVaultStateView['decisions'] = []
+    await vi.waitFor(async () => {
+      pendingCards = (await vaultIpc({ op: 'listPendingDecisions' })).decisions
+      expect(pendingCards).toHaveLength(1)
+    })
+    expect(pendingCards![0]).toMatchObject({
+      kind: 'kdbx_write',
+      botId: 'bot-1',
+      roomId: 'room-1',
+      entryName: 'Agent Registered',
+      username: 'bot@example.com',
+      passwordMasked: CREDENTIAL_PASSWORD_MASK,
+      kdbxWrite: {
+        mode: 'create',
+        databaseFileName: 'E2E-Write.kdbx',
+        changedFields: ['Title', 'UserName', 'Password', 'URL'],
+        passwordChanged: true
+      }
+    })
+    const cardJson = JSON.stringify(pendingCards)
+    expect(cardJson).not.toContain(canary)
+    expect(cardJson).not.toContain(kdbxMaster)
+    expect(cardJson).not.toContain(userData)
+    // File is untouched until the human approves.
+    expect(await readFile(dbPath)).toEqual(bytes)
+
+    await vaultIpc({ op: 'decideApproval', decisionId: pendingCards![0]!.id, optionId: 'allow_once' })
+    const createOut = (await pendingCreate) as string
+    const createResult = JSON.parse(createOut)
+    expect(createResult).toMatchObject({ ok: true, mode: 'create' })
+    expect(createResult.entryId).toMatch(/^kdbx:/)
+    expect(createOut).not.toContain(canary)
+    expect(createOut).not.toContain(userData)
+
+    // Independent decrypt confirms the new entry landed and the existing entry is intact.
+    const afterCreateEntries = await parseKdbx4Database(await readFile(dbPath), { masterPassword: kdbxMaster })
+    expect(afterCreateEntries).toHaveLength(2)
+    expect(afterCreateEntries.find((e) => e.name === 'Existing Login')?.password.toString('utf8')).toBe(originalSecret)
+    expect(afterCreateEntries.find((e) => e.name === 'Agent Registered')?.password.toString('utf8')).toBe(canary)
+    zeroizeEntries(afterCreateEntries)
+
+    // Automatic 0600 backup holds the exact pre-write original.
+    const backups = listKdbxBackups(dbPath)
+    expect(backups).toHaveLength(1)
+    expect(await readFile(backups[0]!)).toEqual(bytes)
+    if (process.platform !== 'win32') expect((await stat(backups[0]!)).mode & 0o777).toBe(0o600)
+
+    // Update via IPC after granting entry scope; verify password rotation on disk.
+    await vaultIpc({
+      op: 'updateEntryScope',
+      update: {
+        entryId: createResult.entryId,
+        provider: 'kdbx',
+        scope: { botIds: ['bot-1'], accountIds: ['acc-1'], roomIds: ['room-1'] }
+      }
+    })
+    const pendingUpdate = vaultIpc({
+      op: 'requestKdbxWrite',
+      request: {
+        mode: 'update',
+        entryId: createResult.entryId,
+        password: rotated,
+        botId: 'bot-1',
+        accountId: 'acc-1',
+        roomId: 'room-1'
+      }
+    })
+    await vi.waitFor(async () => {
+      expect((await vaultIpc({ op: 'listPendingDecisions' })).decisions).toHaveLength(1)
+    })
+    const updateCard = (await vaultIpc({ op: 'listPendingDecisions' })).decisions![0]!
+    expect(updateCard.kdbxWrite).toMatchObject({ mode: 'update', changedFields: ['Password'] })
+    expect(JSON.stringify(updateCard)).not.toContain(rotated)
+    await vaultIpc({ op: 'decideApproval', decisionId: updateCard.id, optionId: 'allow_once' })
+    const updateView = await pendingUpdate
+    expect(updateView.kdbxWriteResult).toMatchObject({ ok: true, mode: 'update', entryId: createResult.entryId })
+    expect(JSON.stringify(updateView)).not.toContain(rotated)
+    const afterUpdateEntries = await parseKdbx4Database(await readFile(dbPath), { masterPassword: kdbxMaster })
+    expect(afterUpdateEntries.find((e) => e.id === createResult.entryId)?.password.toString('utf8')).toBe(rotated)
+    zeroizeEntries(afterUpdateEntries)
+
+    // Audit trail & disk artifacts never contain secrets or master password.
+    const audit = (await vaultIpc({ op: 'listAuditLog' })).auditLog ?? []
+    expect(audit.filter((e) => e.action === 'kdbx_write' && e.decision === 'verified')).toHaveLength(2)
+    for (const text of [JSON.stringify(audit), await readFile(join(userData, 'botark-credential-audit.json'), 'utf8'), await readFile(kdbxConfigPath, 'utf8')]) {
+      expect(text).not.toContain(canary)
+      expect(text).not.toContain(rotated)
+      expect(text).not.toContain(kdbxMaster)
+    }
+
+    // External Dispatch MCP never lists the write tool and hard-denies credential-category calls.
+    await dispatchIpc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    const started = await dispatchIpc({ op: 'start' })
+    const mcpClient = new Client({ name: 'external-ai', version: '1' })
+    await mcpClient.connect(
+      new StreamableHTTPClientTransport(new URL(started.runtime.mcpUrl!), {
+        requestInit: { headers: { Authorization: `Bearer ${started.token!}` } }
+      })
+    )
+    try {
+      const tools = await mcpClient.listTools()
+      expect(tools.tools.map((t) => t.name)).not.toContain('vault_store_credential')
+      const denied = await mcpClient.callTool({
+        name: 'vault_store_credential',
+        arguments: { mode: 'create', title: 'External', password: canary }
+      })
+      expect(denied.isError).toBe(true)
+      expect(JSON.stringify(denied)).toContain('policy_denied')
+      expect(JSON.stringify(denied)).toContain('always blocked')
+      expect(JSON.stringify(denied)).not.toContain(canary)
+    } finally {
+      await mcpClient.close()
+    }
+
+    // Purge clears the write-enable flag while leaving the user's .kdbx file intact.
+    const purged = await vaultIpc({ op: 'purge' })
+    expect(purged.kdbx.writesEnabled).toBe(false)
+    await expect(stat(kdbxConfigPath)).rejects.toThrow()
+    expect((await stat(dbPath)).isFile()).toBe(true)
   })
 
   it('purges all vault data, policies, audit logs, and OS keychain secrets via IPC', async () => {

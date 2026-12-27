@@ -37,6 +37,7 @@ function isEditable(target: EventTarget | null): boolean {
  * App-wide keys:
  * ⌘F find in conversation · ⌘K search · ⌘N new bot · ⌘I details · ⌘⇧W workspace canvas · ⌘1–9 jump to a bot · ⌥↑/⌥↓ previous/next bot.
  * Dialogs own the keyboard while open. The palette can also close with ⌘K.
+ * ⌘I toggles the details panel as a whole and never opens an advanced entry hidden via sidebar visibility settings.
  */
 export function useGlobalShortcuts(): void {
   useEffect(() => {

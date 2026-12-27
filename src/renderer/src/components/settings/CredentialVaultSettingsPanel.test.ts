@@ -213,7 +213,7 @@ function baseView(overrides: Partial<CredentialVaultStateView> = {}): Credential
     localConfigured: false,
     localEntryCount: 0,
     bitwarden: { configured: false, serverUrl: 'https://vault.bitwarden.com', email: '' },
-    kdbx: { configured: false, hasKeyFile: false },
+    kdbx: { configured: false, hasKeyFile: false, writesEnabled: false },
     entries: [],
     bitwardenEntryCount: 0,
     kdbxEntryCount: 0,
@@ -442,17 +442,19 @@ describe('CredentialVaultSettingsPanel', () => {
 
   it('selects and unlocks a KeePass .kdbx database read-only, edits scopes, and never renders Phase 1 limitations or plaintext', async () => {
     const requests: CredentialVaultRequest[] = []
-    let kdbx: CredentialVaultStateView['kdbx'] = { configured: false, hasKeyFile: false }
+    let kdbx: CredentialVaultStateView['kdbx'] = { configured: false, hasKeyFile: false, writesEnabled: false }
     let lockState: CredentialVaultStateView['lockState'] = 'unconfigured'
     let entries: CredentialEntryView[] = []
 
     const request = vi.fn<CredentialVaultBridge['request']>(async (req) => {
       requests.push(req)
       if (req.op === 'selectKdbxFile') {
-        kdbx = { configured: true, fileName: 'Team.kdbx', hasKeyFile: false }
+        kdbx = { configured: true, fileName: 'Team.kdbx', hasKeyFile: false, writesEnabled: false }
         lockState = 'locked'
       } else if (req.op === 'selectKdbxKeyFile') {
         kdbx = { ...kdbx, configured: true, hasKeyFile: true, keyFileName: 'Team.keyx' }
+      } else if (req.op === 'setKdbxWritesEnabled') {
+        kdbx = { ...kdbx, writesEnabled: req.enabled }
       } else if (req.op === 'unlockKdbx') {
         lockState = 'unlocked'
         entries = [
@@ -472,7 +474,7 @@ describe('CredentialVaultSettingsPanel', () => {
         ]
       } else if (req.op === 'clearKdbx' || req.op === 'lock') {
         lockState = req.op === 'clearKdbx' ? 'unconfigured' : 'locked'
-        if (req.op === 'clearKdbx') kdbx = { configured: false, hasKeyFile: false }
+        if (req.op === 'clearKdbx') kdbx = { configured: false, hasKeyFile: false, writesEnabled: false }
         entries = []
       }
       return baseView({
@@ -524,6 +526,69 @@ describe('CredentialVaultSettingsPanel', () => {
 
     await click(findButton(container, 'Disconnect')!)
     expect(requests).toContainEqual({ op: 'clearKdbx' })
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('keeps KeePass writes opt-in: toggle disabled while locked, sends setKdbxWritesEnabled once unlocked, and renders write audit labels in all locales', async () => {
+    const requests: CredentialVaultRequest[] = []
+    let kdbx: CredentialVaultStateView['kdbx'] = { configured: true, fileName: 'Team.kdbx', hasKeyFile: false, writesEnabled: false }
+    let lockState: CredentialVaultStateView['lockState'] = 'locked'
+    const auditLog: CredentialVaultStateView['auditLog'] = [
+      { id: 'a1', timestampMs: 1, action: 'kdbx_write', provider: 'kdbx', entryName: 'SaaS', kdbxGroupPath: 'Root', kdbxMode: 'create', decision: 'verified' },
+      { id: 'a2', timestampMs: 2, action: 'kdbx_write', provider: 'kdbx', entryName: 'SaaS', kdbxMode: 'update', decision: 'conflict' },
+      { id: 'a3', timestampMs: 3, action: 'kdbx_write', provider: 'kdbx', entryName: 'SaaS', kdbxMode: 'update', decision: 'rolled_back' }
+    ]
+    const request = vi.fn<CredentialVaultBridge['request']>(async (req) => {
+      requests.push(req)
+      if (req.op === 'unlockKdbx') lockState = 'unlocked'
+      if (req.op === 'setKdbxWritesEnabled') kdbx = { ...kdbx, writesEnabled: req.enabled }
+      if (req.op === 'lock') lockState = 'locked'
+      return baseView({
+        lockState,
+        ...(lockState === 'unlocked' ? { activeProvider: 'kdbx' as const } : {}),
+        kdbx,
+        auditLog,
+        operationResult: { ok: true }
+      })
+    })
+    await mount(request)
+
+    expect(container.textContent).toContain('Allow approved writes to this database')
+    expect(container.textContent).toContain('KeePass .kdbx (read-only)')
+    expect(container.textContent).toContain('your .kdbx file is never modified.')
+    const lockedToggle = findInput(container, 'data-kdbx-writes-toggle')!
+    expect(lockedToggle.disabled).toBe(true)
+    expect(container.textContent).toContain('Unlock this KeePass database to change write access.')
+
+    await typeInto(findInput(container, 'data-kdbx-master-input')!, 'KdbxUiMaster!456')
+    await click(findButton(container, 'Unlock KeePass')!)
+    const unlockedToggle = findInput(container, 'data-kdbx-writes-toggle')!
+    expect(unlockedToggle.disabled).toBe(false)
+
+    await act(async () => {
+      ;(unlockedToggle as unknown as { checked: boolean }).checked = true
+      unlockedToggle.dispatchEvent(new Event('click', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(requests).toContainEqual({ op: 'setKdbxWritesEnabled', enabled: true })
+    expect(container.textContent).not.toContain('KeePass .kdbx (read-only)')
+    expect(container.textContent).not.toContain('your .kdbx file is never modified.')
+    expect(container.textContent).toContain('Approved writes are enabled for this database')
+    expect(container.textContent).not.toContain('KdbxUiMaster!456')
+
+    expect(container.textContent).toContain('KeePass write')
+    expect(container.textContent).toContain('Verified')
+    expect(container.textContent).toContain('Conflict')
+    expect(container.textContent).toContain('Rolled back')
+
+    for (const locale of ['zh', 'en', 'ja', 'es', 'ko', 'ca'] as Locale[]) {
+      await act(async () => {
+        usePrefsStore.setState({ locale })
+        await Promise.resolve()
+      })
+      expect(container.textContent).toContain('Team.kdbx')
+      expect(container.textContent).not.toContain('KdbxUiMaster!456')
+    }
     expect(consoleError).not.toHaveBeenCalled()
   })
 })

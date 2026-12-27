@@ -72,8 +72,9 @@ xcodebuild test \
 
 ## 🔐 Security Model
 - **Zero Cloud Servers**: All traffic stays strictly on your local network, personal hotspot, Tailscale mesh, or AirDrop.
-- **Single-Use QR Pairing**: Each QR code contains a 256-bit single-use `pairToken` (10-minute TTL) and an ephemeral 256-bit AES-256-GCM transfer key (`CryptoKit.AES.GCM.SealedBox(combined:)` binary-compatible with Node.js `crypto`).
-- **Per-Device Revocable Tokens**: Desktop stores only SHA-256 hashes of issued iPhone tokens (`0600` local file) and lets you revoke any paired device in one click.
+- **Single-Use QR Pairing**: Each QR code contains a 256-bit (32-byte) single-use `pairToken` (10-minute TTL) and an ephemeral 256-bit AES-256-GCM transfer key (`CryptoKit.AES.GCM.SealedBox(combined:)` binary-compatible with Node.js `crypto`).
+- **Tailscale / Localhost Bind Mode**: In `Settings → Mobile Sync`, Desktop can restrict the bridge to loopback and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) peers only and advertise only those hosts in the QR code; plain-LAN requests are refused with `403` before any authentication.
+- **Per-Device Revocable Tokens**: Each paired device receives a 32-byte (256-bit) Bearer token; Desktop stores only SHA-256 hashes of issued iPhone tokens (`0600` local file) and lets you revoke any paired device in one click.
 - **iOS Hardware Keychain**: Paired desktop tokens and direct Hermes API keys are stored in iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
 
 

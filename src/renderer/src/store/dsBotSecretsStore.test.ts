@@ -44,6 +44,9 @@ vi.mock('@/lib/bridge', () => ({
         pairExpiresAtMs: 0,
         fingerprint: '',
         includeDirectCredentials: false,
+        bindMode: 'all',
+        tailscaleDetected: false,
+        recommendTailscaleBind: false,
         devices: []
       }),
       pushEvent: bridgeMocks.pushEvent,

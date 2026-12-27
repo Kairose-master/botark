@@ -396,4 +396,144 @@ describe('DispatchMcpSettingsPanel named tunnel & Cloudflare Access UI (#245)', 
     expect(access).toEqual({ enabled: true, teamDomain: 'myteam.cloudflareaccess.com', audience: 'aud-tag-123' })
     expect(consoleError).not.toHaveBeenCalled()
   })
+
+  it('selects Tailscale, renders detection states, opts into tailscale serve, and copies the tailnet MCP URL', async () => {
+    const requests: DispatchMcpRequest[] = []
+    const clipboardWrites: string[] = []
+    Object.assign(navigator, {
+      clipboard: {
+        writeText: vi.fn(async (text: string) => {
+          clipboardWrites.push(text)
+        })
+      }
+    })
+
+    let mode: DispatchTunnelMode = 'quick'
+    let tailscaleConfig = { serveHttps: false, httpsPort: 443 }
+    let tailscaleStatus: DispatchMcpStateView['tailscaleStatus'] = {
+      cliInstalled: false,
+      backendState: 'not_installed',
+      canBind: false,
+      serveAvailable: false
+    }
+    const configuredUrl = () =>
+      tailscaleConfig.serveHttps && tailscaleStatus?.dnsName
+        ? tailscaleConfig.httpsPort === 443
+          ? `https://${tailscaleStatus.dnsName}/mcp`
+          : `https://${tailscaleStatus.dnsName}:${tailscaleConfig.httpsPort}/mcp`
+        : undefined
+
+    const snapshot = (): DispatchMcpStateView => ({
+      ...makeState({ tunnelMode: mode, tailscale: tailscaleConfig }),
+      runtime: {
+        running: false,
+        tunnelMode: mode,
+        ...(mode === 'tailscale' && configuredUrl() ? { configuredMcpUrl: configuredUrl() } : {})
+      },
+      tailscaleStatus
+    })
+    const request = vi.fn<DispatchMcpBridge['request']>(async (req) => {
+      requests.push(req)
+      if (req.op === 'setTunnelMode') mode = req.mode
+      if (req.op === 'refreshTailscaleStatus') {
+        if (!tailscaleStatus?.cliInstalled) {
+          tailscaleStatus = {
+            cliInstalled: true,
+            backendState: 'needs_login',
+            rawBackendState: 'NeedsLogin',
+            canBind: false,
+            serveAvailable: false
+          }
+        } else {
+          tailscaleStatus = {
+            cliInstalled: true,
+            backendState: 'running',
+            rawBackendState: 'Running',
+            tailscaleIpv4: '100.101.102.103',
+            dnsName: 'my-mac.tail1234.ts.net',
+            canBind: true,
+            serveAvailable: true
+          }
+        }
+      }
+      if (req.op === 'setTailscaleConfig') {
+        tailscaleConfig = {
+          serveHttps: req.serveHttps ?? tailscaleConfig.serveHttps,
+          httpsPort: req.httpsPort ?? tailscaleConfig.httpsPort
+        }
+      }
+      return snapshot()
+    })
+    Object.assign(window, { electron: { dispatchMcp: { request } } })
+    await act(async () => {
+      root.render(createElement(DispatchMcpSettingsPanel))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    const modeGroup = allNodes(container).find((n) => n.attributes['role'] === 'tablist' && n.attributes['aria-label'] === 'Tunnel mode')!
+    const tailscaleTab = allNodes(modeGroup).find((n) => n.nodeName === 'BUTTON' && n.attributes['data-tab'] === 'tailscale')!
+    await click(tailscaleTab)
+    expect(requests).toContainEqual({ op: 'setTunnelMode', mode: 'tailscale' })
+    expect(container.textContent).toContain('Tailscale not detected')
+    expect(allNodes(container).find((n) => n.attributes['data-tailscale-serve-toggle'] === 'true')?.disabled).toBe(true)
+
+    // First refresh -> installed but not signed in.
+    await click(allNodes(container).find((n) => n.attributes['data-tailscale-refresh'] === 'true')!)
+    expect(requests).toContainEqual({ op: 'refreshTailscaleStatus' })
+    expect(container.textContent).toContain('Tailscale is installed but not signed in')
+
+    // Second refresh -> connected with tailnet IP + MagicDNS name.
+    await click(allNodes(container).find((n) => n.attributes['data-tailscale-refresh'] === 'true')!)
+    expect(container.textContent).toContain('Connected to Tailscale · 100.101.102.103')
+    expect(container.textContent).toContain('my-mac.tail1234.ts.net')
+
+    // Opt in to tailscale serve HTTPS.
+    const serveToggle = allNodes(container).find((n) => n.attributes['data-tailscale-serve-toggle'] === 'true')!
+    expect(serveToggle.disabled).toBe(false)
+    await act(async () => {
+      serveToggle.checked = true
+      serveToggle.dispatchEvent(new Event('click', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(requests).toContainEqual({ op: 'setTailscaleConfig', serveHttps: true, httpsPort: 443 })
+
+    const portInput = allNodes(container).find((n) => n.attributes['data-tailscale-port-input'] === 'true')!
+    expect(portInput).toBeDefined()
+    await setInput(portInput, '8443')
+    await click(allNodes(container).find((n) => n.attributes['data-tailscale-save'] === 'true')!)
+    expect(requests).toContainEqual({ op: 'setTailscaleConfig', serveHttps: true, httpsPort: 8443 })
+
+    const urlInput = allNodes(container).find((n) => n.attributes['data-tailscale-url-input'] === 'true')!
+    expect(urlInput.value).toBe('https://my-mac.tail1234.ts.net:8443/mcp')
+    await click(allNodes(container).find((n) => n.attributes['data-tailscale-copy-url'] === 'true')!)
+    expect(clipboardWrites).toContain('https://my-mac.tail1234.ts.net:8443/mcp')
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('G3: labels interface-only 100.64.0.0/10 fallback as unverified when Tailscale CLI is missing', async () => {
+    const tailscaleStatus: DispatchMcpStateView['tailscaleStatus'] = {
+      cliInstalled: false,
+      backendState: 'running',
+      tailscaleIpv4: '100.101.102.103',
+      canBind: true,
+      serveAvailable: false
+    }
+    const request = vi.fn<DispatchMcpBridge['request']>(async () => ({
+      ...makeState({ tunnelMode: 'tailscale', tailscale: { serveHttps: false, httpsPort: 443 } }),
+      runtime: { running: false, tunnelMode: 'tailscale' },
+      tailscaleStatus
+    }))
+    Object.assign(window, { electron: { dispatchMcp: { request } } })
+    await act(async () => {
+      root.render(createElement(DispatchMcpSettingsPanel))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    const statusEl = allNodes(container).find((n) => n.attributes['data-tailscale-status'] === 'unverified')
+    expect(statusEl).toBeDefined()
+    expect(container.textContent).toContain('100.64.0.0/10 interface detected (Tailscale CLI not found — unverified)')
+    expect(container.textContent).not.toContain('Connected to Tailscale')
+    expect(container.textContent).toContain('Binds only the detected 100.64.0.0/10 IP (100.101.102.103)')
+    expect(consoleError).not.toHaveBeenCalled()
+  })
 })

@@ -4,7 +4,7 @@ import { QwenInfoSections } from '@/components/qwen/QwenInfoSections'
 import { DoubaoInfoSections } from '@/components/doubao/DoubaoInfoSections'
 import { GeminiWebAccountSection, GeminiWebConversationsSection } from '@/components/gemini-web/GeminiWebInfoSections'
 import { setRoomAdministrator, useRooms } from '@/rooms/roomStore'
-import { useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Pencil, X } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { PaneHeader } from '@/components/layout/PaneHeader'
@@ -92,10 +92,19 @@ import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { IconButton } from '@/components/ui/IconButton'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { useGlide } from '@/hooks/useGlide'
+import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { getBotAccounts } from '@/lib/selectors'
 import { shortcutLabel } from '@/lib/shortcuts'
+import { openSidebarVisibilitySettings } from '@/lib/sidebarEntryNavigation'
 import { useBotStore } from '@/store/botStore'
+import { useSidebarVisibilityStore } from '@/store/sidebarVisibilityStore'
+import {
+  isSidebarEntryVisible,
+  shouldShowSidebarHint,
+  type SidebarEntryContext,
+  type SidebarEntryId
+} from '@shared/sidebarVisibility'
 import type { Bot, BotAccount } from '@/types'
 import { AccountList } from './AccountList'
 import { MemoryEditor } from './MemoryEditor'
@@ -317,6 +326,83 @@ function OpenInfoPanel({
   const activeTab = resolveInspectorTab(bot.platformId, requestedTab)
   const activeTabLabel = inspector.tabs.find((item) => item.id === activeTab)?.label ?? 'Overview'
 
+  const prefs = useSidebarVisibilityStore((s) => s.prefs)
+  const hydrated = useSidebarVisibilityStore((s) => s.hydrated)
+  const activeEntry = useSidebarVisibilityStore((s) => s.activeEntry)
+  const closeEntry = useSidebarVisibilityStore((s) => s.closeEntry)
+  const dismissHint = useSidebarVisibilityStore((s) => s.dismissHint)
+  const museRpcAvailable = Boolean(getBridge()?.muse?.rpc)
+  const entryContext = useMemo<SidebarEntryContext>(
+    () => ({
+      botPlatformId: bot.platformId,
+      accountPlatformId: activeAccount?.platformId,
+      museRpcAvailable
+    }),
+    [bot.platformId, activeAccount?.platformId, museRpcAvailable]
+  )
+  const visibleActiveEntry =
+    hydrated && activeEntry && isSidebarEntryVisible(prefs, activeEntry, entryContext) ? activeEntry : null
+  const [revealKeys, setRevealKeys] = useState<Partial<Record<SidebarEntryId, number>>>({})
+  const [pendingReveal, setPendingReveal] = useState<{ entry: SidebarEntryId; seq: number } | null>(null)
+  const revealSeq = useRef(0)
+  const entryRefs = useRef<Partial<Record<SidebarEntryId, HTMLDivElement | null>>>({})
+
+  // Keep the inspector off hidden/unsupported panels: fall back to Overview and
+  // hand focus back to the conversation. For visible panels jumped to from ⌘K,
+  // queue a reveal that runs once the Overview DOM has committed.
+  useEffect(() => {
+    if (!hydrated || !activeEntry) return
+    if (!visibleActiveEntry) {
+      setPendingReveal(null)
+      closeEntry()
+      setTab('overview')
+      if (!useBotStore.getState().settingsOpen && typeof window !== 'undefined') {
+        window.dispatchEvent?.(new Event('bothub:focus-composer'))
+      }
+      return
+    }
+    setTab('overview')
+    setPendingReveal({ entry: visibleActiveEntry, seq: ++revealSeq.current })
+  }, [hydrated, activeEntry, visibleActiveEntry, closeEntry, setTab])
+
+  // Apply the queued reveal only after Overview is mounted: a freshly mounted
+  // Section must observe revealKey *changing* (it ignores its initial value),
+  // and the scroll target only exists in the DOM after the tab switch commits.
+  useEffect(() => {
+    if (!pendingReveal || activeTab !== 'overview') return
+    const { entry, seq } = pendingReveal
+    setPendingReveal(null)
+    if (!isSidebarEntryVisible(prefs, entry, entryContext)) return
+    setRevealKeys((prev) => ({ ...prev, [entry]: seq }))
+    entryRefs.current[entry]?.scrollIntoView?.({ block: 'nearest' })
+  }, [pendingReveal, activeTab, prefs, entryContext])
+
+  const showEntry = (entry: SidebarEntryId): boolean =>
+    hydrated && Boolean(bot.activeAccountId) && isSidebarEntryVisible(prefs, entry, entryContext)
+
+  const entryProps = (entry: SidebarEntryId) => ({
+    revealKey: revealKeys[entry],
+    onOpenChange: (open: boolean) => {
+      const store = useSidebarVisibilityStore.getState()
+      if (open) store.openEntry(entry)
+      else if (store.activeEntry === entry) store.closeEntry()
+    }
+  })
+
+  const wrapEntry = (entry: SidebarEntryId, node: React.ReactNode) => (
+    <div
+      key={entry}
+      data-sidebar-entry={entry}
+      ref={(el) => {
+        entryRefs.current[entry] = el
+      }}
+    >
+      {node}
+    </div>
+  )
+
+  const collapsedMuseEntries = (['goals', 'suggestions', 'museMemory', 'museSkills'] as const).filter(showEntry)
+
   return (
     <>
       <PaneHeader className="pr-3">
@@ -336,7 +422,10 @@ function OpenInfoPanel({
           tabs={inspector.tabs}
           platformKey={bot.platformId}
           tab={activeTab}
-          onChange={setTab}
+          onChange={(next) => {
+            closeEntry()
+            setTab(next)
+          }}
         />
 
         <div key={`${bot.id}:${activeTab}`} className="animate-veil-in">
@@ -460,23 +549,67 @@ function OpenInfoPanel({
                 <AccountList bot={bot} accounts={accounts} />
               </Section>
 
-              {bot.platformId === 'meta-muse' && bot.activeAccountId && (
-                <ConnectorsSection accountId={bot.activeAccountId} />
-              )}
+              {showEntry('connectors') &&
+                wrapEntry('connectors', <ConnectorsSection accountId={bot.activeAccountId} {...entryProps('connectors')} />)}
               {bot.platformId === 'hark' && bot.activeAccountId && (
                 <HarkConnectorsSection accountId={bot.activeAccountId} />
+              )}
+
+              {hydrated && shouldShowSidebarHint(prefs, entryContext) && (
+                <div
+                  data-sidebar-hint
+                  className="mx-3 mt-2.5 flex items-center gap-1.5 rounded-xl border border-line bg-surface px-3 py-2"
+                >
+                  <p className="min-w-0 flex-1 text-[12px] leading-[17px] text-ink-secondary">
+                    {t('Some advanced entries are hidden to keep this panel tidy.')}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void dismissHint().catch(() => undefined)
+                      openSidebarVisibilitySettings()
+                    }}
+                    className="press shrink-0 rounded-lg px-2 py-1 text-[12px] font-medium text-accent-600 hover:bg-hover"
+                  >
+                    {t('Customize')}
+                  </button>
+                  <IconButton
+                    label={t('Dismiss')}
+                    className="shrink-0"
+                    onClick={() => void dismissHint().catch(() => undefined)}
+                  >
+                    <X />
+                  </IconButton>
+                </div>
               )}
 
               <NotesAndProxyCollapsed
                 bot={bot}
                 onUpdateNotes={updateNotes}
                 extraBeforeProxy={
-                  bot.platformId === 'meta-muse' && bot.activeAccountId ? (
+                  collapsedMuseEntries.length > 0 ? (
                     <>
-                      <GoalsSection accountId={bot.activeAccountId} />
-                      <IdeaCardsSection accountId={bot.activeAccountId} />
-                      <MemorySection accountId={bot.activeAccountId} />
-                      <SkillsSection accountId={bot.activeAccountId} />
+                      {collapsedMuseEntries.map((entry) => {
+                        if (entry === 'goals') {
+                          return wrapEntry('goals', <GoalsSection accountId={bot.activeAccountId} {...entryProps('goals')} />)
+                        }
+                        if (entry === 'suggestions') {
+                          return wrapEntry(
+                            'suggestions',
+                            <IdeaCardsSection accountId={bot.activeAccountId} {...entryProps('suggestions')} />
+                          )
+                        }
+                        if (entry === 'museMemory') {
+                          return wrapEntry(
+                            'museMemory',
+                            <MemorySection accountId={bot.activeAccountId} {...entryProps('museMemory')} />
+                          )
+                        }
+                        return wrapEntry(
+                          'museSkills',
+                          <SkillsSection accountId={bot.activeAccountId} {...entryProps('museSkills')} />
+                        )
+                      })}
                     </>
                   ) : undefined
                 }

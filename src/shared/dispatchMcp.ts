@@ -68,7 +68,7 @@ export const DEFAULT_DISPATCH_CATEGORY_POLICIES: DispatchCategoryPolicies = {
 
 export type DispatchTokenKind = 'default' | 'named' | 'env'
 
-export type DispatchTunnelMode = 'off' | 'quick' | 'named'
+export type DispatchTunnelMode = 'off' | 'quick' | 'named' | 'tailscale'
 
 export interface DispatchNamedTunnelConfigView {
   /** Configured HTTPS origin (e.g. `https://mcp.example.com`); never contains credentials. */
@@ -81,6 +81,37 @@ export interface DispatchCloudflareAccessView {
   enabled: boolean
   teamDomain: string
   audience: string
+}
+
+export type DispatchTailscaleBackendState =
+  | 'running'
+  | 'needs_login'
+  | 'stopped'
+  | 'not_installed'
+  | 'unavailable'
+
+export interface DispatchTailscaleConfigView {
+  /** Explicit opt-in to `tailscale serve` HTTPS on the tailnet (requires the Tailscale CLI). */
+  serveHttps: boolean
+  /** Tailnet HTTPS port for `tailscale serve` (default 443). */
+  httpsPort: number
+}
+
+export interface DispatchTailscaleStatusView {
+  /** True when a local `tailscale` CLI binary was found. */
+  cliInstalled: boolean
+  /** Normalized Tailscale daemon / interface state. */
+  backendState: DispatchTailscaleBackendState
+  /** Sanitized raw `BackendState` string from `tailscale status --json` (diagnostics only). */
+  rawBackendState?: string
+  /** Local Tailscale IPv4 in `100.64.0.0/10` discovered via `os.networkInterfaces()`. */
+  tailscaleIpv4?: string
+  /** MagicDNS hostname (`*.ts.net`) reported by the Tailscale CLI, trailing dot stripped. */
+  dnsName?: string
+  /** True when a `100.64.0.0/10` interface exists and Tailscale is not logged out or stopped. */
+  canBind: boolean
+  /** True when `tailscale serve` HTTPS can be configured (CLI installed, Running, MagicDNS name, IPv4 present). */
+  serveAvailable: boolean
 }
 
 export interface DispatchTokenView {
@@ -153,13 +184,14 @@ export interface DispatchMcpConfigView {
   tunnelMode?: DispatchTunnelMode
   namedTunnel?: DispatchNamedTunnelConfigView
   cloudflareAccess?: DispatchCloudflareAccessView
+  tailscale?: DispatchTailscaleConfigView
 }
 
 export interface DispatchMcpRuntimeView {
   running: boolean
-  /** Public HTTPS MCP endpoint (https://….trycloudflare.com/mcp or https://mcp.example.com/mcp) when published. */
+  /** Active MCP endpoint (Cloudflare HTTPS URL, tailnet URL, or loopback URL) when running. */
   mcpUrl?: string
-  /** Configured named-tunnel MCP URL shown for copying before the connector is started. */
+  /** Configured named-tunnel or Tailscale HTTPS MCP URL shown for copying before the connector is started. */
   configuredMcpUrl?: string
   tunnelMode?: DispatchTunnelMode
   /** Loopback URL, kept in main-process diagnostics only when needed. */
@@ -184,6 +216,8 @@ export interface DispatchMcpStateView {
   miniApps?: MiniAppView[]
   miniAppDecisions?: MiniAppApprovalDecisionView[]
   miniAppDecisionResult?: MiniAppDecideResult
+  /** Local Tailscale detection snapshot for Settings → Cross-platform dispatch. */
+  tailscaleStatus?: DispatchTailscaleStatusView
 }
 
 export type DispatchMcpRequest =
@@ -212,6 +246,8 @@ export type DispatchMcpRequest =
   | { op: 'setTunnelMode'; mode: DispatchTunnelMode }
   | { op: 'setNamedTunnelConfig'; publicUrl: string; tunnelToken?: string; clearToken?: boolean; persistent?: boolean }
   | { op: 'setCloudflareAccess'; enabled: boolean; teamDomain: string; audience: string }
+  | { op: 'setTailscaleConfig'; serveHttps?: boolean; httpsPort?: number }
+  | { op: 'refreshTailscaleStatus' }
   | { op: 'start' }
   | { op: 'stop' }
 

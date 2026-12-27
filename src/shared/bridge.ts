@@ -116,6 +116,7 @@ import type {
   MobileRoomSendConclusionResult,
   MobileSendCommand,
   MobileSendResult,
+  MobileSyncBindMode,
   MobileSyncStateView,
   MobileTranscriptExportCommand,
   MobileTranscriptExportResult,
@@ -231,6 +232,8 @@ export interface UpdateBridge {
   check(): Promise<{ ok: true }>
   install(): Promise<{ ok: true }>
   version(): Promise<string>
+  /** Re-open the dedicated update popup for the latest known update, if any. */
+  openPrompt(): Promise<{ ok: true }>
   onEvent(listener: (event: UpdateStatusEvent) => void): () => void
 }
 
@@ -354,6 +357,7 @@ export interface MobileSyncBridge {
   start(): Promise<MobileSyncStateView>
   stop(): Promise<MobileSyncStateView>
   rotatePairing(): Promise<MobileSyncStateView>
+  setBindMode(mode: MobileSyncBindMode): Promise<MobileSyncStateView>
   setIncludeDirectCredentials(enabled: boolean): Promise<MobileSyncStateView>
   revokeDevice(deviceId: string): Promise<MobileSyncStateView>
   exportOfflineBundle(): Promise<
@@ -432,6 +436,8 @@ export interface BotHubBridge {
   readonly schedules?: SchedulesBridge
   readonly outbox?: OutboxBridge
   readonly promptTemplates?: PromptTemplatesBridge
+  readonly sidebarVisibility?: import('./sidebarVisibility').SidebarVisibilityBridge
   readonly vault?: VaultBridge
   readonly transcriptExport?: import('./transcriptExport').TranscriptExportBridge
+  readonly tray?: import('./tray').TrayBridge
 }

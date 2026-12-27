@@ -8,11 +8,27 @@ import { CA } from '@shared/i18n.ca'
 import { displayLocaleFromTag, isDisplayLocale, type DisplayLocale } from '@shared/displayLocale'
 
 let rendererLocale: DisplayLocale | undefined
+const localeListeners = new Set<(locale: DisplayLocale) => void>()
+
+/** Subscribe to renderer display-locale changes (e.g. to refresh an open secondary window). */
+export function onNativeDisplayLocaleChange(listener: (locale: DisplayLocale) => void): () => void {
+  localeListeners.add(listener)
+  return () => {
+    localeListeners.delete(listener)
+  }
+}
 
 /** A valid, changed preference returns true so the app can refresh its existing menu. */
 export function setNativeDisplayLocale(value: unknown): boolean {
   if (!isDisplayLocale(value) || value === rendererLocale) return false
   rendererLocale = value
+  for (const listener of localeListeners) {
+    try {
+      listener(value)
+    } catch {
+      /* listeners must not break locale sync */
+    }
+  }
   return true
 }
 

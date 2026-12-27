@@ -6,6 +6,7 @@ export default defineConfig({
   resolve: { alias: rendererAlias },
   test: {
     include: ["src/**/*.test.ts"],
-    environment: "node"
+    environment: "node",
+    setupFiles: ["./tests/setupLocale.ts"]
   }
 })

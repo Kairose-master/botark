@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   applyMobileSnapshotPatch,
+  didBindModeDropConnectedDevice,
   diffMobileSnapshots,
   MOBILE_ROOM_GOAL_MAX_CHARS,
   MOBILE_ROOM_TITLE_MAX_CHARS,
@@ -668,5 +669,34 @@ describe('live-runs-v1 snapshot helpers', () => {
 
     const extended = mobilePlatformsForCapabilities({ supportsExtendedPlatforms: true })
     expect(stripUnsupportedPlatformsFromMobileSnapshot(snap, extended)).toBe(snap)
+  })
+})
+
+describe('didBindModeDropConnectedDevice', () => {
+  const phone = (deviceId: string, connected: boolean) => ({ deviceId, connected })
+
+  it('is true only when a previously connected device is disconnected by the change', () => {
+    expect(
+      didBindModeDropConnectedDevice(
+        [phone('lan_phone', true), phone('ts_phone', true)],
+        [phone('lan_phone', false), phone('ts_phone', true)]
+      )
+    ).toBe(true)
+    // Connected Tailscale device survives the switch: no drop.
+    expect(
+      didBindModeDropConnectedDevice([phone('ts_phone', true)], [phone('ts_phone', true)])
+    ).toBe(false)
+    // Already-offline devices staying offline do not count as dropped.
+    expect(
+      didBindModeDropConnectedDevice([phone('idle', false)], [phone('idle', false)])
+    ).toBe(false)
+    expect(didBindModeDropConnectedDevice([], [])).toBe(false)
+    // A device reconnecting during the switch does not mask another device's drop.
+    expect(
+      didBindModeDropConnectedDevice(
+        [phone('lan_phone', true), phone('ts_phone', false)],
+        [phone('lan_phone', false), phone('ts_phone', true)]
+      )
+    ).toBe(true)
   })
 })

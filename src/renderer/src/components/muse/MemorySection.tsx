@@ -133,11 +133,27 @@ async function readMemory(accountId: string, query: string): Promise<MemoryResul
   return { hits, unavailable: !anySucceeded }
 }
 
-export function MemorySection({ accountId }: { accountId: string }) {
-  return <AccountMemorySection key={accountId} accountId={accountId} />
+export function MemorySection({
+  accountId,
+  revealKey,
+  onOpenChange
+}: {
+  accountId: string
+  revealKey?: number
+  onOpenChange?: (open: boolean) => void
+}) {
+  return <AccountMemorySection key={accountId} accountId={accountId} revealKey={revealKey} onOpenChange={onOpenChange} />
 }
 
-function AccountMemorySection({ accountId }: { accountId: string }) {
+function AccountMemorySection({
+  accountId,
+  revealKey,
+  onOpenChange
+}: {
+  accountId: string
+  revealKey?: number
+  onOpenChange?: (open: boolean) => void
+}) {
   useDesktopLocale()
   const [query, setQuery] = useState('')
   const [hits, setHits] = useState<MemoryHit[]>([])
@@ -204,6 +220,8 @@ function AccountMemorySection({ accountId }: { accountId: string }) {
     <Section
       title={t('Muse memory')}
       count={hits.length || undefined}
+      revealKey={revealKey}
+      onOpenChange={onOpenChange}
       action={<RefreshButton loading={loading} onClick={() => void runSearch(query)} />}
     >
       <div className="flex flex-col gap-2">
@@ -226,7 +244,11 @@ function AccountMemorySection({ accountId }: { accountId: string }) {
         {unavailable && hits.length === 0 ? (
           <EmptyLine>{t('Memory unavailable')}</EmptyLine>
         ) : hits.length === 0 ? (
-          <EmptyLine>{t('No memory hits')}</EmptyLine>
+          <EmptyLine>
+            {connected
+              ? t('No memory hits')
+              : t('Reconnect this account to load {panel}.', { panel: t('Muse memory') })}
+          </EmptyLine>
         ) : (
           <ul className="divide-y divide-line">
             {hits.map((h) => (

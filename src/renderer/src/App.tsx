@@ -25,6 +25,8 @@ import { startMobileSyncBridge } from '@/services/mobileSyncBridge'
 import { startSchedulesBridge } from '@/services/schedulesBridge'
 import { startOutboxBridge } from '@/services/outboxBridge'
 import { startPromptTemplatesBridge } from '@/services/promptTemplatesBridge'
+import { startTrayBridge } from '@/services/trayBridge'
+import { startSidebarVisibilityBridge } from '@/services/sidebarVisibilityBridge'
 import { startTurnWatch } from '@/services/turnWatch'
 import { useBotStore } from '@/store/botStore'
 import { useOutboxStore } from '@/store/outboxStore'
@@ -100,6 +102,8 @@ export default function App() {
     const stopSchedules = startSchedulesBridge()
     const stopOutbox = startOutboxBridge()
     const stopPromptTemplates = startPromptTemplatesBridge()
+    const stopTray = startTrayBridge()
+    const stopSidebarVisibility = startSidebarVisibilityBridge()
     const stopWatch = startTurnWatch()
     // After reload the zustand status may still say online, but adapters have
     // no live session — reconnect Muse/Grok/Hark so send does not fail.
@@ -207,8 +211,10 @@ export default function App() {
     }
     return () => {
       stopWatch()
+      stopTray()
       stopOutbox()
       stopPromptTemplates()
+      stopSidebarVisibility()
       stopSchedules()
       stopLiveRunsSync()
       stopDispatchRuntime()

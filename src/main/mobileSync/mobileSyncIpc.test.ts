@@ -1,10 +1,11 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter, once } from 'node:events'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { MOBILE_SYNC_CHANNELS, parsePairingUri, type MobileSyncStateView, type MobileWorkspaceSnapshot } from '@shared/mobileSync'
+import { isLoopbackOrTailscaleAddress } from './mobileSyncBindPolicy'
 import { decryptAesGcmCombined } from './mobileSyncCrypto'
 
 const fixture = vi.hoisted(() => ({
@@ -281,4 +282,90 @@ it('applies a renderer snapshot that arrives after the refresh timeout instead o
   } finally {
     vi.useRealTimers()
   }
+})
+
+it("upgrades a legacy enabled file to bindMode 'all' with a one-time hint, then persists setBindMode with 0600", async () => {
+  const prefsPath = join(fixture.directory, 'mobile-sync-enabled.json')
+  writeFileSync(prefsPath, `${JSON.stringify({ enabled: true })}\n`, { mode: 0o600 })
+
+  const getState = fixture.handle.get(MOBILE_SYNC_CHANNELS.getState)! as () => MobileSyncStateView
+  const initial = getState()
+  expect(initial.bindMode).toBe('all')
+  expect(initial.recommendTailscaleBind).toBe(true)
+
+  const setBindMode = fixture.handle.get(MOBILE_SYNC_CHANNELS.setBindMode)! as (
+    event: unknown,
+    mode: unknown
+  ) => MobileSyncStateView
+  expect(() => setBindMode({}, 'lan')).toThrow(TypeError)
+
+  const switched = setBindMode({}, 'tailscale-localhost')
+  expect(switched.bindMode).toBe('tailscale-localhost')
+  expect(switched.recommendTailscaleBind).toBe(false)
+  expect(JSON.parse(readFileSync(prefsPath, 'utf8'))).toEqual({
+    enabled: true,
+    bindMode: 'tailscale-localhost'
+  })
+  if (process.platform !== 'win32') {
+    expect(statSync(prefsPath).mode & 0o777).toBe(0o600)
+  }
+
+  // Starting and stopping keep the persisted bindMode alongside `enabled`.
+  const started = await (fixture.handle.get(MOBILE_SYNC_CHANNELS.start)! as () => Promise<MobileSyncStateView>)()
+  expect(started.bindMode).toBe('tailscale-localhost')
+  expect(started.hosts.length).toBeGreaterThan(0)
+  for (const host of started.hosts) {
+    expect(isLoopbackOrTailscaleAddress(host), host).toBe(true)
+  }
+  await (fixture.handle.get(MOBILE_SYNC_CHANNELS.stop)! as () => Promise<MobileSyncStateView>)()
+  expect(JSON.parse(readFileSync(prefsPath, 'utf8'))).toEqual({
+    enabled: false,
+    bindMode: 'tailscale-localhost'
+  })
+})
+
+
+it('keeps the legacy upgrade recommendation across Stop/Start and relaunch until setBindMode is called explicitly', async () => {
+  const prefsPath = join(fixture.directory, 'mobile-sync-enabled.json')
+  writeFileSync(prefsPath, `${JSON.stringify({ enabled: true })}\n`, { mode: 0o600 })
+
+  const relaunch = async () => {
+    await stopServer()
+    vi.resetModules()
+    fixture.on.clear()
+    fixture.handle.clear()
+    const ipc = await import('./mobileSyncIpc')
+    stopServer = ipc.stopMobileSyncServer
+    ipc.registerMobileSyncIpc()
+    return {
+      getState: fixture.handle.get(MOBILE_SYNC_CHANNELS.getState)! as () => MobileSyncStateView,
+      start: fixture.handle.get(MOBILE_SYNC_CHANNELS.start)! as () => Promise<MobileSyncStateView>,
+      stop: fixture.handle.get(MOBILE_SYNC_CHANNELS.stop)! as () => Promise<MobileSyncStateView>,
+      setBindMode: fixture.handle.get(MOBILE_SYNC_CHANNELS.setBindMode)! as (
+        event: unknown,
+        mode: unknown
+      ) => MobileSyncStateView
+    }
+  }
+
+  const first = await relaunch()
+  expect(first.getState().recommendTailscaleBind).toBe(true)
+  await first.stop()
+  expect(JSON.parse(readFileSync(prefsPath, 'utf8'))).toEqual({ enabled: false })
+
+  // Relaunch after Stop: the one-time hint must still be pending.
+  const second = await relaunch()
+  expect(second.getState()).toMatchObject({ bindMode: 'all', recommendTailscaleBind: true })
+  await second.start()
+  expect(JSON.parse(readFileSync(prefsPath, 'utf8'))).toEqual({ enabled: true })
+
+  // Relaunch after Start: still pending.
+  const third = await relaunch()
+  expect(third.getState()).toMatchObject({ bindMode: 'all', recommendTailscaleBind: true })
+
+  // Explicit choice (even keeping 'all') dismisses the hint permanently.
+  third.setBindMode({}, 'all')
+  expect(JSON.parse(readFileSync(prefsPath, 'utf8'))).toEqual({ enabled: true, bindMode: 'all' })
+  const fourth = await relaunch()
+  expect(fourth.getState()).toMatchObject({ bindMode: 'all', recommendTailscaleBind: false })
 })

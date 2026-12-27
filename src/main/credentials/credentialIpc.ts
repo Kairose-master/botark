@@ -14,6 +14,7 @@ import { CredentialBroker, type CredentialBrokerOptions } from './credentialBrok
 
 export const CREDENTIAL_LIST_ENTRIES_TOOL = 'vault_list_entries'
 export const CREDENTIAL_AUTOFILL_TOOL = 'vault_autofill'
+export const CREDENTIAL_STORE_CREDENTIAL_TOOL = 'vault_store_credential'
 
 const CREDENTIAL_WORKSPACE_TOOLS: readonly WorkspaceTool[] = [
   {
@@ -44,13 +45,41 @@ const CREDENTIAL_WORKSPACE_TOOLS: readonly WorkspaceTool[] = [
   }
 ]
 
+const CREDENTIAL_STORE_WORKSPACE_TOOL: WorkspaceTool = {
+  name: CREDENTIAL_STORE_CREDENTIAL_TOOL,
+  description:
+    'Request human-approved storage of a login credential into the user\'s unlocked local KeePass .kdbx database ' +
+    '(only available when the user enabled approved writes for that database). Use mode="create" to add a new entry ' +
+    'or mode="update" with entry_id from vault_list_entries to update one. A person must approve every write in ' +
+    'Decision Inbox; BotArk backs up, verifies, and writes the file atomically. Returns status and entry id only, never the password.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      mode: { type: 'string', enum: ['create', 'update'], description: '"create" adds a new entry; "update" modifies an existing entry.' },
+      entry_id: { type: 'string', description: 'Required for mode="update": the kdbx:<uuid> id from vault_list_entries.' },
+      group: { type: 'string', description: 'Optional existing KeePass group path relative to the root group (e.g. "Accounts/Web").' },
+      title: { type: 'string', description: 'Entry title (required for mode="create").' },
+      username: { type: 'string', description: 'Login username or email.' },
+      url: { type: 'string', description: 'HTTPS login URL for the account.' },
+      password: {
+        type: 'string',
+        description: 'Write-only new password. Required for mode="create"; omit on mode="update" to keep the current password. Never echoed back.'
+      },
+      bot_id: { type: 'string', description: 'Target BotArk bot ID (optional inside a room turn).' },
+      account_id: { type: 'string', description: 'Target BotArk account ID (optional inside a room turn).' }
+    },
+    required: ['mode'],
+    additionalProperties: false
+  }
+}
+
 let broker: CredentialBroker | undefined
 let registered = false
 let testOverrides: Partial<CredentialBrokerOptions> | undefined
 let currentOwner: (() => BrowserWindow | null) | null = null
 
 function broadcast(channel: string, payload?: unknown): void {
-  for (const win of BrowserWindow.getAllWindows?.() ?? []) {
+  for (const win of BrowserWindow?.getAllWindows?.() ?? []) {
     if (win.isDestroyed() || win.webContents.isDestroyed()) continue
     try {
       if (payload === undefined) win.webContents.send(channel)
@@ -99,12 +128,15 @@ export function resetCredentialVaultForTests(overrides?: Partial<CredentialBroke
   broker = undefined
   testOverrides = overrides
   registered = false
-  ipcMain.removeHandler?.(CREDENTIAL_VAULT_CHANNEL)
+  ipcMain?.removeHandler?.(CREDENTIAL_VAULT_CHANNEL)
 }
 
 export function getCredentialWorkspaceTools(): WorkspaceTool[] {
   const active = getCredentialBroker()
-  return active.hasConfiguredEntries() ? CREDENTIAL_WORKSPACE_TOOLS.map((tool) => ({ ...tool })) : []
+  const tools = active.hasConfiguredEntries() ? CREDENTIAL_WORKSPACE_TOOLS.map((tool) => ({ ...tool })) : []
+  // Advertised only while a KeePass database is unlocked with the per-database write opt-in enabled.
+  if (active.canWriteKdbx()) tools.push({ ...CREDENTIAL_STORE_WORKSPACE_TOOL })
+  return tools
 }
 
 function optionalString(raw: unknown): string | undefined {
@@ -122,7 +154,13 @@ export async function runCredentialWorkspaceTool(
   caller: { botId?: string; accountId?: string } | undefined,
   recipient: string
 ): Promise<string | undefined> {
-  if (tool !== CREDENTIAL_LIST_ENTRIES_TOOL && tool !== CREDENTIAL_AUTOFILL_TOOL) return undefined
+  if (
+    tool !== CREDENTIAL_LIST_ENTRIES_TOOL &&
+    tool !== CREDENTIAL_AUTOFILL_TOOL &&
+    tool !== CREDENTIAL_STORE_CREDENTIAL_TOOL
+  ) {
+    return undefined
+  }
   const active = getCredentialBroker()
   const roomId = scopeId && scopeId !== '__global__' ? scopeId : undefined
   if (tool === CREDENTIAL_LIST_ENTRIES_TOOL) {
@@ -142,6 +180,50 @@ export async function runCredentialWorkspaceTool(
         ...(entry.loginUrl ? { loginUrl: entry.loginUrl } : {})
       }))
     })
+  }
+  if (tool === CREDENTIAL_STORE_CREDENTIAL_TOOL) {
+    const botId = caller?.botId ?? optionalString(args['bot_id']) ?? ''
+    const accountId = caller?.accountId ?? optionalString(args['account_id']) ?? ''
+    if (!botId || !accountId) {
+      return JSON.stringify({
+        ok: false,
+        code: 'scope_denied',
+        message: 'KeePass writes require a target BotArk bot and account.'
+      })
+    }
+    const rawMode = args['mode']
+    if (rawMode !== 'create' && rawMode !== 'update') {
+      return JSON.stringify({
+        ok: false,
+        code: 'invalid_request',
+        message: 'KeePass write mode must be "create" or "update".'
+      })
+    }
+    // Write-only secret: read raw (never trimmed) and scrubbed from any error before returning.
+    const rawPassword = typeof args['password'] === 'string' ? args['password'] : undefined
+    try {
+      const result = await active.requestKdbxWrite({
+        mode: rawMode,
+        ...(optionalString(args['entry_id']) ? { entryId: optionalString(args['entry_id'])! } : {}),
+        ...(optionalString(args['group']) ? { groupPath: optionalString(args['group'])! } : {}),
+        ...(typeof args['title'] === 'string' ? { title: args['title'] } : {}),
+        ...(typeof args['username'] === 'string' ? { username: args['username'] } : {}),
+        ...(typeof args['url'] === 'string' ? { url: args['url'] } : {}),
+        ...(rawPassword !== undefined ? { password: rawPassword } : {}),
+        botId,
+        accountId,
+        ...(roomId ? { roomId } : {}),
+        callerLabel: recipient
+      })
+      return JSON.stringify(result)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'KeePass write failed'
+      return JSON.stringify({
+        ok: false,
+        code: 'kdbx_write_failed',
+        message: scrubSecrets(message, rawPassword ? [rawPassword] : [])
+      })
+    }
   }
   const entryId = optionalString(args['entry_id']) ?? ''
   const url = optionalString(args['url']) ?? ''
@@ -176,6 +258,8 @@ function collectSecretsFromRequest(request: CredentialVaultRequest): string[] {
     secrets.push(request.clientSecret)
   } else if (request.op === 'upsertLocalEntry' && request.entry.password) {
     secrets.push(request.entry.password)
+  } else if (request.op === 'requestKdbxWrite' && request.request?.password) {
+    secrets.push(request.request.password)
   }
   return secrets.filter((s) => s.length > 0)
 }
@@ -272,6 +356,14 @@ async function dispatchRequest(request: CredentialVaultRequest, win: BrowserWind
         ...(request.masterPassword !== undefined ? { masterPassword: request.masterPassword } : {})
       })
       return { ...(await state()), operationResult }
+    }
+    case 'setKdbxWritesEnabled': {
+      const operationResult = await active.setKdbxWritesEnabled(request.enabled === true)
+      return { ...(await state()), operationResult }
+    }
+    case 'requestKdbxWrite': {
+      const kdbxWriteResult = await active.requestKdbxWrite(request.request)
+      return { ...(await state()), kdbxWriteResult }
     }
     case 'lock':
       active.lock('manual')

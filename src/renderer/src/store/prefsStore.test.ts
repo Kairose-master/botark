@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createLocaleSync, resolveInitialLocale } from './prefsStore'
+import { createLocaleSync, resolveInitialLocale, usePrefsStore } from './prefsStore'
 
 describe('initial display language', () => {
+  it('defaults usePrefsStore to English under Vitest regardless of host OS locale', () => {
+    expect(navigator.language).toBe('en-US')
+    expect(usePrefsStore.getInitialState().locale).toBe('en')
+  })
+
   it('matches supported system languages in preference order', () => {
     expect(resolveInitialLocale(['en-GB', 'zh-CN'])).toBe('en')
     expect(resolveInitialLocale(['zh-Hant-TW', 'en-US'])).toBe('zh')

@@ -37,11 +37,27 @@ function parseGoals(raw: unknown): GoalItem[] {
   return out
 }
 
-export function GoalsSection({ accountId }: { accountId: string }) {
-  return <AccountGoalsSection key={accountId} accountId={accountId} />
+export function GoalsSection({
+  accountId,
+  revealKey,
+  onOpenChange
+}: {
+  accountId: string
+  revealKey?: number
+  onOpenChange?: (open: boolean) => void
+}) {
+  return <AccountGoalsSection key={accountId} accountId={accountId} revealKey={revealKey} onOpenChange={onOpenChange} />
 }
 
-function AccountGoalsSection({ accountId }: { accountId: string }) {
+function AccountGoalsSection({
+  accountId,
+  revealKey,
+  onOpenChange
+}: {
+  accountId: string
+  revealKey?: number
+  onOpenChange?: (open: boolean) => void
+}) {
   useDesktopLocale()
   const connected = useBotStore((s) => isOnlineAccountStatus(s.accounts[accountId]?.status))
   const [items, setItems] = useState<GoalItem[]>([])
@@ -134,6 +150,8 @@ function AccountGoalsSection({ accountId }: { accountId: string }) {
     <Section
       title={t('Goals')}
       count={items.length || undefined}
+      revealKey={revealKey}
+      onOpenChange={onOpenChange}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2">
@@ -156,10 +174,14 @@ function AccountGoalsSection({ accountId }: { accountId: string }) {
           </Button>
         </div>
         {error && <p className="text-[12px] text-status-error">{desktopNotice(error)}</p>}
-        {unavailable && items.length === 0 ? (
+        {error && items.length === 0 ? null : unavailable && items.length === 0 ? (
           <EmptyLine>{desktopCopy("目标功能暂不可用", "Goals aren’t available here.")}</EmptyLine>
         ) : items.length === 0 ? (
-          <EmptyLine>{desktopCopy("暂无长期目标", "No long-term goals yet")}</EmptyLine>
+          <EmptyLine>
+            {connected
+              ? desktopCopy("暂无长期目标", "No long-term goals yet")
+              : t('Reconnect this account to load {panel}.', { panel: t('Goals') })}
+          </EmptyLine>
         ) : (
           <ul className="divide-y divide-line">
             {items.map((g) => (

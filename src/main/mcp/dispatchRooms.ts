@@ -30,7 +30,7 @@ export const DISPATCH_ROOM_INLINE_FILE_PLACEHOLDER = '[inline file]'
 /** Matches raw workspace `[TOOL]` request rows (mirrors `isToolRequest` in `renderer/src/rooms/toolRequests.ts`). */
 const TOOL_REQUEST_ROW_RE = /^\s*\[TOOL\]/i
 /** Credential-soliciting tools whose rows never leave the desktop (#271, vault autofill). */
-const SENSITIVE_TOOL_ROW_RE = /\b(?:request_secret|vault_autofill|vault_list_entries|vault_get_secret)\b/i
+const SENSITIVE_TOOL_ROW_RE = /\b(?:request_secret|vault_autofill|vault_list_entries|vault_get_secret|vault_store_credential)\b/i
 
 export function isValidDispatchRoomId(raw: unknown): raw is string {
   return typeof raw === 'string' && raw.trim().length > 0 && raw.trim().length <= DISPATCH_ROOM_ID_MAX_CHARS

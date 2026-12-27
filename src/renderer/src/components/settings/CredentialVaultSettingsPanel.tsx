@@ -37,14 +37,29 @@ function auditDecisionLabel(decision: CredentialAuditDecision, tr: TFn): string 
       return tr('Out of scope')
     case 'domain_mismatch':
       return tr('Domain mismatch')
+    case 'conflict':
+      return tr('Conflict')
+    case 'verified':
+      return tr('Verified')
+    case 'rolled_back':
+      return tr('Rolled back')
     case 'failed':
       return tr('Failed')
   }
 }
 
 function auditDecisionClass(decision: CredentialAuditDecision): string {
-  if (decision === 'ok' || decision === 'approved') return 'bg-status-online/12 text-status-online-ink'
-  if (decision === 'timeout' || decision === 'out_of_scope' || decision === 'domain_mismatch' || decision === 'locked') {
+  if (decision === 'ok' || decision === 'approved' || decision === 'verified') {
+    return 'bg-status-online/12 text-status-online-ink'
+  }
+  if (
+    decision === 'timeout' ||
+    decision === 'out_of_scope' ||
+    decision === 'domain_mismatch' ||
+    decision === 'locked' ||
+    decision === 'conflict' ||
+    decision === 'rolled_back'
+  ) {
     return 'bg-status-attention/12 text-status-attention-ink'
   }
   return 'bg-status-error/10 text-status-error'
@@ -66,6 +81,8 @@ function auditActionLabel(action: CredentialAuditEntry['action'], tr: TFn): stri
       return tr('Scope updated')
     case 'provider_configure':
       return tr('Connected')
+    case 'kdbx_write':
+      return tr('KeePass write')
   }
 }
 
@@ -680,9 +697,13 @@ export function CredentialVaultSettingsPanel() {
           <div className="px-4 py-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <p className="text-[13.5px] font-medium text-ink">{tr('KeePass .kdbx (read-only)')}</p>
+                <p className="text-[13.5px] font-medium text-ink">
+                  {state?.kdbx.writesEnabled ? tr('KeePass (.kdbx)') : tr('KeePass .kdbx (read-only)')}
+                </p>
                 <p className="mt-0.5 text-[12px] text-ink-muted">
-                  {tr('Open a local KDBX4 database (AES-KDF or Argon2d/Argon2id; AES-256 or ChaCha20). Unlocked in memory only; your .kdbx file is never modified.')}
+                  {state?.kdbx.writesEnabled
+                    ? tr('Open a local KDBX4 database (AES-KDF or Argon2d/Argon2id; AES-256 or ChaCha20). Approved writes are enabled for this database; every write requires your approval and creates a backup first.')
+                    : tr('Open a local KDBX4 database (AES-KDF or Argon2d/Argon2id; AES-256 or ChaCha20). Unlocked in memory only; your .kdbx file is never modified.')}
                 </p>
               </div>
               {!state?.kdbx.configured && (
@@ -691,6 +712,29 @@ export function CredentialVaultSettingsPanel() {
                 </Button>
               )}
             </div>
+
+            {state?.kdbx.configured && (
+              <div className="mt-3 rounded-xl border border-line bg-canvas/60 px-3 py-2.5">
+                <label className="flex items-start gap-2 text-[12.5px] text-ink">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    data-kdbx-writes-toggle="true"
+                    checked={state.kdbx.writesEnabled === true}
+                    disabled={busy || (!state.kdbx.writesEnabled && !(unlocked && state.activeProvider === 'kdbx'))}
+                    onChange={(e) => void runAction({ op: 'setKdbxWritesEnabled', enabled: e.target.checked })}
+                  />
+                  <span>
+                    <span className="font-medium">{tr('Allow approved writes to this database')}</span>
+                    <span className="mt-0.5 block text-[11.5px] text-ink-muted">
+                      {!unlocked && !state.kdbx.writesEnabled
+                        ? tr('Unlock this KeePass database to change write access.')
+                        : tr('Off by default. When on, bots can request to add or update entries; you approve every write in Decision Inbox. BotArk backs up the file and verifies each write before saving.')}
+                    </span>
+                  </span>
+                </label>
+              </div>
+            )}
 
             {state?.kdbx.configured && !unlocked && (
               <div className="mt-3 flex flex-col gap-2.5">
@@ -995,6 +1039,7 @@ export function CredentialVaultSettingsPanel() {
                 <div className="min-w-0">
                   <span className="font-medium text-ink">{auditActionLabel(entry.action, tr)}</span>
                   {entry.entryName && <span className="ml-1.5 text-ink-secondary">{entry.entryName}</span>}
+                  {entry.kdbxGroupPath && <span className="ml-1.5 text-[11.5px] text-ink-muted">{entry.kdbxGroupPath}</span>}
                   {entry.targetOrigin && <span className="ml-1.5 font-mono text-[11.5px] text-ink-muted">{entry.targetOrigin}</span>}
                   {entry.errorCode && <span className="ml-1.5 text-[11px] text-ink-muted">({entry.errorCode})</span>}
                 </div>

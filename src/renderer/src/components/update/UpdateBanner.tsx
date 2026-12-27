@@ -9,11 +9,15 @@ import { t } from '@/lib/i18n'
 
 type BannerState =
   | { kind: 'hidden' }
-  | { kind: 'available'; version: string; manualInstall?: boolean }
   | { kind: 'downloading'; version?: string; percent: number }
   | { kind: 'ready'; version: string }
   | { kind: 'message'; text: string }
 
+/**
+ * Subtle in-app companion to the dedicated update popup window: the popup announces new
+ * versions, while this pill only surfaces background download progress, restart-to-install,
+ * and transient manual-check results.
+ */
 export function UpdateBanner() {
   useDesktopLocale()
   const [state, setState] = useState<BannerState>({ kind: 'hidden' })
@@ -29,12 +33,9 @@ export function UpdateBanner() {
           setChecking(true)
           break
         case 'available':
+          // Announced by the dedicated update window; never show a competing prompt here.
           setChecking(false)
-          setState({
-            kind: 'available',
-            version: event.version,
-            manualInstall: event.manualInstall
-          })
+          setState((prev) => (prev.kind === 'ready' || prev.kind === 'downloading' ? prev : { kind: 'hidden' }))
           break
         case 'downloading':
           setChecking(false)
@@ -87,41 +88,23 @@ export function UpdateBanner() {
       )}
       role="status"
     >
-      {view.kind === 'available' && view.manualInstall && (
-        <>
-          <Download className="size-4 text-accent-600" aria-hidden />
-          <span className="text-ink">{desktopCopy("新版本 ", "New Version ")}{view.version}{desktopCopy(" 已发布，请手动下载安装", " is available. Download and install it manually.")}</span>
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => void getBridge()?.updates.install()}
-          >{desktopCopy("下载", "Download")}</Button>
-          <button
-            type="button"
-            className="press-icon grid size-7 place-items-center rounded-full text-ink-muted hover:bg-hover hover:text-ink"
-            aria-label={t('Dismiss')}
-            onClick={() => setState({ kind: 'hidden' })}
-          >
-            <X className="size-3.5" />
-          </button>
-        </>
-      )}
-      {view.kind === 'available' && !view.manualInstall && (
-        <>
-          <Download className="size-4 text-accent-600" aria-hidden />
-          <span className="text-ink">Update {view.version} available — downloading…</span>
-        </>
-      )}
       {view.kind === 'downloading' && (
         <>
           <RefreshCw className="size-4 animate-spin text-accent-600" aria-hidden />
-          <span className="text-ink">Downloading update… {Math.round(view.percent)}%</span>
+          <span className="text-ink">{t('Downloading update… {p}%', { p: Math.round(view.percent) })}</span>
         </>
       )}
       {view.kind === 'ready' && (
         <>
           <Download className="size-4 text-accent-600" aria-hidden />
-          <span className="text-ink">Version {view.version} ready — restart to update</span>
+          <span className="text-ink">{t('Version {v} ready — restart to update', { v: view.version })}</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void getBridge()?.updates.openPrompt()}
+          >
+            {t('What’s new')}
+          </Button>
           <Button
             size="sm"
             variant="primary"

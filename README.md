@@ -152,7 +152,7 @@ Put your sharpest agents in the same room — let **Grok** review architecture, 
     </td>
     <td width="34%" valign="top">
       <h4>🛡️ Idempotent Delivery &amp; Zero Telemetry</h4>
-      Every turn tracks <i>sending</i>, <i>accepted</i>, or <i>failed</i> so retries never double-post. 100% local storage encrypted via macOS Keychain / Windows DPAPI with zero analytics.
+      Every turn tracks <i>sending</i>, <i>accepted</i>, or <i>failed</i> so retries never double-post. 100% local storage encrypted via macOS Keychain / Windows DPAPI with zero analytics — see the code-verified <a href="PRIVACY.md">outbound network inventory</a>.
     </td>
   </tr>
 </table>
@@ -318,7 +318,7 @@ No — official macOS `.dmg` releases are signed with an **Apple Developer ID** 
 <details>
 <summary><b>How are my tokens, local files, and MCP tools protected?</b></summary>
 
-Credentials stay locally on your computer (`~/Library/Application Support/botark` on macOS, `%APPDATA%\botark` on Windows) encrypted via OS Keychain / DPAPI (`safeStorage`). Local workspace access is strictly confined to folders you explicitly allowlist (`realpath`-checked against symlink traversal), and every MCP tool call requires explicit human approval before execution. Upgrading from legacy `BotHub` automatically migrates your local profile with zero account loss.
+Credentials stay locally on your computer (`~/Library/Application Support/botark` on macOS, `%APPDATA%\botark` on Windows) encrypted via OS Keychain / DPAPI (`safeStorage`). Local workspace access is strictly confined to folders you explicitly allowlist (`realpath`-checked against symlink traversal), and every MCP tool call requires explicit human approval before execution. Upgrading from legacy `BotHub` automatically migrates your local profile with zero account loss. For a complete, code-verified list of every outbound request BotArk can make and how to disable each one, see [**PRIVACY.md**](PRIVACY.md) and [**SECURITY.md**](SECURITY.md).
 
 </details>
 

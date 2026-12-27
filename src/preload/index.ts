@@ -46,11 +46,26 @@ import {
   type SchedulesRequest,
   type SchedulesStateView
 } from '@shared/schedules'
+import {
+  SIDEBAR_VISIBILITY_CHANGED_CHANNEL,
+  SIDEBAR_VISIBILITY_CHANNEL,
+  type SidebarVisibilityPreferences,
+  type SidebarVisibilityRequest
+} from '@shared/sidebarVisibility'
 import type { GeminiEvent } from '@shared/gemini'
 import type { QwenEvent } from '@shared/qwen'
 import type { DoubaoEvent } from '@shared/doubao'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
 import { TRANSCRIPT_EXPORT_CHANNEL } from '@shared/transcriptExport'
+import {
+  TRAY_CHANNEL,
+  TRAY_DECISION_INBOX_READY_CHANNEL,
+  TRAY_OPEN_DECISION_INBOX_CHANNEL,
+  TRAY_STATE_CHANGED_CHANNEL,
+  TRAY_STATUS_CHANNEL,
+  type TrayStateView,
+  type TrayStatusReport
+} from '@shared/tray'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
 import { WORKSPACE_CHANNEL } from '@shared/workspace'
 import { WORKSPACE_PORTAL_CHANNEL } from '@shared/workspacePortal'
@@ -191,6 +206,7 @@ const bridge: BotHubBridge = {
     check: () => ipcRenderer.invoke(UPDATE_CHANNELS.check),
     install: () => ipcRenderer.invoke(UPDATE_CHANNELS.install),
     version: () => ipcRenderer.invoke(UPDATE_CHANNELS.version),
+    openPrompt: () => ipcRenderer.invoke(UPDATE_CHANNELS.openPrompt),
     onEvent: (listener) => {
       const handler = (_event: unknown, payload: UpdateStatusEvent) => listener(payload)
       ipcRenderer.on(UPDATE_CHANNELS.event, handler)
@@ -528,6 +544,14 @@ const bridge: BotHubBridge = {
       return () => { ipcRenderer.removeListener(PROMPT_TEMPLATES_CHANGED_CHANNEL, handler) }
     }
   },
+  sidebarVisibility: {
+    request: (request: SidebarVisibilityRequest) => ipcRenderer.invoke(SIDEBAR_VISIBILITY_CHANNEL, request),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, prefs: SidebarVisibilityPreferences) => listener(prefs)
+      ipcRenderer.on(SIDEBAR_VISIBILITY_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(SIDEBAR_VISIBILITY_CHANGED_CHANNEL, handler) }
+    }
+  },
   schedules: {
     request: (request: SchedulesRequest) => ipcRenderer.invoke(SCHEDULES_CHANNEL, request),
     onChanged: (listener) => {
@@ -546,6 +570,7 @@ const bridge: BotHubBridge = {
     start: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.start),
     stop: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.stop),
     rotatePairing: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.rotatePairing),
+    setBindMode: (mode) => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.setBindMode, mode),
     setIncludeDirectCredentials: (enabled) =>
       ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.setIncludeDirectCredentials, enabled),
     revokeDevice: (deviceId) => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.revokeDevice, deviceId),
@@ -665,6 +690,23 @@ const bridge: BotHubBridge = {
   },
   transcriptExport: {
     save: (request) => ipcRenderer.invoke(TRANSCRIPT_EXPORT_CHANNEL, request)
+  },
+  tray: {
+    request: (request) => ipcRenderer.invoke(TRAY_CHANNEL, request),
+    reportStatus: (status: TrayStatusReport) => {
+      ipcRenderer.send(TRAY_STATUS_CHANNEL, status)
+    },
+    onStateChanged: (listener) => {
+      const handler = (_event: unknown, state: TrayStateView) => listener(state)
+      ipcRenderer.on(TRAY_STATE_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(TRAY_STATE_CHANGED_CHANNEL, handler) }
+    },
+    onOpenDecisionInbox: (listener) => {
+      const handler = () => listener()
+      ipcRenderer.on(TRAY_OPEN_DECISION_INBOX_CHANNEL, handler)
+      ipcRenderer.send(TRAY_DECISION_INBOX_READY_CHANNEL)
+      return () => { ipcRenderer.removeListener(TRAY_OPEN_DECISION_INBOX_CHANNEL, handler) }
+    }
   }
 }
 

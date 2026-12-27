@@ -15,9 +15,11 @@ import {
   type TurnPromptOptions
 } from './roomMemory'
 import type { ChatMediaPart } from '@/types'
+import type { RoomRelayChainState } from './roomRelayCaps'
 
 export { advanceRoomMemory } from './roomMemory'
 export type { RoomMemory, RoomPromptBudget, RoomPromptBudgetPreset, TurnPromptOptions } from './roomMemory'
+export type { RoomRelayCaps, RoomRelayChainState, RoomRelayPauseReason } from './roomRelayCaps'
 
 export interface RoomMember {
   botId: string
@@ -111,6 +113,14 @@ export interface CollabRoom {
   promptBudget?: RoomPromptBudget
   /** Present on a local room branched from a parent room message; never injected into prompts (mirrored to mobile as `MobileSyncedRoom.branchOrigin`). */
   branchOrigin?: RoomBranchOrigin
+  /** Max consecutive bot→bot relay hops without a human message in `auto` mode (default 6, min 1, max 15). */
+  maxRelayHops?: number
+  /** Max turns a single member may take in one autonomous chain (default 3, min 1, max 10). */
+  maxRevisitsPerMember?: number
+  /** When false, a member cannot immediately hand back to the member that just invoked it (default true). */
+  allowRelayReturn?: boolean
+  /** Local-only autonomous relay chain counters; reset on human briefs, Continue, clear, and branch. */
+  relayChain?: RoomRelayChainState
 }
 
 export function normalizeMentionName(name: string): string {

@@ -52,7 +52,7 @@ export class HermesAdapter implements PlatformAdapter {
   private readonly statuses = new Map<string, ConnectionStatus>()
   private readonly listeners = new Set<AdapterListener>()
   private bridgeUnsub: Unsubscribe | null = null
-  private readonly pendingAcceptances = new Map<string, () => void>()
+  private readonly pendingAcceptances = new Map<string, (sessionId?: string) => void>()
   private readonly approvalFirstSeenAt = new Map<string, number>()
 
   private stampApproval(accountId: string, approval: MuseApproval): MuseApproval {
@@ -87,7 +87,7 @@ export class HermesAdapter implements PlatformAdapter {
     const send = this.activeSends.get(event.accountId)
     if (event.requestId && send?.requestId !== event.requestId) return
     if (event.type === 'accepted') {
-      this.pendingAcceptances.get(event.requestId)?.()
+      this.pendingAcceptances.get(event.requestId)?.(event.sessionId)
       return
     }
     if (event.type === 'activity') {
@@ -297,10 +297,10 @@ export class HermesAdapter implements PlatformAdapter {
     })
 
     let accepted = false
-    const markAccepted = () => {
+    const markAccepted = (acceptedSessionId?: string) => {
       if (accepted) return
       accepted = true
-      message.onAccepted?.()
+      message.onAccepted?.(acceptedSessionId)
     }
     const onAbort = () => {
       void invokeHermesRpc({ accountId, op: 'stopRun', requestId }).catch(() => undefined)

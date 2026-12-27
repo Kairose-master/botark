@@ -577,7 +577,7 @@ describe('CredentialBroker with KeePass KDBX4 provider', () => {
     expect(existsSync(dbPath)).toBe(true)
     const state = await broker.getStateView()
     expect(state.lockState).toBe('unconfigured')
-    expect(state.kdbx).toEqual({ configured: false, hasKeyFile: false })
+    expect(state.kdbx).toEqual({ configured: false, hasKeyFile: false, writesEnabled: false })
     expect(state.kdbxEntryCount).toBe(0)
     expect(readFileSync(join(dir, 'botark-credential-policies.json'), 'utf8')).not.toContain('kdbx:22222222')
   })

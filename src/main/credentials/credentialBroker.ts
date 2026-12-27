@@ -1,11 +1,13 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { app } from 'electron'
 import {
   CREDENTIAL_VAULT_DEFAULT_IDLE_TIMEOUT_MS,
   CREDENTIAL_VAULT_MAX_IDLE_TIMEOUT_MINUTES,
   CREDENTIAL_VAULT_MIN_IDLE_TIMEOUT_MINUTES,
   type CredentialApprovalDecisionView,
+  type CredentialAuditDecision,
   type CredentialAuditEntry,
   type CredentialAutofillRequest,
   type CredentialAutofillResult,
@@ -19,16 +21,33 @@ import {
   type CredentialProviderKind,
   type CredentialScopeUpdateInput,
   type CredentialVaultErrorCode,
-  type CredentialVaultStateView
+  type CredentialVaultStateView,
+  type KdbxWriteField,
+  type KdbxWriteRequest,
+  type KdbxWriteResult
 } from '@shared/credentialVault'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 import { autofillIntoWebContents, type AutofillWebContentsLike } from './autofill'
 import { BitwardenVaultProvider } from './bitwardenProvider'
-import { CredentialApprovalCoordinator } from './credentialApprovals'
+import { CredentialApprovalCoordinator, safeDatabaseFileName } from './credentialApprovals'
 import { CredentialAuditLog } from './credentialAuditLog'
 import { isDomainAllowed, normalizeDomainList, parseCredentialTargetUrl } from './domainPolicy'
 import { CredentialVaultError, toCredentialError } from './errors'
-import { KdbxVaultProvider } from './kdbxProvider'
+import {
+  computeKdbxFileIdentity,
+  isKdbxSymbolicLink,
+  kdbxIdentitiesMatch,
+  KdbxVaultProvider,
+  type KdbxFileIdentity
+} from './kdbxProvider'
+import {
+  assertXml10Field,
+  KdbxWriteRollbackError,
+  MAX_KDBX_WRITE_PASSWORD_BYTES,
+  normalizeKdbxGroupPath,
+  writeKdbx4WithVerification,
+  type KdbxWriteHooks
+} from './kdbxWriter'
 import {
   defaultKeychainAdapter,
   LocalVaultProvider,
@@ -91,6 +110,12 @@ function parseScopeOverlayMap(raw: unknown, idPrefix: string): Record<string, Re
 interface UnlockedSession {
   provider: CredentialProviderKind
   dek?: Buffer
+  /** Main-process-only KeePass composite key (wiped on lock/expiry/quit); never crosses IPC. */
+  kdbxCompositeKey?: Buffer
+  /** On-disk `(realPath, dev, ino, mtimeMs, size, sha256)` captured at unlock / last verified write. */
+  kdbxIdentity?: KdbxFileIdentity
+  /** Real name of the KeePass root group, used for Decision Inbox group paths. */
+  kdbxRootGroupName?: string
   entries: Map<string, DecryptedCredentialEntry>
   unlockedAtMs: number
   expiresAtMs?: number
@@ -108,6 +133,8 @@ export interface CredentialBrokerOptions {
   onStateChanged?: () => void
   onOpenWebSession?: (event: CredentialOpenWebSessionEvent) => void
   fetchImpl?: typeof fetch
+  /** Test-only hooks for simulating KeePass temp-file corruption or post-rename failures. */
+  kdbxWriteHooks?: KdbxWriteHooks
 }
 
 function isRecord(raw: unknown): raw is Record<string, unknown> {
@@ -184,6 +211,9 @@ export class CredentialBroker {
   private disposed = false
   private operationEpoch = 0
   private activePurges = 0
+  private readonly kdbxWriteHooks?: KdbxWriteHooks
+  private kdbxWriteQueue: Promise<void> = Promise.resolve()
+  private readonly consumedWriteNonces = new Set<string>()
 
   constructor(opts: CredentialBrokerOptions = {}) {
     this.userDataDir = opts.userDataDir ?? app.getPath('userData')
@@ -215,6 +245,7 @@ export class CredentialBroker {
     this.resolveTarget = opts.resolveTarget ?? (async () => undefined)
     this.onStateChanged = opts.onStateChanged
     this.onOpenWebSession = opts.onOpenWebSession
+    this.kdbxWriteHooks = opts.kdbxWriteHooks
     this.policies = this.loadPolicies()
   }
 
@@ -282,6 +313,10 @@ export class CredentialBroker {
     if (session.idleTimer) clearTimeout(session.idleTimer)
     session.dek?.fill(0)
     session.dek = undefined
+    session.kdbxCompositeKey?.fill(0)
+    session.kdbxCompositeKey = undefined
+    session.kdbxIdentity = undefined
+    session.kdbxRootGroupName = undefined
     zeroizeEntries(session.entries.values())
     session.entries.clear()
   }
@@ -315,24 +350,53 @@ export class CredentialBroker {
     return this.session
   }
 
-  private activateSession(provider: CredentialProviderKind, entries: DecryptedCredentialEntry[], dek?: Buffer): void {
-    if (this.session) this.clearSessionSecrets(this.session)
+  private applyKdbxScopeOverlays(entries: Iterable<DecryptedCredentialEntry>): Map<string, DecryptedCredentialEntry> {
     const map = new Map<string, DecryptedCredentialEntry>()
     for (const entry of entries) {
-      if (provider === 'bitwarden' || provider === 'kdbx') {
-        const overlays = provider === 'bitwarden' ? this.policies.bitwardenScopes : this.policies.kdbxScopes
-        const overlay = overlays[entry.id]
-        if (overlay) {
-          entry.scope = sanitizeScope(overlay.scope)
-          if (overlay.domains?.length) entry.domains = [...overlay.domains]
-          if (overlay.matchMode) entry.matchMode = overlay.matchMode
-        }
+      const overlay = this.policies.kdbxScopes[entry.id]
+      if (overlay) {
+        entry.scope = sanitizeScope(overlay.scope)
+        if (overlay.domains?.length) entry.domains = [...overlay.domains]
+        if (overlay.matchMode) entry.matchMode = overlay.matchMode
       }
       map.set(entry.id, entry)
+    }
+    return map
+  }
+
+  private activateSession(
+    provider: CredentialProviderKind,
+    entries: DecryptedCredentialEntry[],
+    dek?: Buffer,
+    kdbxContext?: { compositeKey: Buffer; identity: KdbxFileIdentity; rootGroupName: string }
+  ): void {
+    if (this.session) this.clearSessionSecrets(this.session)
+    const map = new Map<string, DecryptedCredentialEntry>()
+    if (provider === 'kdbx') {
+      for (const [id, entry] of this.applyKdbxScopeOverlays(entries)) map.set(id, entry)
+    } else {
+      for (const entry of entries) {
+        if (provider === 'bitwarden') {
+          const overlay = this.policies.bitwardenScopes[entry.id]
+          if (overlay) {
+            entry.scope = sanitizeScope(overlay.scope)
+            if (overlay.domains?.length) entry.domains = [...overlay.domains]
+            if (overlay.matchMode) entry.matchMode = overlay.matchMode
+          }
+        }
+        map.set(entry.id, entry)
+      }
     }
     this.session = {
       provider,
       ...(dek ? { dek } : {}),
+      ...(kdbxContext
+        ? {
+            kdbxCompositeKey: kdbxContext.compositeKey,
+            kdbxIdentity: kdbxContext.identity,
+            kdbxRootGroupName: kdbxContext.rootGroupName
+          }
+        : {}),
       entries: map,
       unlockedAtMs: this.now()
     }
@@ -547,11 +611,18 @@ export class CredentialBroker {
 
   async attachKdbxKeyFile(keyFilePath: string): Promise<CredentialOperationResult> {
     return this.withOperation(async () => {
-      const epoch = this.advanceEpoch()
+      this.requireMutable()
       const existing = this.kdbxProvider.getConfigForMainProcess()
       if (!existing) {
         throw new CredentialVaultError('kdbx_not_configured', 'Choose a KeePass .kdbx database first.')
       }
+      const normalizedKeyFile = typeof keyFilePath === 'string' && keyFilePath.trim() ? keyFilePath.trim() : undefined
+      // Changing the key file invalidates the unlocked composite key and the write opt-in:
+      // lock (wiping secrets + revoking pending approvals) and require a fresh unlock.
+      if (existing.keyFilePath !== normalizedKeyFile && this.session?.provider === 'kdbx') {
+        this.lock('provider_switch')
+      }
+      const epoch = this.advanceEpoch()
       await this.kdbxProvider.configure({ databasePath: existing.databasePath, keyFilePath })
       this.requireEpoch(epoch)
       this.audit.record({ action: 'provider_configure', provider: 'kdbx', decision: 'ok' })
@@ -575,24 +646,79 @@ export class CredentialBroker {
     return this.withOperation(async () => {
       const epoch = this.advanceEpoch()
       let entries: DecryptedCredentialEntry[] | undefined
+      let compositeKey: Buffer | undefined
       let committed = false
       try {
-        entries = await this.kdbxProvider.unlock(
+        const unlocked = await this.kdbxProvider.unlockWithWriteContext(
           input.masterPassword !== undefined ? { masterPassword: input.masterPassword } : {},
           this.now(),
           () => this.requireEpoch(epoch)
         )
+        entries = unlocked.entries
+        compositeKey = unlocked.compositeKey
         this.requireEpoch(epoch)
         if (this.session) this.lock('provider_switch')
         this.policies = { ...this.policies, kdbxEntryCount: entries.length }
         this.savePolicies()
-        this.activateSession('kdbx', entries)
+        this.activateSession('kdbx', entries, undefined, {
+          compositeKey,
+          identity: unlocked.identity,
+          rootGroupName: unlocked.rootGroupName
+        })
         committed = true
         this.audit.record({ action: 'unlock', provider: 'kdbx', decision: 'ok' })
       } finally {
-        if (!committed) zeroizeEntries(entries ?? [])
+        if (!committed) {
+          compositeKey?.fill(0)
+          zeroizeEntries(entries ?? [])
+        }
       }
     })
+  }
+
+  /**
+   * Opt-in (default OFF) per-database toggle for approved KeePass writes.
+   * Enabling requires an unlocked KeePass session whose on-disk file still matches the
+   * unlocked `(mtimeMs, size, sha256)` identity; disabling cancels pending approvals.
+   */
+  async setKdbxWritesEnabled(enabled: boolean): Promise<CredentialOperationResult> {
+    return this.withOperation(async () => {
+      this.requireMutable()
+      const next = enabled === true
+      if (next) {
+        const session = this.requireSession('kdbx')
+        if (!session.kdbxCompositeKey || !session.kdbxIdentity) {
+          throw new CredentialVaultError('vault_locked', 'Unlock the KeePass database again before enabling writes.')
+        }
+        if (session.kdbxIdentity.isSymbolicLink || isKdbxSymbolicLink(session.kdbxIdentity.databasePath)) {
+          throw new CredentialVaultError(
+            'kdbx_conflict',
+            'Refusing to enable writes for a KeePass database path that is a symbolic link. Select the real .kdbx file instead.'
+          )
+        }
+        const current = computeKdbxFileIdentity(session.kdbxIdentity.databasePath)
+        if (!kdbxIdentitiesMatch(current, session.kdbxIdentity)) {
+          throw new CredentialVaultError(
+            'kdbx_conflict',
+            'The KeePass database changed on disk since it was unlocked. Unlock it again and retry.'
+          )
+        }
+      }
+      this.kdbxProvider.setWritesEnabled(next)
+      if (!next) this.approvals.cancelAll()
+      this.audit.record({ action: 'provider_configure', provider: 'kdbx', decision: 'ok' })
+    })
+  }
+
+  /** True only while the KeePass database is unlocked AND the user explicitly enabled writes for it. */
+  canWriteKdbx(): boolean {
+    this.expireIfNeeded()
+    return Boolean(
+      this.session?.provider === 'kdbx' &&
+        this.session.kdbxCompositeKey &&
+        this.session.kdbxIdentity &&
+        this.kdbxProvider.areWritesEnabled()
+    )
   }
 
   async setIdleTimeout(idleTimeoutMinutes: number): Promise<CredentialOperationResult> {
@@ -796,6 +922,7 @@ export class CredentialBroker {
     try {
       this.lock('quit')
       this.approvals.cancelAll()
+      this.consumedWriteNonces.clear()
       await Promise.all([this.localProvider.clearAll(), this.bitwardenProvider.clear(), this.kdbxProvider.clear()])
       this.policies = {
         version: 1,
@@ -958,6 +1085,351 @@ export class CredentialBroker {
             ? 'locked'
             : 'failed'
       return fail(safe.code, safe.message, decision, withOrigin)
+    }
+  }
+
+  private rememberWriteNonce(nonce: string): boolean {
+    if (this.consumedWriteNonces.has(nonce)) return false
+    this.consumedWriteNonces.add(nonce)
+    while (this.consumedWriteNonces.size > 256) {
+      const oldest = this.consumedWriteNonces.values().next().value
+      if (oldest === undefined) break
+      this.consumedWriteNonces.delete(oldest)
+    }
+    return true
+  }
+
+  /**
+   * Authorized KeePass `.kdbx` add/update (#326). Requires the per-database write opt-in,
+   * an unlocked KeePass session, per-write Decision Inbox approval (single-use nonce), and
+   * an unchanged on-disk file identity; writes are serialized, backed up, verified, and
+   * rolled back on failure. The new password never leaves main-process memory and never
+   * appears in Decision Inbox payloads, tool output, mobile snapshots, or the audit log.
+   */
+  async requestKdbxWrite(request: KdbxWriteRequest): Promise<KdbxWriteResult> {
+    const mode = request?.mode === 'create' || request?.mode === 'update' ? request.mode : undefined
+    const auditBase = {
+      action: 'kdbx_write' as const,
+      provider: 'kdbx' as const,
+      ...(typeof request?.botId === 'string' && request.botId ? { botId: request.botId } : {}),
+      ...(typeof request?.accountId === 'string' && request.accountId ? { accountId: request.accountId } : {}),
+      ...(typeof request?.roomId === 'string' && request.roomId ? { roomId: request.roomId } : {}),
+      ...(typeof request?.callerLabel === 'string' && request.callerLabel ? { callerLabel: request.callerLabel } : {}),
+      ...(mode ? { kdbxMode: mode } : {})
+    }
+    const fail = (
+      code: CredentialVaultErrorCode,
+      message: string,
+      decision: CredentialAuditDecision,
+      meta: { entryId?: string; entryName?: string; targetOrigin?: string; kdbxGroupPath?: string } = {}
+    ): KdbxWriteResult => {
+      try {
+        this.audit.record({ ...auditBase, ...meta, decision, errorCode: code })
+      } catch {
+        /* auditing must never crash a write refusal */
+      }
+      return { ok: false, code, message }
+    }
+
+    const botId = typeof request?.botId === 'string' ? request.botId.trim() : ''
+    const accountId = typeof request?.accountId === 'string' ? request.accountId.trim() : ''
+    if (!botId || !accountId) {
+      return fail('scope_denied', 'KeePass writes require a BotArk bot and account.', 'out_of_scope')
+    }
+    if (!mode) {
+      return fail('invalid_request', 'KeePass write mode must be "create" or "update".', 'denied')
+    }
+
+    const epoch = this.operationEpoch
+    let session: UnlockedSession
+    try {
+      this.requireMutable()
+      session = this.requireSession('kdbx')
+      if (!session.kdbxCompositeKey || !session.kdbxIdentity) {
+        throw new CredentialVaultError('vault_locked', 'Unlock the KeePass database again before writing.')
+      }
+    } catch (error) {
+      const safe = toCredentialError(error)
+      return fail(safe.code, safe.message, 'locked')
+    }
+    if (!this.kdbxProvider.areWritesEnabled()) {
+      return fail(
+        'kdbx_write_disabled',
+        'Writes to this KeePass database are disabled. Enable "Allow approved writes to this database" in Password Vault settings first.',
+        'denied'
+      )
+    }
+
+    // Validate inputs before prompting the user.
+    let title: string | undefined
+    let username: string | undefined
+    let url: string | undefined
+    let groupPath: string | undefined
+    let passwordBuf: Buffer | undefined
+    let existing: DecryptedCredentialEntry | undefined
+    try {
+      if (request.title !== undefined) {
+        if (typeof request.title !== 'string' || !request.title.trim() || request.title.trim().length > 160) {
+          throw new CredentialVaultError('invalid_request', 'A KeePass entry title (1-160 characters) is required.')
+        }
+        title = request.title.trim()
+        assertXml10Field(title, 'Title')
+      }
+      if (request.username !== undefined) {
+        if (typeof request.username !== 'string' || request.username.length > 320) {
+          throw new CredentialVaultError('invalid_request', 'KeePass username must be at most 320 characters.')
+        }
+        assertXml10Field(request.username, 'UserName')
+        username = request.username
+      }
+      if (request.url !== undefined) {
+        if (typeof request.url !== 'string') {
+          throw new CredentialVaultError('invalid_url', 'A valid HTTPS login URL is required.')
+        }
+        assertXml10Field(request.url, 'URL')
+        const trimmed = request.url.trim()
+        if (trimmed) {
+          parseCredentialTargetUrl(trimmed)
+          url = trimmed
+        } else {
+          url = ''
+        }
+      }
+      groupPath = normalizeKdbxGroupPath(request.groupPath).join('/')
+      if (request.password !== undefined) {
+        if (typeof request.password !== 'string') {
+          throw new CredentialVaultError('invalid_request', 'KeePass password must be a string.')
+        }
+        const bytes = Buffer.from(request.password, 'utf8')
+        if (bytes.length === 0 || bytes.length > MAX_KDBX_WRITE_PASSWORD_BYTES) {
+          bytes.fill(0)
+          throw new CredentialVaultError('invalid_request', 'KeePass password must be between 1 byte and 16 KiB.')
+        }
+        passwordBuf = bytes
+      }
+      if (mode === 'create') {
+        if (!title) throw new CredentialVaultError('invalid_request', 'A KeePass entry title (1-160 characters) is required.')
+        if (!passwordBuf) throw new CredentialVaultError('invalid_request', 'A password is required when creating a KeePass entry.')
+      } else {
+        const entryId = typeof request.entryId === 'string' ? request.entryId.trim() : ''
+        existing = entryId ? session.entries.get(entryId) : undefined
+        if (!existing || existing.provider !== 'kdbx') {
+          throw new CredentialVaultError('entry_not_found', 'KeePass entry not found in the unlocked database.')
+        }
+        if (title === undefined && username === undefined && url === undefined && !passwordBuf) {
+          throw new CredentialVaultError('invalid_request', 'No KeePass entry fields were provided to update.')
+        }
+      }
+    } catch (error) {
+      passwordBuf?.fill(0)
+      const safe = toCredentialError(error)
+      return fail(safe.code, safe.message, 'denied', existing ? { entryId: existing.id, entryName: existing.name } : {})
+    }
+
+    const auditMeta = {
+      ...(mode === 'update' && existing ? { entryId: existing.id } : {}),
+      entryName: title ?? existing?.name ?? '',
+      ...(groupPath ? { kdbxGroupPath: groupPath } : {})
+    }
+    if (mode === 'update' && existing && !isEntryScopeAllowed(existing.scope, { botId, accountId, ...(request.roomId ? { roomId: request.roomId } : {}) })) {
+      passwordBuf?.fill(0)
+      return fail(
+        'scope_denied',
+        'This bot, account, or room is not authorized to modify the requested KeePass entry.',
+        'out_of_scope',
+        auditMeta
+      )
+    }
+
+    const identity = session.kdbxIdentity!
+    try {
+      if (identity.isSymbolicLink || isKdbxSymbolicLink(identity.databasePath)) {
+        throw new CredentialVaultError(
+          'kdbx_conflict',
+          'Refusing to write to a KeePass database path that is a symbolic link. Select the real .kdbx file instead.'
+        )
+      }
+      const current = computeKdbxFileIdentity(identity.databasePath)
+      if (!kdbxIdentitiesMatch(current, identity)) {
+        throw new CredentialVaultError(
+          'kdbx_conflict',
+          'The KeePass database changed on disk since it was unlocked. Unlock it again and retry.'
+        )
+      }
+    } catch (error) {
+      passwordBuf?.fill(0)
+      const safe = toCredentialError(error)
+      return fail(safe.code, safe.message, safe.code === 'kdbx_conflict' ? 'conflict' : 'failed', auditMeta)
+    }
+
+    const effectiveUrl = url !== undefined ? url || undefined : existing?.loginUrl
+    let targetOrigin = ''
+    if (effectiveUrl) {
+      try {
+        targetOrigin = parseCredentialTargetUrl(effectiveUrl).origin
+      } catch {
+        targetOrigin = ''
+      }
+    }
+    const changedFields: KdbxWriteField[] =
+      mode === 'create'
+        ? ['Title', 'UserName', 'Password', 'URL']
+        : [
+            ...(title !== undefined ? (['Title'] as const) : []),
+            ...(username !== undefined ? (['UserName'] as const) : []),
+            ...(passwordBuf ? (['Password'] as const) : []),
+            ...(url !== undefined ? (['URL'] as const) : [])
+          ]
+    const rootName = session.kdbxRootGroupName || 'Root'
+    const requestedSegments = groupPath ? groupPath.split('/') : []
+    const relativeSegments = requestedSegments[0] === rootName ? requestedSegments.slice(1) : requestedSegments
+    const displayGroup = [rootName, ...relativeSegments].join('/')
+    const withMeta = { ...auditMeta, ...(targetOrigin ? { targetOrigin } : {}) }
+    const nonce = randomUUID()
+
+    try {
+      const resolution = await this.approvals.requestApproval({
+        kind: 'kdbx_write',
+        nonce,
+        callerLabel: request.callerLabel?.trim() || 'BotArk Agent',
+        botId,
+        accountId,
+        ...(request.roomId ? { roomId: request.roomId } : {}),
+        entryId: existing?.id ?? '',
+        entryName: title ?? existing?.name ?? '',
+        username: username ?? existing?.username ?? '',
+        targetOrigin,
+        targetDomain: targetOrigin ? new URL(targetOrigin).hostname : '',
+        submit: false,
+        kdbxWrite: {
+          mode,
+          databaseFileName: safeDatabaseFileName(identity.databasePath),
+          groupPath: displayGroup || 'Root',
+          ...(effectiveUrl ? { url: effectiveUrl } : {}),
+          changedFields,
+          passwordChanged: Boolean(passwordBuf)
+        }
+      })
+      if (resolution === 'timeout') {
+        return fail('approval_timeout', 'KeePass write approval timed out and was automatically denied.', 'timeout', withMeta)
+      }
+      if (resolution !== 'approved') {
+        return fail('approval_denied', 'The user denied or revoked this KeePass write request.', 'denied', withMeta)
+      }
+      if (!this.approvals.consumeApprovedNonce(nonce) || !this.rememberWriteNonce(nonce)) {
+        return fail('approval_denied', 'This KeePass write approval was already used.', 'denied', withMeta)
+      }
+
+      // Re-validate everything AFTER approval resolves (fail closed on mid-approval changes).
+      const revalidate = (): UnlockedSession => {
+        this.requireEpoch(epoch)
+        const live = this.requireSession('kdbx')
+        if (!live.kdbxCompositeKey || !live.kdbxIdentity || live.kdbxIdentity.databasePath !== identity.databasePath) {
+          throw new CredentialVaultError('vault_locked', 'Unlock the KeePass database again before writing.')
+        }
+        if (!this.kdbxProvider.areWritesEnabled()) {
+          throw new CredentialVaultError('kdbx_write_disabled', 'Writes to this KeePass database were disabled before approval completed.')
+        }
+        if (!kdbxIdentitiesMatch(computeKdbxFileIdentity(live.kdbxIdentity.databasePath), live.kdbxIdentity)) {
+          throw new CredentialVaultError(
+            'kdbx_conflict',
+            'The KeePass database changed on disk since it was unlocked. Unlock it again and retry.'
+          )
+        }
+        if (mode === 'update' && existing) {
+          const current = live.entries.get(existing.id)
+          if (!current) throw new CredentialVaultError('entry_not_found', 'KeePass entry was removed before the write could run.')
+          if (!isEntryScopeAllowed(current.scope, { botId, accountId, ...(request.roomId ? { roomId: request.roomId } : {}) })) {
+            throw new CredentialVaultError('scope_denied', 'Entry scope changed before the KeePass write could run.')
+          }
+        }
+        return live
+      }
+
+      let liveSession: UnlockedSession
+      try {
+        liveSession = revalidate()
+      } catch (error) {
+        const safe = toCredentialError(error)
+        const decision: CredentialAuditDecision =
+          safe.code === 'kdbx_conflict'
+            ? 'conflict'
+            : safe.code === 'scope_denied'
+              ? 'out_of_scope'
+              : safe.code === 'vault_locked' || safe.code === 'operation_superseded'
+                ? 'locked'
+                : 'denied'
+        return fail(safe.code, safe.message, decision, withMeta)
+      }
+
+      // Serialize writes so two approved requests cannot race the on-disk identity check.
+      const previous = this.kdbxWriteQueue
+      let release!: () => void
+      this.kdbxWriteQueue = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      await previous
+      try {
+        liveSession = revalidate()
+        const outcome = await writeKdbx4WithVerification({
+          databasePath: liveSession.kdbxIdentity!.databasePath,
+          expectedIdentity: liveSession.kdbxIdentity!,
+          compositeKey: liveSession.kdbxCompositeKey!,
+          mutation: {
+            mode,
+            ...(mode === 'update' && existing ? { entryId: existing.id } : {}),
+            ...(groupPath ? { groupPath } : {}),
+            ...(title !== undefined ? { title } : {}),
+            ...(username !== undefined ? { username } : {}),
+            ...(url !== undefined ? { url } : {}),
+            ...(passwordBuf ? { password: passwordBuf } : {}),
+            nowMs: this.now()
+          },
+          guard: () => this.requireEpoch(epoch),
+          ...(this.kdbxWriteHooks ? { hooks: this.kdbxWriteHooks } : {})
+        })
+        this.requireEpoch(epoch)
+        const previousEntries = liveSession.entries
+        liveSession.entries = this.applyKdbxScopeOverlays(outcome.entries)
+        liveSession.kdbxIdentity = outcome.identity
+        zeroizeEntries(previousEntries.values())
+        this.policies = { ...this.policies, kdbxEntryCount: liveSession.entries.size }
+        this.savePolicies()
+        this.touchIdleTimer()
+        const writtenEntry = liveSession.entries.get(outcome.entryId)
+        this.audit.record({
+          ...auditBase,
+          entryId: outcome.entryId,
+          entryName: writtenEntry?.name ?? auditMeta.entryName,
+          ...(targetOrigin ? { targetOrigin } : {}),
+          kdbxGroupPath: outcome.plan.groupPath,
+          decision: 'verified'
+        })
+        this.onStateChanged?.()
+        return {
+          ok: true,
+          mode,
+          entryId: outcome.entryId,
+          backupFileName: basename(outcome.backupPath)
+        }
+      } catch (error) {
+        const safe = toCredentialError(error)
+        const decision: CredentialAuditDecision =
+          error instanceof KdbxWriteRollbackError
+            ? error.rolledBack
+              ? 'rolled_back'
+              : 'failed'
+            : safe.code === 'kdbx_conflict'
+              ? 'conflict'
+              : safe.code === 'vault_locked' || safe.code === 'operation_superseded'
+                ? 'locked'
+                : 'failed'
+        return fail(safe.code, safe.message, decision, withMeta)
+      } finally {
+        release()
+      }
+    } finally {
+      passwordBuf?.fill(0)
     }
   }
 

@@ -528,6 +528,7 @@ export const UPDATE_CHANNELS = {
   check: 'bothub:update:check',
   install: 'bothub:update:install',
   version: 'bothub:update:version',
+  openPrompt: 'bothub:update:open-prompt',
   event: 'bothub:update:event'
 } as const
 

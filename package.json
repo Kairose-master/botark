@@ -1,6 +1,6 @@
 {
   "name": "botark",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "private": false,
   "description": "BotArk — all your personal AI agents in one native desktop workspace",
   "main": "./out/main/index.js",

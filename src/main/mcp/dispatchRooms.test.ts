@@ -94,6 +94,7 @@ describe('dispatchRooms exclusion rules', () => {
     expect(isExcludedRoomMessage(msg('4', '[TOOL]{"name":"request_secret","args":{"label":"API key"}}'))).toBe(true)
     expect(isExcludedRoomMessage(msg('5', 'please run request_secret for the token'))).toBe(true)
     expect(isExcludedRoomMessage(msg('6', 'calling vault_autofill now'))).toBe(true)
+    expect(isExcludedRoomMessage(msg('6b', 'calling vault_store_credential now'))).toBe(true)
     expect(isExcludedRoomMessage(msg('7', 'Bot did not reply', { notice: true, author: 'BotArk', authorBotId: undefined }))).toBe(true)
     expect(isExcludedRoomMessage(msg('8', 'internal only', { localOnly: true }))).toBe(true)
   })

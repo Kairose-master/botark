@@ -5,7 +5,8 @@ import type {
   CredentialAuditAction,
   CredentialAuditDecision,
   CredentialAuditEntry,
-  CredentialProviderKind
+  CredentialProviderKind,
+  KdbxWriteMode
 } from '@shared/credentialVault'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 import { redactDispatchSummary } from '../mcp/dispatchAuditLog'
@@ -22,7 +23,8 @@ const VALID_ACTIONS = new Set<CredentialAuditAction>([
   'entry_upsert',
   'entry_delete',
   'scope_update',
-  'provider_configure'
+  'provider_configure',
+  'kdbx_write'
 ])
 const VALID_DECISIONS = new Set<CredentialAuditDecision>([
   'ok',
@@ -32,8 +34,12 @@ const VALID_DECISIONS = new Set<CredentialAuditDecision>([
   'locked',
   'out_of_scope',
   'domain_mismatch',
+  'conflict',
+  'verified',
+  'rolled_back',
   'failed'
 ])
+const VALID_KDBX_MODES = new Set<KdbxWriteMode>(['create', 'update'])
 const VALID_PROVIDERS = new Set<CredentialProviderKind>(['local', 'bitwarden', 'kdbx'])
 
 function isRecord(raw: unknown): raw is Record<string, unknown> {
@@ -73,6 +79,10 @@ function sanitizeStored(raw: unknown): CredentialAuditEntry | undefined {
     ? (raw['provider'] as CredentialProviderKind)
     : undefined
   const targetOrigin = sanitizeAuditOrigin(raw['targetOrigin'])
+  const kdbxMode = VALID_KDBX_MODES.has(raw['kdbxMode'] as KdbxWriteMode)
+    ? (raw['kdbxMode'] as KdbxWriteMode)
+    : undefined
+  const kdbxGroupPath = cleanText(raw['kdbxGroupPath'], 160)
   return {
     id: raw['id'].slice(0, 80),
     timestampMs: raw['timestampMs'],
@@ -85,6 +95,8 @@ function sanitizeStored(raw: unknown): CredentialAuditEntry | undefined {
     ...(cleanText(raw['roomId'], 120) ? { roomId: cleanText(raw['roomId'], 120)! } : {}),
     ...(cleanText(raw['callerLabel'], 120) ? { callerLabel: cleanText(raw['callerLabel'], 120)! } : {}),
     ...(targetOrigin ? { targetOrigin } : {}),
+    ...(kdbxMode ? { kdbxMode } : {}),
+    ...(kdbxGroupPath ? { kdbxGroupPath } : {}),
     decision,
     ...(cleanText(raw['errorCode'], 80) ? { errorCode: cleanText(raw['errorCode'], 80)! } : {})
   }
@@ -126,6 +138,8 @@ export class CredentialAuditLog {
 
   record(input: CredentialAuditInput): CredentialAuditEntry {
     const targetOrigin = sanitizeAuditOrigin(input.targetOrigin)
+    const kdbxMode = input.kdbxMode && VALID_KDBX_MODES.has(input.kdbxMode) ? input.kdbxMode : undefined
+    const kdbxGroupPath = cleanText(input.kdbxGroupPath, 160)
     const entry: CredentialAuditEntry = {
       id: randomUUID(),
       timestampMs: this.now(),
@@ -138,6 +152,8 @@ export class CredentialAuditLog {
       ...(cleanText(input.roomId, 120) ? { roomId: cleanText(input.roomId, 120)! } : {}),
       ...(cleanText(input.callerLabel, 120) ? { callerLabel: cleanText(input.callerLabel, 120)! } : {}),
       ...(targetOrigin ? { targetOrigin } : {}),
+      ...(kdbxMode ? { kdbxMode } : {}),
+      ...(kdbxGroupPath ? { kdbxGroupPath } : {}),
       decision: input.decision,
       ...(cleanText(input.errorCode, 80) ? { errorCode: cleanText(input.errorCode, 80)! } : {})
     }

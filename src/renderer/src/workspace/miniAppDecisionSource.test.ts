@@ -68,6 +68,7 @@ describe('miniAppDecisionSource', () => {
 
   it('renders the Decision Inbox mini app card with schemas, compute-only badge, and code toggle across all 6 locales', () => {
     const locales: Locale[] = ['zh', 'en', 'ja', 'es', 'ko', 'ca']
+    usePrefsStore.setState({ locale: 'en' })
     const englishTitle = mapMiniAppApprovalToDecision(sampleCard(), NOW).title
     for (const locale of locales) {
       usePrefsStore.setState({ locale })

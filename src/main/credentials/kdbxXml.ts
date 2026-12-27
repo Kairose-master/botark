@@ -9,6 +9,36 @@ const MAX_XML_DEPTH = 64
 const MAX_XML_NODES = 200_000
 const NAME_CHAR = /[A-Za-z0-9_.:-]/
 
+/**
+ * XML 1.0 (Fifth Edition) `Char` production:
+ * `#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
+ * Excludes C0 controls other than TAB/LF/CR, `#xFFFE`/`#xFFFF`, and lone surrogates,
+ * all of which strict parsers (Qt QXmlStreamReader, .NET XmlReader, libxml2) reject.
+ */
+export function isXml10CodePoint(code: number): boolean {
+  return (
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    (code >= 0x20 && code <= 0xd7ff) ||
+    (code >= 0xe000 && code <= 0xfffd) ||
+    (code >= 0x10000 && code <= 0x10ffff)
+  )
+}
+
+/** Returns the first XML 1.0 illegal code point in `text` (iterating by code point), or undefined. */
+export function findIllegalXml10CodePoint(text: string): number | undefined {
+  for (const ch of text) {
+    const code = ch.codePointAt(0)!
+    if (!isXml10CodePoint(code)) return code
+  }
+  return undefined
+}
+
+export function isXml10String(text: string): boolean {
+  return findIllegalXml10CodePoint(text) === undefined
+}
+
 function decodeEntities(raw: string): string {
   if (!raw.includes('&')) return raw
   return raw.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);|&[^;\s<>&]{0,32};?/g, (match, entity: string | undefined) => {
@@ -21,7 +51,7 @@ function decodeEntities(raw: string): string {
     const code = entity.startsWith('#x') || entity.startsWith('#X')
       ? Number.parseInt(entity.slice(2), 16)
       : Number.parseInt(entity.slice(1), 10)
-    if (!Number.isInteger(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+    if (!Number.isInteger(code) || !isXml10CodePoint(code)) {
       throw new Error('Invalid XML character reference.')
     }
     return String.fromCodePoint(code)
@@ -44,6 +74,11 @@ export function parseKdbxXml(
 
   function fail(message: string): never {
     throw new Error(`Malformed KeePass XML: ${message}`)
+  }
+
+  const illegal = findIllegalXml10CodePoint(input)
+  if (illegal !== undefined) {
+    fail(`illegal XML 1.0 character U+${illegal.toString(16).toUpperCase().padStart(4, '0')}`)
   }
 
   const stack: Array<{ element: KdbxXmlElement; textParts: string[] }> = []
@@ -163,4 +198,84 @@ export function parseKdbxXml(
 
 export function firstChild(parent: KdbxXmlElement, name: string): KdbxXmlElement | undefined {
   return parent.children.find((child) => child.name === name)
+}
+
+function escapeXmlText(text: string): string {
+  const illegal = findIllegalXml10CodePoint(text)
+  if (illegal !== undefined) {
+    throw new Error(`Illegal XML 1.0 character U+${illegal.toString(16).toUpperCase().padStart(4, '0')} in text`)
+  }
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\r/g, '&#xD;')
+}
+
+function escapeXmlAttribute(text: string): string {
+  const illegal = findIllegalXml10CodePoint(text)
+  if (illegal !== undefined) {
+    throw new Error(`Illegal XML 1.0 character U+${illegal.toString(16).toUpperCase().padStart(4, '0')} in attribute`)
+  }
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/\r/g, '&#xD;')
+    .replace(/\n/g, '&#xA;')
+    .replace(/\t/g, '&#x9;')
+}
+
+/**
+ * Serializes a parsed KeePass XML tree back to markup, preserving element order, every
+ * attribute, and leaf text verbatim (including `\r`, `\n`, `\t` via character references so
+ * XML normalization cannot alter values). Container whitespace is dropped; leaf text is kept
+ * even when blank. `resolveText` overrides text for specific elements (used to re-encrypt
+ * `<Value Protected="True">` in exact document order).
+ */
+export function serializeKdbxXml(
+  root: KdbxXmlElement,
+  resolveText?: (element: KdbxXmlElement) => string | undefined
+): string {
+  const parts: string[] = []
+  const visit = (el: KdbxXmlElement): void => {
+    parts.push('<', el.name)
+    for (const [attrName, attrValue] of Object.entries(el.attributes)) {
+      parts.push(' ', attrName, '="', escapeXmlAttribute(attrValue), '"')
+    }
+    parts.push('>')
+    const override = resolveText?.(el)
+    if (override !== undefined) {
+      parts.push(escapeXmlText(override))
+    } else if (el.children.length === 0) {
+      parts.push(escapeXmlText(el.text))
+    } else if (el.text.trim()) {
+      parts.push(escapeXmlText(el.text))
+    }
+    for (const child of el.children) visit(child)
+    parts.push('</', el.name, '>')
+  }
+  visit(root)
+  return parts.join('')
+}
+
+/** Deep-clones an element, optionally skipping a direct child tag (e.g. `<History>` when snapshotting). */
+export function cloneKdbxXmlElement(
+  source: KdbxXmlElement,
+  skipChildName?: string,
+  onClone?: (original: KdbxXmlElement, copy: KdbxXmlElement) => void
+): KdbxXmlElement {
+  const copy: KdbxXmlElement = {
+    name: source.name,
+    attributes: { ...source.attributes },
+    children: [],
+    text: source.text
+  }
+  onClone?.(source, copy)
+  for (const child of source.children) {
+    if (skipChildName && child.name === skipChildName) continue
+    copy.children.push(cloneKdbxXmlElement(child, undefined, onClone))
+  }
+  return copy
 }

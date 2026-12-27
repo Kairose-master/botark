@@ -84,6 +84,7 @@ import { BranchSourceBadge, RoomBranchBanner, SendConclusionDialog } from './Roo
 import { canBranchRoom } from './roomBranch'
 import { RoomGoalStrip } from './RoomGoalStrip'
 import { exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
+import { resolveRoomRelayCaps, type RoomRelayPauseReason } from './roomRelayCaps'
 import {
   addRoom,
   branchRoom,
@@ -808,6 +809,35 @@ export function RoomRoundLimitBanner({ roomId, rounds }: { roomId: string; round
   )
 }
 
+export function RoomRelayPauseBanner({
+  roomId,
+  reason,
+  maxRelayHops
+}: {
+  roomId: string
+  reason: RoomRelayPauseReason
+  maxRelayHops: number
+}) {
+  const t = useT()
+  const label =
+    reason === 'max-relay-hops'
+      ? t('Continue for {count} more relays', { count: maxRelayHops })
+      : reason === 'max-revisits'
+        ? t('Continue with a fresh chain')
+        : t('Allow hand-back and continue')
+  return (
+    <button
+      type="button"
+      data-testid="room-continue-relay"
+      onClick={() => void continueRoom(roomId)}
+      title={t('Resume from where the room paused without changing the brief')}
+      className="press rounded-full border border-accent-600/30 bg-accent-50 px-2.5 py-0.5 text-[11.5px] font-medium text-accent-600 hover:bg-accent-100"
+    >
+      {label}
+    </button>
+  )
+}
+
 export function RoomView({ id }: { id: string }) {
   useDesktopLocale()
   const t = useT()
@@ -1046,6 +1076,9 @@ export function RoomView({ id }: { id: string }) {
     : room.finalId
       ? desktopCopy("已定稿", "Finalized")
       : desktopCopy("{0} 位成员", "{0} Members", [room.members.length])
+  const relayCaps = resolveRoomRelayCaps(room)
+  const relayHops = room.relayChain?.hops ?? 0
+  const showIdleRelayHops = !speaker && room.mode === 'auto' && relayHops > 0
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
@@ -1055,18 +1088,35 @@ export function RoomView({ id }: { id: string }) {
           {speaker && !speakerReplyVisible ? (
             <span
               role="status"
+              data-testid="room-relay-status"
               className="hidden min-w-0 truncate text-[12px] shimmer-text sm:inline"
             >
-              {progress ? `${progress.turn}/${progress.limit} · ` : ''}@{speaker}{desktopCopy(" 思考中…", " Thinking…")}</span>
-          ) : slackLabel ? (
-            <span
-              title={desktopCopy("已映射 Slack {0}", "Linked Slack: {0}", [(slackLabel)])}
-              className="hidden max-w-36 items-center gap-1 truncate rounded-full bg-hover px-2.5 py-1 text-[11.5px] text-ink-secondary lg:inline-flex"
-            >
-              <ArkSlackWeaveSvg className="size-3 text-accent-600" />
-              <span className="truncate">{slackLabel}</span>
-            </span>
-          ) : null}
+              {progress ? `${progress.turn}/${progress.limit} · ` : ''}
+              {room.mode === 'auto' && progress?.relayHop !== undefined && progress.relayHopLimit !== undefined
+                ? `${t('Relay {hops}/{max}', { hops: progress.relayHop, max: progress.relayHopLimit })} · `
+                : ''}
+              @{speaker}{desktopCopy(" 思考中…", " Thinking…")}</span>
+          ) : (
+            <>
+              {showIdleRelayHops && (
+                <span
+                  data-testid="room-relay-hops"
+                  className="hidden shrink-0 items-center rounded-full bg-hover px-2.5 py-1 text-[11.5px] text-ink-secondary tabular-nums sm:inline-flex"
+                >
+                  {t('Relay {hops}/{max}', { hops: relayHops, max: relayCaps.maxRelayHops })}
+                </span>
+              )}
+              {slackLabel ? (
+                <span
+                  title={desktopCopy("已映射 Slack {0}", "Linked Slack: {0}", [(slackLabel)])}
+                  className="hidden max-w-36 items-center gap-1 truncate rounded-full bg-hover px-2.5 py-1 text-[11.5px] text-ink-secondary lg:inline-flex"
+                >
+                  <ArkSlackWeaveSvg className="size-3 text-accent-600" />
+                  <span className="truncate">{slackLabel}</span>
+                </span>
+              ) : null}
+            </>
+          )}
         </div>
 
         {/* Center Grok Floating Capsule */}
@@ -1173,7 +1223,15 @@ export function RoomView({ id }: { id: string }) {
             {desktopNotice(error)}
           </p>
           {!speaker && roundLimitPause ? (
-            <RoomRoundLimitBanner roomId={id} rounds={room.limit} />
+            roundLimitPause.reason && roundLimitPause.reason !== 'round-limit' ? (
+              <RoomRelayPauseBanner
+                roomId={id}
+                reason={roundLimitPause.reason}
+                maxRelayHops={relayCaps.maxRelayHops}
+              />
+            ) : (
+              <RoomRoundLimitBanner roomId={id} rounds={room.limit} />
+            )
           ) : !speaker && room.brief.trim() ? (
             <button
               type="button"

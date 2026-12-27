@@ -13,6 +13,7 @@ import { botMatches } from '@/lib/selectors'
 import { buildSearchSnippet, searchRoomMessages } from '@/lib/conversationSearch'
 import { focusRoomMessage } from '@/rooms/roomFocus'
 import { shortcutLabel } from '@/lib/shortcuts'
+import { buildSidebarEntryCommands, openSidebarEntry, sidebarEntryContext } from '@/lib/sidebarEntryNavigation'
 import { RoomAvatarCluster } from '@/rooms/RoomAvatarCluster'
 import { NEW_ROOM_ID } from '@/rooms/roomExport'
 import { useRooms } from '@/rooms/roomStore'
@@ -23,6 +24,7 @@ import { selectWorkspaceNavigationItem } from '@/lib/workspaceNavigationState'
 import { roomDisplayTitle } from '@/rooms/roomTitle'
 import { usePromptStore } from '@/store/promptStore'
 import { useBotStore } from '@/store/botStore'
+import { useSidebarVisibilityStore } from '@/store/sidebarVisibilityStore'
 import { plural, useT } from '@/lib/i18n'
 
 interface Row {
@@ -94,6 +96,8 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
   const messages = useBotStore((s) => s.messages)
   const infoOpen = useBotStore((s) => s.infoPanelOpen)
   const webOpen = useBotStore((s) => s.webSessionOpen)
+  const sidebarPrefs = useSidebarVisibilityStore((s) => s.prefs)
+  const sidebarHydrated = useSidebarVisibilityStore((s) => s.hydrated)
   const selectBot = useBotStore((s) => s.selectBot)
   const setAddBotOpen = useBotStore((s) => s.setAddBotOpen)
   const setOnboardingOpen = useBotStore((s) => s.setOnboardingOpen)
@@ -315,6 +319,29 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
         ),
         run: toggleInfoPanel
       },
+      // Advanced details entries: hidden (or unsupported) entries are omitted from the palette too.
+      // Wait for the persisted preferences so customized entries don't pop in late.
+      ...(sidebarHydrated
+        ? buildSidebarEntryCommands(
+            sidebarPrefs,
+            sidebarEntryContext(
+              bots.find((candidate) => candidate.id === selectedBotId),
+              accounts
+            ),
+            t
+          ).map((command) => ({
+            key: command.key,
+            title: command.title,
+            lead: (
+              <CommandIcon>
+                <PanelRight />
+              </CommandIcon>
+            ),
+            run: () => {
+              openSidebarEntry(command.entry)
+            }
+          }))
+        : []),
       {
         key: 'cmd:onboarding',
         title: t('Open product & security guide'),
@@ -360,7 +387,7 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
     ].filter((row) => !wanted || row.title.toLowerCase().includes(wanted))
     if (commands.length) out.push([t('Commands'), commands])
     return out
-  }, [t, bots, rooms, peerRooms, peerPinned, selectedBotId, groups, accounts, messages, wanted, infoOpen, webOpen, selectBot, setAddBotOpen, setOnboardingOpen, toggleInfoPanel, toggleWebSession])
+  }, [t, bots, rooms, peerRooms, peerPinned, selectedBotId, groups, accounts, messages, wanted, infoOpen, webOpen, sidebarPrefs, sidebarHydrated, selectBot, setAddBotOpen, setOnboardingOpen, toggleInfoPanel, toggleWebSession])
 
   const rows = sections.flatMap(([, items]) => items)
   const lastIndex = Math.max(rows.length - 1, 0)

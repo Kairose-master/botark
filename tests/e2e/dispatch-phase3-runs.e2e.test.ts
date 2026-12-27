@@ -347,8 +347,7 @@ describe('E2E: Dispatch MCP Phase 3 rooms, live runs & stop_run (#219)', () => {
     expect(auditJson).not.toContain('Final brief ready')
     expect(auditJson).not.toContain('sk-live-1234567890abcd')
     const auditPath = join(electronHarness.userDataDir, 'botark-dispatch-audit.json')
-    const mode = (await stat(auditPath)).mode & 0o777
-    expect(mode).toBe(0o600)
+    if (process.platform !== 'win32') expect((await stat(auditPath)).mode & 0o777).toBe(0o600)
     expect(await readFile(auditPath, 'utf8')).not.toContain('Final brief ready')
 
     // 9. Revoking the narrow token immediately blocks new calls.

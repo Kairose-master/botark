@@ -249,20 +249,20 @@ describe('CredentialBroker async unlock / state-change races', () => {
     const broker = makeBroker()
     expect((await broker.selectKdbxDatabase(dbPath)).ok).toBe(true)
 
-    const originalUnlock = KdbxVaultProvider.prototype.unlock
+    const originalUnlock = KdbxVaultProvider.prototype.unlockWithWriteContext
     const decrypted = createDeferred()
     const holdReturn = createDeferred()
     const observer = observeSecretZeroization([kdbxSecret, totpSecret])
     try {
-      vi.spyOn(KdbxVaultProvider.prototype, 'unlock').mockImplementation(async function (
+      vi.spyOn(KdbxVaultProvider.prototype, 'unlockWithWriteContext').mockImplementation(async function (
         this: KdbxVaultProvider,
         input: { masterPassword?: string },
         nowMs?: number
       ) {
-        const entries = await originalUnlock.call(this, input, nowMs)
+        const unlocked = await originalUnlock.call(this, input, nowMs)
         decrypted.resolve()
         await holdReturn.promise
-        return entries
+        return unlocked
       })
 
       const pending = broker.unlockKdbx({ masterPassword: 'kdbx-master' })
@@ -666,7 +666,7 @@ describe('CredentialBroker async unlock / state-change races', () => {
     const state = await broker.getStateView()
     expect(state.lockState).toBe('unconfigured')
     expect(state.entries).toEqual([])
-    expect(state.kdbx).toEqual({ configured: false, hasKeyFile: false })
+    expect(state.kdbx).toEqual({ configured: false, hasKeyFile: false, writesEnabled: false })
     expect(state.kdbxEntryCount).toBe(0)
     expect(existsSync(join(dir, 'botark-credential-kdbx.json'))).toBe(false)
     expect(existsSync(dbPath)).toBe(true)

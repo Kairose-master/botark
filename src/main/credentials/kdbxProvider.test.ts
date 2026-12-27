@@ -90,11 +90,17 @@ describe('KdbxVaultProvider (KDBX4 read-only)', () => {
     const configPath = join(dir, 'kdbx-config.json')
     const { dbPath, keyFilePath } = writeFixture('Personal.kdbx', { keyFileSecret: KEY_SECRET, keyFileFormat: 'xml2' })
     const provider = new KdbxVaultProvider({ filePath: configPath })
-    expect(provider.getConnectionView()).toEqual({ configured: false, hasKeyFile: false })
+    expect(provider.getConnectionView()).toEqual({ configured: false, hasKeyFile: false, writesEnabled: false })
 
     await provider.configure({ databasePath: dbPath, keyFilePath })
     const view = provider.getConnectionView()
-    expect(view).toEqual({ configured: true, fileName: 'Personal.kdbx', hasKeyFile: true, keyFileName: 'Personal.kdbx.key' })
+    expect(view).toEqual({
+      configured: true,
+      fileName: 'Personal.kdbx',
+      hasKeyFile: true,
+      keyFileName: 'Personal.kdbx.key',
+      writesEnabled: false
+    })
     expect(JSON.stringify(view)).not.toContain(dir)
 
     const disk = readFileSync(configPath, 'utf8')

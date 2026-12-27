@@ -25,7 +25,7 @@ import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useT, type TFn } from '@/lib/i18n'
 import { useBotStore } from '@/store/botStore'
 
-type CopyTarget = 'url' | 'token' | 'issued-token' | 'instruction'
+type CopyTarget = 'url' | 'tailscale-url' | 'token' | 'issued-token' | 'instruction'
 
 const HARD_DENIED_CATEGORIES: ReadonlySet<DispatchOperationCategory> = new Set(['credentials', 'payment'])
 
@@ -136,6 +136,7 @@ export function DispatchMcpSettingsPanel() {
   const [error, setError] = useState<string>()
   const [publicUrlDraft, setPublicUrlDraft] = useState('')
   const [tunnelTokenDraft, setTunnelTokenDraft] = useState('')
+  const [tailscalePortDraft, setTailscalePortDraft] = useState('443')
   const [teamDomainDraft, setTeamDomainDraft] = useState('')
   const [audienceDraft, setAudienceDraft] = useState('')
   const [accessDraftOpen, setAccessDraftOpen] = useState(false)
@@ -166,12 +167,14 @@ export function DispatchMcpSettingsPanel() {
       if (!token && prev?.token) setShowToken(false)
       const auditLog = next.auditLog ?? prev?.auditLog
       const miniApps = next.miniApps ?? prev?.miniApps
+      const tailscaleStatus = next.tailscaleStatus ?? prev?.tailscaleStatus
       return {
         ...next,
         token,
         tokenId,
         ...(auditLog !== undefined ? { auditLog } : {}),
-        ...(miniApps !== undefined ? { miniApps } : {})
+        ...(miniApps !== undefined ? { miniApps } : {}),
+        ...(tailscaleStatus !== undefined ? { tailscaleStatus } : {})
       }
     })
     if (next.issuedToken) setIssuedToken(next.issuedToken)
@@ -238,6 +241,7 @@ export function DispatchMcpSettingsPanel() {
     if (!state || tunnelConfigHydrated.current) return
     tunnelConfigHydrated.current = true
     setPublicUrlDraft(state.config.namedTunnel?.publicUrl ?? '')
+    setTailscalePortDraft(String(state.config.tailscale?.httpsPort ?? 443))
     setTeamDomainDraft(state.config.cloudflareAccess?.teamDomain ?? '')
     setAudienceDraft(state.config.cloudflareAccess?.audience ?? '')
   }, [state])
@@ -403,6 +407,44 @@ export function DispatchMcpSettingsPanel() {
     }
   }
 
+  const saveTailscaleConfig = async (overrides: { serveHttps?: boolean; httpsPort?: number } = {}) => {
+    const bridge = getBridge()?.dispatchMcp
+    if (!bridge || busy) return
+    const currentServe = state?.config.tailscale?.serveHttps ?? false
+    const serveHttps = overrides.serveHttps ?? currentServe
+    let httpsPort = state?.config.tailscale?.httpsPort ?? 443
+    if (overrides.httpsPort !== undefined) {
+      httpsPort = overrides.httpsPort
+    } else if (serveHttps) {
+      const trimmed = tailscalePortDraft.trim()
+      if (!/^\d{1,5}$/.test(trimmed) || Number(trimmed) < 1 || Number(trimmed) > 65_535) {
+        setError(tr('Tailscale HTTPS port must be an integer between 1 and 65535.'))
+        return
+      }
+      httpsPort = Number(trimmed)
+    }
+    setBusy(true)
+    setError(undefined)
+    try {
+      const next = await bridge.request({
+        op: 'setTailscaleConfig',
+        serveHttps,
+        httpsPort
+      })
+      if (!mounted.current) return
+      applyState(next)
+      if (next.runtime.error) {
+        setError(next.runtime.error)
+      } else if (next.config.tailscale) {
+        setTailscalePortDraft(String(next.config.tailscale.httpsPort))
+      }
+    } catch (err) {
+      if (mounted.current) setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
+  }
+
   const accessEnabled = Boolean(state?.config.cloudflareAccess?.enabled)
   const accessFormOpen = accessEnabled || accessDraftOpen
 
@@ -444,7 +486,8 @@ export function DispatchMcpSettingsPanel() {
     () => [
       { value: 'off', label: tr('Off') },
       { value: 'quick', label: tr('Quick tunnel') },
-      { value: 'named', label: tr('Named domain') }
+      { value: 'named', label: tr('Named domain') },
+      { value: 'tailscale', label: tr('Tailscale') }
     ],
     [tr]
   )
@@ -452,8 +495,15 @@ export function DispatchMcpSettingsPanel() {
   const running = Boolean(state?.runtime.running)
   const tunnelMode = state?.config.tunnelMode ?? 'quick'
   const namedTunnel = state?.config.namedTunnel
+  const tailscaleConfig = state?.config.tailscale
+  const tailscaleStatus = state?.tailscaleStatus
+  const tailscaleServeEnabled = Boolean(tailscaleConfig?.serveHttps)
   const mcpUrl = state?.runtime.mcpUrl
-  const displayMcpUrl = mcpUrl ?? (tunnelMode === 'named' ? state?.runtime.configuredMcpUrl : undefined)
+  const displayMcpUrl =
+    mcpUrl ??
+    (tunnelMode === 'named' || (tunnelMode === 'tailscale' && tailscaleServeEnabled)
+      ? state?.runtime.configuredMcpUrl
+      : undefined)
   const token = state?.token
   const expiryText = state?.runtime.expiresAt
     ? new Date(state.runtime.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -745,7 +795,7 @@ export function DispatchMcpSettingsPanel() {
             <div>
               <h3 className="text-[14px] font-semibold text-ink">{tr('Public tunnel & Cloudflare Access')}</h3>
               <p className="mt-0.5 max-w-[540px] text-[12.5px] text-ink-secondary">
-                {tr('Choose how external AI apps reach BotArk: local-only, a temporary trycloudflare.com URL, or your own domain via a named Cloudflare Tunnel.')}
+                {tr('Choose how external AI apps reach BotArk: local-only, a temporary trycloudflare.com URL, your own domain via a named Cloudflare Tunnel, or your tailnet via Tailscale.')}
               </p>
             </div>
           </div>
@@ -842,7 +892,146 @@ export function DispatchMcpSettingsPanel() {
           </div>
         )}
 
-        {tunnelMode !== 'off' && (
+        {tunnelMode === 'tailscale' && (
+          <div className="mt-4 flex flex-col gap-3 rounded-xl bg-main p-3.5 ring-1 ring-line/60" data-tailscale-section="true">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                className="flex items-center gap-2"
+                data-tailscale-status={
+                  tailscaleStatus?.canBind && !tailscaleStatus.cliInstalled
+                    ? 'unverified'
+                    : (tailscaleStatus?.backendState ?? 'unknown')
+                }
+              >
+                <span
+                  className={cn(
+                    'size-2 shrink-0 rounded-full',
+                    tailscaleStatus?.canBind
+                      ? tailscaleStatus.cliInstalled
+                        ? 'bg-status-online'
+                        : 'bg-status-attention'
+                      : tailscaleStatus?.backendState === 'needs_login'
+                        ? 'bg-status-attention'
+                        : 'bg-status-error'
+                  )}
+                />
+                <span className="text-[12.5px] font-medium text-ink">
+                  {!tailscaleStatus || tailscaleStatus.backendState === 'not_installed'
+                    ? tr('Tailscale not detected. Install Tailscale and sign in to your tailnet.')
+                    : tailscaleStatus.backendState === 'needs_login'
+                      ? tr('Tailscale is installed but not signed in. Sign in to Tailscale to join your tailnet.')
+                      : !tailscaleStatus.canBind
+                        ? tr('Tailscale is not connected. Start Tailscale and connect to your tailnet.')
+                        : !tailscaleStatus.cliInstalled
+                          ? tr('100.64.0.0/10 interface detected (Tailscale CLI not found — unverified)')
+                          : tr('Connected to Tailscale · {ip}', { ip: tailscaleStatus.tailscaleIpv4 ?? '' })}
+                </span>
+                {tailscaleStatus?.canBind && (tailscaleStatus.dnsName || !tailscaleStatus.cliInstalled) && (
+                  <code className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary ring-1 ring-line/60">
+                    {tailscaleStatus.dnsName ?? tailscaleStatus.tailscaleIpv4}
+                  </code>
+                )}
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                data-tailscale-refresh="true"
+                disabled={busy}
+                onClick={() => void runOp({ op: 'refreshTailscaleStatus' })}
+              >
+                <RefreshCw />{tr('Refresh')}
+              </Button>
+            </div>
+
+            <p className="text-[11.5px] text-ink-muted">
+              {tailscaleStatus?.tailscaleIpv4
+                ? tailscaleStatus.cliInstalled
+                  ? tr('Binds only your Tailscale IP ({ip}) and 127.0.0.1 — never 0.0.0.0 or a LAN address. Requests from outside loopback and 100.64.0.0/10 are rejected with HTTP 403.', { ip: tailscaleStatus.tailscaleIpv4 })
+                  : tr('Binds only the detected 100.64.0.0/10 IP ({ip}) and 127.0.0.1 — never 0.0.0.0 or a LAN address. Requests from outside loopback and 100.64.0.0/10 are rejected with HTTP 403.', { ip: tailscaleStatus.tailscaleIpv4 })
+                : tr('Binds only your detected Tailscale IP (100.64.0.0/10) and 127.0.0.1 — never 0.0.0.0 or a LAN address. Fails closed when Tailscale is disconnected.')}
+            </p>
+
+            {displayMcpUrl && (
+              <div>
+                <label className="mb-1 block text-[12px] font-medium text-ink-secondary">
+                  {tr('Tailnet MCP URL')}
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    data-tailscale-url-input="true"
+                    value={displayMcpUrl}
+                    aria-label={tr('Tailnet MCP URL')}
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-surface px-3 font-mono text-[12px] text-ink"
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-tailscale-copy-url="true"
+                    onClick={() => copyText(displayMcpUrl, 'tailscale-url')}
+                  >
+                    {copied === 'tailscale-url' ? <Check /> : <Copy />}
+                    {copied === 'tailscale-url' ? tr('Copied') : tr('Copy')}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <div className="border-t border-line/60 pt-3">
+              <label className="flex cursor-pointer items-center gap-2.5 text-[12.5px] text-ink-secondary">
+                <input
+                  type="checkbox"
+                  data-tailscale-serve-toggle="true"
+                  checked={tailscaleServeEnabled}
+                  disabled={busy || (!tailscaleServeEnabled && !tailscaleStatus?.cliInstalled)}
+                  onChange={(event) => void saveTailscaleConfig({ serveHttps: event.target.checked })}
+                  className="size-4 shrink-0 accent-accent-600"
+                />
+                {tr('Use tailscale serve for HTTPS on your tailnet (requires Tailscale CLI)')}
+              </label>
+              {!tailscaleStatus?.cliInstalled && (
+                <p className="mt-1.5 text-[11.5px] text-ink-muted">
+                  {tr('Install the Tailscale CLI to enable HTTPS via tailscale serve, or use direct tailnet HTTP binding.')}
+                </p>
+              )}
+              {tailscaleServeEnabled && (
+                <div className="mt-2.5 flex flex-col gap-2">
+                  <div className="flex items-center gap-2">
+                    <label className="shrink-0 text-[12px] font-medium text-ink-secondary">
+                      {tr('Tailnet HTTPS port')}
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      data-tailscale-port-input="true"
+                      value={tailscalePortDraft}
+                      disabled={busy}
+                      onChange={(event) => setTailscalePortDraft(event.target.value)}
+                      placeholder="443"
+                      aria-label={tr('Tailnet HTTPS port')}
+                      className="h-8 w-24 rounded-lg border border-line bg-surface px-2.5 font-mono text-[12px] text-ink"
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-tailscale-save="true"
+                      disabled={busy || !tailscalePortDraft.trim()}
+                      onClick={() => void saveTailscaleConfig()}
+                    >
+                      {tr('Save Tailscale settings')}
+                    </Button>
+                  </div>
+                  <p className="text-[11.5px] text-ink-muted">
+                    {tr('BotArk runs tailscale serve --bg --https=<port> http://127.0.0.1:<port> and removes only its own rule on Stop, mode switch, or quit (never tailscale serve reset).')}
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {(tunnelMode === 'quick' || tunnelMode === 'named' || (tunnelMode !== 'off' && accessEnabled)) && (
           <div className="mt-4 border-t border-line/60 pt-4">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-2.5">
@@ -925,13 +1114,19 @@ export function DispatchMcpSettingsPanel() {
                 ? expiryText
                   ? tunnelMode === 'named'
                     ? tr('Named Cloudflare Tunnel is running. Auto-closes around {time} when idle.', { time: expiryText })
-                    : tr('Temporary HTTPS tunnel via cloudflared. Auto-closes around {time} when idle.', { time: expiryText })
+                    : tunnelMode === 'tailscale'
+                      ? tr('Tailscale tailnet connector is running. Auto-closes around {time} when idle.', { time: expiryText })
+                      : tr('Temporary HTTPS tunnel via cloudflared. Auto-closes around {time} when idle.', { time: expiryText })
                   : tr('Connector is running in persistent mode (no idle auto-shutdown). Only a SHA-256 hash of the token is stored on disk.')
                 : tunnelMode === 'named'
                   ? tr('Enable the connector to publish your named Cloudflare Tunnel endpoint. Only a SHA-256 hash of the token is stored on disk.')
-                  : tunnelMode === 'off'
-                    ? tr('Enable the connector to listen on loopback (127.0.0.1) without a public tunnel. Only a SHA-256 hash of the token is stored on disk.')
-                    : tr('Enable the connector to publish a temporary HTTPS MCP endpoint via cloudflared. Only a SHA-256 hash of the token is stored on disk.')}
+                  : tunnelMode === 'tailscale'
+                    ? tailscaleServeEnabled
+                      ? tr('Enable the connector to publish an HTTPS MCP endpoint on your Tailscale tailnet via tailscale serve. Only a SHA-256 hash of the token is stored on disk.')
+                      : tr('Enable the connector to bind to your Tailscale IP and 127.0.0.1 (tailnet only, never public internet). Only a SHA-256 hash of the token is stored on disk.')
+                    : tunnelMode === 'off'
+                      ? tr('Enable the connector to listen on loopback (127.0.0.1) without a public tunnel. Only a SHA-256 hash of the token is stored on disk.')
+                      : tr('Enable the connector to publish a temporary HTTPS MCP endpoint via cloudflared. Only a SHA-256 hash of the token is stored on disk.')}
             </p>
           </div>
           <Button size="sm" variant="secondary" disabled={busy} onClick={() => void runOp({ op: 'rotateToken' })}>
@@ -963,7 +1158,9 @@ export function DispatchMcpSettingsPanel() {
             </div>
             {!running && displayMcpUrl && (
               <p className="mt-1 text-[11.5px] text-ink-muted">
-                {tr('Configured named tunnel URL — click Enable connector to start serving traffic.')}
+                {tunnelMode === 'tailscale'
+                  ? tr('Configured Tailscale HTTPS URL — click Enable connector to start serving traffic on your tailnet.')
+                  : tr('Configured named tunnel URL — click Enable connector to start serving traffic.')}
               </p>
             )}
           </div>

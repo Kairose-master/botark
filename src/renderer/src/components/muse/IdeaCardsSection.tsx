@@ -7,6 +7,7 @@ import { RefreshButton } from '@/components/muse/RefreshButton'
 import { getBridge } from '@/lib/bridge'
 import { cleanSidebarError, isIncompatibleApiError, isOnlineAccountStatus } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
+import { t } from '@/lib/i18n'
 
 export type MuseIdeaCard = {
   id: string
@@ -143,11 +144,27 @@ function loadIdeaCards(accountId: string, fresh: boolean): Promise<IdeaCardsLoad
   return request
 }
 
-export function IdeaCardsSection({ accountId }: { accountId: string }) {
-  return <AccountIdeaCardsSection key={accountId} accountId={accountId} />
+export function IdeaCardsSection({
+  accountId,
+  revealKey,
+  onOpenChange
+}: {
+  accountId: string
+  revealKey?: number
+  onOpenChange?: (open: boolean) => void
+}) {
+  return <AccountIdeaCardsSection key={accountId} accountId={accountId} revealKey={revealKey} onOpenChange={onOpenChange} />
 }
 
-function AccountIdeaCardsSection({ accountId }: { accountId: string }) {
+function AccountIdeaCardsSection({
+  accountId,
+  revealKey,
+  onOpenChange
+}: {
+  accountId: string
+  revealKey?: number
+  onOpenChange?: (open: boolean) => void
+}) {
   useDesktopLocale()
   const connected = useBotStore((s) => isOnlineAccountStatus(s.accounts[accountId]?.status))
   const [cards, setCards] = useState<MuseIdeaCard[]>(() => cachedIdeaCards(accountId)?.cards ?? [])
@@ -249,6 +266,8 @@ function AccountIdeaCardsSection({ accountId }: { accountId: string }) {
     <Section
       title={desktopCopy('智能建议', 'Smart advice')}
       count={cards.length || undefined}
+      revealKey={revealKey}
+      onOpenChange={onOpenChange}
       action={<RefreshButton loading={loading} disabled={Boolean(busyId)} onClick={() => void refresh(true)} />}
     >
       <div className="flex flex-col gap-1.5 text-[12px]">
@@ -273,6 +292,8 @@ function AccountIdeaCardsSection({ accountId }: { accountId: string }) {
             <EmptyLine>{desktopCopy('正在加载建议…', 'Loading advice…')}</EmptyLine>
           ) : unavailable ? (
             <EmptyLine>{desktopCopy('建议功能暂不可用', 'Advice isn’t available here.')}</EmptyLine>
+          ) : !connected ? (
+            <EmptyLine>{t('Reconnect this account to load {panel}.', { panel: t('Smart advice') })}</EmptyLine>
           ) : (
             <EmptyLine>{desktopCopy('暂无建议', 'No advice yet')}</EmptyLine>
           )

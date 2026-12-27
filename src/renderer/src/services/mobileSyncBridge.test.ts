@@ -43,7 +43,8 @@ let adapter: HermesAdapter
 
 const noClient: MobileSyncStateView = {
   running: true, port: 19472, hosts: [], primaryHost: null, hostName: '', fingerprint: '',
-  pairUri: null, pairExpiresAtMs: null, includeDirectCredentials: false, devices: []
+  pairUri: null, pairExpiresAtMs: null, includeDirectCredentials: false,
+  bindMode: 'all', tailscaleDetected: false, recommendTailscaleBind: false, devices: []
 }
 const connected: MobileSyncStateView = {
   ...noClient,

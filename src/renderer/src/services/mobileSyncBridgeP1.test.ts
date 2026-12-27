@@ -316,6 +316,9 @@ describe('startMobileSyncBridge P1 wiring', () => {
     pairUri: null,
     pairExpiresAtMs: null,
     includeDirectCredentials: false,
+    bindMode: 'all',
+    tailscaleDetected: false,
+    recommendTailscaleBind: false,
     devices: [{ deviceId: 'phone', deviceName: 'Phone', pairedAtMs: 1, lastSeenAtMs: 1, connected: true }]
   }
   let stop: (() => void) | undefined

@@ -128,5 +128,7 @@ cd android/BotArk
 
 ## 🔐 Security Model
 - **Zero Cloud Servers & Zero GMS**: 100% local LAN / Hotspot / Tailscale / offline file transfer; CameraX + ZXing runs completely offline.
+- **Single-Use 256-bit QR Pairing**: Each QR code carries a 32-byte (256-bit) single-use `pairToken` (10-minute TTL) plus an ephemeral AES-256-GCM transfer key; pairing issues a separate 32-byte per-device Bearer token.
+- **Tailscale / Localhost Bind Mode**: In `Settings → Mobile Sync`, Desktop can restrict the bridge to loopback and Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) peers only and advertise only those hosts in the QR code; plain-LAN requests are refused with `403` before any authentication.
 - **3-Way Binary-Compatible AES-256-GCM**: Verified by unit tests (`SyncProtocolTest.kt`) against exact Node.js (`mobileSyncCrypto.ts`) and Swift CryptoKit (`SyncCrypto.swift`) vectors.
 - **Android Keystore Vault**: Device tokens and Hermes API keys are stored encrypted via Jetpack Security `EncryptedSharedPreferences` (`AES256_GCM`).

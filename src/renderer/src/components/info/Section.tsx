@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight } from 'lucide-react'
 import { cn } from '@/lib/cn'
 
@@ -40,12 +40,33 @@ interface SectionProps {
   className?: string
   /** Override the inherited default open state. */
   defaultOpen?: boolean
+  /** Bump to a new value to force the section open (e.g. command-palette jump). */
+  revealKey?: number
+  /** Notified whenever the user toggles the section. */
+  onOpenChange?: (open: boolean) => void
 }
 
 /** Collapsible titled card — the details panel's only building block. Open state persists per title. */
-export function Section({ title, count, action, children, flush = false, className, defaultOpen }: SectionProps) {
+export function Section({
+  title,
+  count,
+  action,
+  children,
+  flush = false,
+  className,
+  defaultOpen,
+  revealKey,
+  onOpenChange
+}: SectionProps) {
   const inherited = useContext(DefaultOpen)
   const [open, setOpen] = useState(() => readOpen(title, defaultOpen ?? inherited))
+  const lastRevealKey = useRef(revealKey)
+  useEffect(() => {
+    if (revealKey === undefined || revealKey === lastRevealKey.current) return
+    lastRevealKey.current = revealKey
+    setOpen(true)
+    writeOpen(title, true)
+  }, [revealKey])
   return (
     <section className={cn('px-3 pt-2.5', className)}>
       <header className="group flex h-7 items-center gap-1 rounded-lg pr-1 transition-colors hover:bg-hover/60">
@@ -55,6 +76,7 @@ export function Section({ title, count, action, children, flush = false, classNa
           onClick={() => {
             setOpen(!open)
             writeOpen(title, !open)
+            onOpenChange?.(!open)
           }}
           className="flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-lg pl-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ink/20"
         >

@@ -37,6 +37,11 @@ export interface StoredDispatchCloudflareAccessConfig {
   audience: string
 }
 
+export interface StoredDispatchTailscaleConfig {
+  serveHttps: boolean
+  httpsPort: number
+}
+
 export interface StoredDispatchMcpConfig {
   allowedTargets: DispatchAgentTarget[]
   categoryPolicies: DispatchCategoryPolicies
@@ -44,6 +49,7 @@ export interface StoredDispatchMcpConfig {
   tunnelMode: DispatchTunnelMode
   namedTunnel: StoredDispatchNamedTunnelConfig
   cloudflareAccess: StoredDispatchCloudflareAccessConfig
+  tailscale: StoredDispatchTailscaleConfig
 }
 
 /** Accepted when writing so legacy callers migrate cleanly onto the multi-token schema. */
@@ -149,7 +155,7 @@ function isValidConfig(raw: unknown): boolean {
 }
 
 function sanitizeTunnelMode(raw: unknown): DispatchTunnelMode {
-  return raw === 'off' || raw === 'named' ? raw : 'quick'
+  return raw === 'off' || raw === 'named' || raw === 'tailscale' ? raw : 'quick'
 }
 
 function sanitizeStoredPublicOrigin(raw: unknown): string {
@@ -187,6 +193,17 @@ function sanitizeCloudflareAccessConfig(raw: unknown): StoredDispatchCloudflareA
   }
 }
 
+function sanitizeTailscaleConfig(raw: unknown): StoredDispatchTailscaleConfig {
+  const rec = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const rawPort = rec['httpsPort']
+  const httpsPort =
+    typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65_535 ? rawPort : 443
+  return {
+    serveHttps: rec['serveHttps'] === true,
+    httpsPort
+  }
+}
+
 function normalizeConfig(raw: Record<string, unknown>): StoredDispatchMcpConfig {
   const allowedTargets = sanitizeDispatchTargets(raw['allowedTargets'])
   const legacyConfirm = typeof raw['confirmEachTask'] === 'boolean' ? raw['confirmEachTask'] : undefined
@@ -215,7 +232,8 @@ function normalizeConfig(raw: Record<string, unknown>): StoredDispatchMcpConfig 
     tokens,
     tunnelMode: sanitizeTunnelMode(raw['tunnelMode']),
     namedTunnel: sanitizeNamedTunnelConfig(raw['namedTunnel']),
-    cloudflareAccess: sanitizeCloudflareAccessConfig(raw['cloudflareAccess'])
+    cloudflareAccess: sanitizeCloudflareAccessConfig(raw['cloudflareAccess']),
+    tailscale: sanitizeTailscaleConfig(raw['tailscale'])
   }
 }
 

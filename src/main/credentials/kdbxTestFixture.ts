@@ -25,6 +25,13 @@ export interface KdbxFixtureEntry {
   recycleBin?: boolean
 }
 
+export interface KdbxFixtureXmlHelpers {
+  /** Encrypts a protected value with the inner stream in exact call order. */
+  protect: (plain: string) => string
+  escapeXml: (text: string) => string
+  fieldXml: (key: string, value: string, isProtected?: boolean) => string
+}
+
 export interface KdbxFixtureOptions {
   password?: string
   keyFileSecret?: Buffer
@@ -37,6 +44,12 @@ export interface KdbxFixtureOptions {
   majorVersion?: number
   blockSize?: number
   entries?: KdbxFixtureEntry[]
+  /** Extra XML appended inside `<Meta>` (e.g. `<Binaries>`, `<CustomData>`, unknown elements). */
+  extraMetaXml?: string
+  /** Replaces the `<Root>…</Root>` element; use `helpers.protect` in exact document order. */
+  rootXml?: (helpers: KdbxFixtureXmlHelpers) => string
+  /** Extra outer header fields inserted before the KDF parameters (e.g. `{ id: 9 }` Comment). */
+  extraHeaderFields?: Array<{ id: number; data: Buffer }>
   extraXml?: string
   tamper?: 'headerSha' | 'headerHmac' | 'blockHmac' | 'blockCiphertext'
 }
@@ -232,6 +245,7 @@ export function buildKdbx4Fixture(opts: KdbxFixtureOptions = {}): { bytes: Buffe
     tlv(3, u32le(opts.compression === 'none' ? 0 : 1)),
     tlv(4, masterSeed),
     tlv(7, encryptionIv),
+    ...(opts.extraHeaderFields ?? []).map((field) => tlv(field.id, field.data)),
     tlv(11, buildVariantDictionary(kdfKind, kdfSalt, opts.kdfOverrides)),
     tlv(0, Buffer.from([0x0d, 0x0a, 0x0d, 0x0a]))
   ])
@@ -279,16 +293,24 @@ export function buildKdbx4Fixture(opts: KdbxFixtureOptions = {}): { bytes: Buffe
       '</Entry>'
   }
 
-  const entries = opts.entries ?? DEFAULT_KDBX_FIXTURE_ENTRIES
-  const activeEntries = entries.filter((e) => !e.recycleBin).map(renderEntry).join('')
-  const recycledEntries = entries.filter((e) => e.recycleBin).map(renderEntry).join('')
   const recycleUuid = Buffer.from('99999999999949998999999999999999', 'hex').toString('base64')
+  const metaXml =
+    `<Meta><Generator>KeePass</Generator><RecycleBinUUID>${recycleUuid}</RecycleBinUUID><RecycleBinEnabled>True</RecycleBinEnabled>${opts.extraMetaXml ?? ''}</Meta>`
+  let rootMarkup: string
+  if (opts.rootXml) {
+    rootMarkup = opts.rootXml({ protect, escapeXml, fieldXml })
+  } else {
+    const entries = opts.entries ?? DEFAULT_KDBX_FIXTURE_ENTRIES
+    const activeEntries = entries.filter((e) => !e.recycleBin).map(renderEntry).join('')
+    const recycledEntries = entries.filter((e) => e.recycleBin).map(renderEntry).join('')
+    rootMarkup =
+      `<Root><Group><UUID>${Buffer.alloc(16, 1).toString('base64')}</UUID><Name>Root</Name>${activeEntries}` +
+      `<Group><UUID>${recycleUuid}</UUID><Name>Recycle Bin</Name>${recycledEntries}</Group>` +
+      `</Group></Root>`
+  }
   const xml =
     `<?xml version="1.0" encoding="utf-8" standalone="yes"?>` +
-    `<KeePassFile><Meta><Generator>KeePass</Generator><RecycleBinUUID>${recycleUuid}</RecycleBinUUID><RecycleBinEnabled>True</RecycleBinEnabled></Meta>` +
-    `<Root><Group><UUID>${Buffer.alloc(16, 1).toString('base64')}</UUID><Name>Root</Name>${activeEntries}` +
-    `<Group><UUID>${recycleUuid}</UUID><Name>Recycle Bin</Name>${recycledEntries}</Group>` +
-    `</Group></Root>${opts.extraXml ?? ''}</KeePassFile>`
+    `<KeePassFile>${metaXml}${rootMarkup}${opts.extraXml ?? ''}</KeePassFile>`
 
   let payload = Buffer.concat([innerHeader, Buffer.from(xml, 'utf8')])
   if (opts.compression !== 'none') payload = gzipSync(payload)

@@ -15,6 +15,7 @@ import type {
 import { MINI_APP_UNTRUSTED_NOTICE, type MiniAppSummaryView } from '@shared/miniApps'
 import type { MiniAppToolResponse } from '../miniapps/service'
 import type { MiniAppSubmissionInput } from '../miniapps/store'
+import { isLoopbackOrTailscaleAddress, isTailscaleAddress } from '../mobileSync/mobileSyncBindPolicy'
 import {
   ActiveRunsRegistry,
   isRoomVisibleToScope,
@@ -288,7 +289,33 @@ export interface DispatchServerDeps {
   host?: string
   /** Listener port (`0` picks an ephemeral free port). */
   port?: number
+  /**
+   * Defense-in-depth peer gate applied strictly to `req.socket.remoteAddress` (never client headers).
+   * `'tailscale'` requires `host` to be a strict `100.64.0.0/10` Tailscale IPv4 and rejects any peer
+   * outside loopback (`127.0.0.0/8`, `::1`) and Tailscale ranges with HTTP 403.
+   */
+  remoteAddressPolicy?: DispatchRemoteAddressPolicy
+  /** When binding a non-loopback host (Tailscale mode), also listen on `127.0.0.1:<samePort>` for local clients and `tailscale serve`. */
+  alsoListenLoopback?: boolean
   onActivity?: () => void
+}
+
+export type DispatchRemoteAddressPolicy = 'default' | 'tailscale'
+
+/**
+ * Defense-in-depth peer classifier applied strictly to `req.socket.remoteAddress`.
+ * Never reads `X-Forwarded-For` or any other client-supplied header.
+ */
+export function isDispatchRemoteAddressAllowed(
+  remoteAddress: string | null | undefined,
+  policy: DispatchRemoteAddressPolicy = 'default'
+): boolean {
+  if (policy !== 'tailscale') return true
+  return isLoopbackOrTailscaleAddress(remoteAddress)
+}
+
+function isStrictTailscaleIpv4(host: string): boolean {
+  return Boolean(host) && !host.includes(':') && !host.includes('[') && isTailscaleAddress(host)
 }
 
 export interface RunningDispatchServer {
@@ -296,6 +323,8 @@ export interface RunningDispatchServer {
   readonly mcpUrl: string
   readonly healthUrl: string
   readonly port: number
+  /** Direct tailnet MCP URL (`http://<tailscaleIpv4>:<port>/mcp`) when bound in Tailscale mode. */
+  readonly tailscaleMcpUrl?: string
   /** Immediately aborts all in-flight executions started by `credentialKey` (SHA-256 hash or token id) and marks it revoked for this server lifetime. */
   abortToken(credentialKey: string): void
   isCredentialRevoked(credentialKey: string): boolean
@@ -408,6 +437,10 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
   const defaultWaitMs = Math.min(maxWaitMs, deps.defaultWaitMs ?? DISPATCH_DEFAULT_WAIT_MS)
   const confirmTimeoutMs = deps.confirmTimeoutMs ?? DISPATCH_CONFIRM_TIMEOUT_MS
   const host = deps.host?.trim() || LOOPBACK_HOST
+  const remoteAddressPolicy: DispatchRemoteAddressPolicy = deps.remoteAddressPolicy ?? 'default'
+  if (remoteAddressPolicy === 'tailscale' && !isStrictTailscaleIpv4(host)) {
+    throw new Error('Tailscale mode requires a valid 100.64.0.0/10 Tailscale IPv4 bind address.')
+  }
   const port = deps.port ?? 0
   const startedAtMs = Date.now()
   const inFlight = new Map<string, AbortController>()
@@ -1403,8 +1436,13 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     return jsonResult({ error: 'unknown_tool', message: `Unknown tool: ${name}` }, true)
   }
 
-  const http: HttpServer = createServer((req, res) => {
+  const requestHandler: import('node:http').RequestListener = (req, res) => {
     void (async () => {
+      // Defense in depth: gate strictly on the kernel-reported socket peer address (never X-Forwarded-For).
+      if (!isDispatchRemoteAddressAllowed(req.socket.remoteAddress, remoteAddressPolicy)) {
+        writeJson(res, 403, { error: 'forbidden' })
+        return
+      }
       const pathname = (req.url ?? '/').split('?')[0]?.replace(/\/+$/, '') || '/'
       const clientAddress = normalizeClientAddress(req.socket.remoteAddress)
       // Unauthenticated liveness probe for Docker/systemd/reverse proxies.
@@ -1575,20 +1613,41 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         else res.end()
       }
     })()
-  })
+  }
 
+  const http: HttpServer = createServer(requestHandler)
+  let loopbackHttp: HttpServer | undefined
   try {
     await new Promise<void>((resolve, reject) => {
       http.once('error', reject)
       http.listen(port, host, resolve)
     })
+    const primaryAddress = http.address()
+    if (!primaryAddress || typeof primaryAddress === 'string') {
+      throw new Error('Dispatch MCP listener unavailable')
+    }
+    if (deps.alsoListenLoopback && host !== LOOPBACK_HOST) {
+      const companion = createServer(requestHandler)
+      try {
+        await new Promise<void>((resolve, reject) => {
+          companion.once('error', reject)
+          companion.listen(primaryAddress.port, LOOPBACK_HOST, resolve)
+        })
+        loopbackHttp = companion
+      } catch (companionError) {
+        companion.close()
+        throw companionError
+      }
+    }
   } catch (error) {
     http.close()
+    loopbackHttp?.close()
     throw error
   }
   const address = http.address()
   if (!address || typeof address === 'string') {
     http.close()
+    loopbackHttp?.close()
     throw new Error('Dispatch MCP listener unavailable')
   }
   const urlHost = host === '0.0.0.0'
@@ -1598,12 +1657,14 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       : host.includes(':') && !host.startsWith('[')
         ? `[${host}]`
         : host
-  const localUrl = `http://${urlHost}:${address.port}`
+  const primaryUrl = `http://${urlHost}:${address.port}`
+  const localUrl = loopbackHttp ? `http://${LOOPBACK_HOST}:${address.port}` : primaryUrl
   return {
     localUrl,
     mcpUrl: `${localUrl}/mcp`,
     healthUrl: `${localUrl}/healthz`,
     port: address.port,
+    ...(remoteAddressPolicy === 'tailscale' ? { tailscaleMcpUrl: `${primaryUrl}/mcp` } : {}),
     abortToken(credentialId: string): void {
       revokedCredentialIds.add(credentialId)
       const listeners = revocationListeners.get(credentialId)
@@ -1627,10 +1688,12 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       localRunAborts.clear()
       inFlightByCredential.clear()
       revocationListeners.clear()
-      await new Promise<void>((resolve) => {
-        http.closeAllConnections?.()
-        http.close(() => resolve())
-      })
+      const closeListener = (listener: HttpServer): Promise<void> =>
+        new Promise<void>((resolve) => {
+          listener.closeAllConnections?.()
+          listener.close(() => resolve())
+        })
+      await Promise.all([closeListener(http), ...(loopbackHttp ? [closeListener(loopbackHttp)] : [])])
     }
   }
 }

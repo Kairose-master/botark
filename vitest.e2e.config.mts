@@ -12,6 +12,7 @@ export default defineConfig({
   test: {
     include: ['tests/e2e/**/*.e2e.test.ts'],
     environment: 'node',
+    setupFiles: ['./tests/setupLocale.ts'],
     testTimeout: 20_000,
     hookTimeout: 20_000,
     clearMocks: true

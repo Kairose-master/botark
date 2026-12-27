@@ -15,15 +15,23 @@ import {
 } from '@/components/ui/ArkGlyphs'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
-import { NumberStepper } from '@/components/ui/Controls'
+import { NumberStepper, SwitchPill } from '@/components/ui/Controls'
 import { IconButton } from '@/components/ui/IconButton'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { cn } from '@/lib/cn'
+import { useT } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
 import { deriveRoomTasks } from '@/workspace/roomTasks'
 import { roomRecipient, type CollabRoom } from './model'
+import {
+  MAX_MAX_RELAY_HOPS,
+  MAX_MAX_REVISITS_PER_MEMBER,
+  MIN_MAX_RELAY_HOPS,
+  MIN_MAX_REVISITS_PER_MEMBER,
+  resolveRoomRelayCaps
+} from './roomRelayCaps'
 import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { collectOnlineBotIds, memberLiveStatusText } from './RoomGoalStrip'
 import { RoomAvatarEditorDialog } from './RoomAvatarEditorDialog'
@@ -53,14 +61,18 @@ type RoomTab = 'overview' | 'workspace' | 'slack'
 
 export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
   useDesktopLocale()
+  const t = useT()
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
   const bots = useBotStore((s) => s.bots)
   const accounts = useBotStore((s) => s.accounts)
   const selectBot = useBotStore((s) => s.selectBot)
   const speaker = useRooms((s) => s.speakers[room.id])
+  const relayPause = useRooms((s) => s.roundLimitPauses[room.id])
   const audience = useRooms((s) => s.externalAudiences[room.id])
   const slackDestination = roomSlackDestination(room)
   const allRooms = useRooms((s) => s.rooms)
+  const relayCaps = resolveRoomRelayCaps(room)
+  const relayHops = room.relayChain?.hops ?? 0
   const [tab, setTab] = useState<RoomTab>('overview')
   const [editing, setEditing] = useState(false)
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
@@ -223,6 +235,59 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                       aria-label={desktopCopy("单轮上限", "Per-turn limit")}
                     />
                   </div>
+
+                  {room.mode === 'auto' && (
+                    <div
+                      data-testid="room-relay-caps"
+                      className="flex flex-col gap-2 rounded-lg border border-line bg-surface/60 p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11.5px] font-medium text-ink-secondary">
+                          {t('Relay loop prevention')}
+                        </span>
+                        {(relayHops > 0 || relayPause) && (
+                          <span
+                            data-testid="room-inspector-relay-hops"
+                            className="text-[10.5px] text-ink-muted tabular-nums"
+                          >
+                            {t('Relay {hops}/{max}', { hops: relayHops, max: relayCaps.maxRelayHops })}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] leading-[15px] text-ink-muted">
+                        {t('Pause autonomous handoffs before bots get stuck in a loop.')}
+                      </p>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12px] text-ink-secondary">{t('Max relay hops')}</span>
+                        <NumberStepper
+                          value={relayCaps.maxRelayHops}
+                          onChange={(maxRelayHops) => updateRoomConfig(room.id, { maxRelayHops })}
+                          min={MIN_MAX_RELAY_HOPS}
+                          max={MAX_MAX_RELAY_HOPS}
+                          aria-label={t('Max relay hops')}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12px] text-ink-secondary">{t('Max turns per member')}</span>
+                        <NumberStepper
+                          value={relayCaps.maxRevisitsPerMember}
+                          onChange={(maxRevisitsPerMember) => updateRoomConfig(room.id, { maxRevisitsPerMember })}
+                          min={MIN_MAX_REVISITS_PER_MEMBER}
+                          max={MAX_MAX_REVISITS_PER_MEMBER}
+                          aria-label={t('Max turns per member')}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12px] text-ink-secondary">{t('Allow relay return')}</span>
+                        <SwitchPill
+                          size="sm"
+                          checked={relayCaps.allowRelayReturn}
+                          onCheckedChange={(allowRelayReturn) => updateRoomConfig(room.id, { allowRelayReturn })}
+                          aria-label={t('Allow relay return')}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               </Section>
 

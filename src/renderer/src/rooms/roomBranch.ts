@@ -8,6 +8,11 @@ import {
   type RoomMessage
 } from './model'
 import { rebuildRoomMemory } from './roomMemory'
+import {
+  clampMaxRelayHops,
+  clampMaxRevisitsPerMember,
+  normalizeAllowRelayReturn
+} from './roomRelayCaps'
 import { isToolRequest } from './toolRequests'
 
 export interface RoomBranchContext {
@@ -70,6 +75,9 @@ export interface CreateBranchedRoomOptions {
  *   via `freshRoomSession()` so no bot resumes a parent session.
  * - Starts in `manual` mode with `finalId: undefined`, an empty `brief`, and a
  *   fresh room ID so no workspace, outbox, schedules, or runtime pauses carry over.
+ * - Inherits the parent's relay loop-prevention settings (`maxRelayHops`,
+ *   `maxRevisitsPerMember`, `allowRelayReturn`, matching `limit` and `promptBudget`)
+ *   while always starting with zeroed `relayChain` counters.
  */
 export function createBranchedRoom(
   parent: CollabRoom,
@@ -100,6 +108,13 @@ export function createBranchedRoom(
     brief: '',
     createdAt: now,
     ...(parent.promptBudget ? { promptBudget: parent.promptBudget } : {}),
+    ...(parent.maxRelayHops !== undefined ? { maxRelayHops: clampMaxRelayHops(parent.maxRelayHops) } : {}),
+    ...(parent.maxRevisitsPerMember !== undefined
+      ? { maxRevisitsPerMember: clampMaxRevisitsPerMember(parent.maxRevisitsPerMember) }
+      : {}),
+    ...(parent.allowRelayReturn !== undefined
+      ? { allowRelayReturn: normalizeAllowRelayReturn(parent.allowRelayReturn) }
+      : {}),
     branchOrigin
   }
   return rebuildRoomMemory(seeded, { now })

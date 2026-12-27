@@ -51,7 +51,7 @@ export function resolveDispatchCategoryPolicy(
 
 export function classifyDispatchToolCategory(toolName: string): DispatchOperationCategory {
   const name = toolName.trim().toLowerCase()
-  if (name === 'vault_autofill' || name === 'vault_list_entries') return 'credentials'
+  if (name === 'vault_autofill' || name === 'vault_list_entries' || name === 'vault_store_credential') return 'credentials'
   if (
     name === 'list_agents' ||
     name === 'get_task_result' ||

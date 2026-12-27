@@ -147,9 +147,30 @@ describe('dispatchStore', () => {
       },
       tunnelMode: 'quick',
       namedTunnel: { publicUrl: '', persistent: true },
-      cloudflareAccess: { enabled: false, teamDomain: '', audience: '' }
+      cloudflareAccess: { enabled: false, teamDomain: '', audience: '' },
+      tailscale: { serveHttps: false, httpsPort: 443 }
     })
     expect(loadDispatchMcpConfig()).toEqual(parsed)
+  })
+
+  it('persists tailscale tunnel mode and sanitizes invalid tailscale serve options', () => {
+    saveDispatchMcpConfig({
+      tunnelMode: 'tailscale',
+      tailscale: { serveHttps: true, httpsPort: 8443 }
+    })
+    expect(loadDispatchMcpConfig()).toMatchObject({
+      tunnelMode: 'tailscale',
+      tailscale: { serveHttps: true, httpsPort: 8443 }
+    })
+
+    saveDispatchMcpConfig({
+      tunnelMode: 'tailscale',
+      tailscale: { serveHttps: true, httpsPort: 99_999 }
+    })
+    expect(loadDispatchMcpConfig()).toMatchObject({
+      tunnelMode: 'tailscale',
+      tailscale: { serveHttps: true, httpsPort: 443 }
+    })
   })
 
   it('drops malformed allowlist entries', () => {

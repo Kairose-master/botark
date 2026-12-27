@@ -7,18 +7,27 @@ import { ConnectorIcon } from "@/components/ui/ConnectorIcon"
 import { TextInput } from "@/components/ui/Field"
 import { RefreshButton } from "@/components/muse/RefreshButton"
 import { getBridge } from "@/lib/bridge"
-import { cleanSidebarError, isOnlineAccountStatus } from "@/lib/sidebarCompat"
+import { cleanSidebarError, isIncompatibleApiError, isOnlineAccountStatus } from "@/lib/sidebarCompat"
 import { useBotStore } from "@/store/botStore"
+import { t } from "@/lib/i18n"
 
-export function ConnectorsSection({ accountId }: { accountId: string }) {
-  return <AccountConnectorsSection key={accountId} accountId={accountId} />
+export interface AdvancedSectionProps {
+  accountId: string
+  /** Bump to force the section open (command-palette jump). */
+  revealKey?: number
+  onOpenChange?: (open: boolean) => void
 }
 
-function AccountConnectorsSection({ accountId }: { accountId: string }) {
+export function ConnectorsSection({ accountId, revealKey, onOpenChange }: AdvancedSectionProps) {
+  return <AccountConnectorsSection key={accountId} accountId={accountId} revealKey={revealKey} onOpenChange={onOpenChange} />
+}
+
+function AccountConnectorsSection({ accountId, revealKey, onOpenChange }: AdvancedSectionProps) {
   useDesktopLocale()
   const [items, setItems] = useState<MuseConnectorView[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string>()
+  const [unavailable, setUnavailable] = useState(false)
   const [busyId, setBusyId] = useState<string>()
   const [confirmId, setConfirmId] = useState<string>()
   const [hint, setHint] = useState<string>()
@@ -36,16 +45,28 @@ function AccountConnectorsSection({ accountId }: { accountId: string }) {
   const refresh = useCallback(async () => {
     if (!mounted.current) return
     const muse = getBridge()?.muse
-    if (!muse?.listConnectors) return
+    if (!muse?.listConnectors) {
+      setUnavailable(true)
+      setItems([])
+      return
+    }
     const version = ++request.current
     const current = () => mounted.current && request.current === version
     setLoading(true)
     setError(undefined)
+    setUnavailable(false)
     try {
       const next = await muse.listConnectors(accountId)
       if (current()) setItems(next)
     } catch (err) {
-      if (current()) setError(cleanSidebarError(err))
+      if (!current()) return
+      if (isIncompatibleApiError(err)) {
+        setUnavailable(true)
+        setError(undefined)
+      } else {
+        setError(cleanSidebarError(err))
+      }
+      setItems([])
     } finally {
       if (current()) setLoading(false)
     }
@@ -124,15 +145,25 @@ function AccountConnectorsSection({ accountId }: { accountId: string }) {
 
   return (
     <Section
-      title={desktopCopy("连接器", "Connectors")}
+      title={t('Connectors')}
       count={connectedCount || items.length || undefined}
       flush={items.length > 0}
+      revealKey={revealKey}
+      onOpenChange={onOpenChange}
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       {error && <p className="px-3 pt-2 text-[12px] text-status-error">{desktopNotice(error)}</p>}
       {hint && <p className="px-3 pt-2 text-[12px] text-ink-secondary">{desktopNotice(hint)}</p>}
       {items.length === 0 ? (
-        <EmptyLine>{desktopCopy("暂无连接器", "No connectors yet")}</EmptyLine>
+        error ? null : (
+          <EmptyLine>
+            {!connected && !unavailable
+              ? t('Reconnect this account to load {panel}.', { panel: t('Connectors') })
+              : unavailable
+                ? t('Connectors aren’t available for this account.')
+                : t('No connectors yet')}
+          </EmptyLine>
+        )
       ) : (
         <>
           {items.length > 6 && (
