@@ -1194,6 +1194,7 @@ export const CA: Record<string, string> = {
   "JSON view": "Vista JSON",
   "Joint research": "Recerca conjunta",
   "Jump to latest": "Ves a l'últim missatge",
+  "You read up to here": "Has llegit fins aquí",
   "Jump to past tasks and suggested workflows.": "Veu a tasques anteriors i fluxos de treball suggerits.",
   "Jump to {name}": "Ves a {name}",
   "Just now": "Ara mateix",

@@ -1127,6 +1127,7 @@ export const JA: Record<string, string> = {
   "JSON parsing failed: {0}": "JSON の解析に失敗しました: {0}",
   "Joint research": "共同リサーチ",
   "Jump to latest": "最新へジャンプ",
+  "You read up to here": "ここまで読みました",
   "Jump to past tasks and suggested workflows.": "過去のタスクと推奨されるワークフローにジャンプします。",
   "Just now": "たった今",
   "Keep at least one section": "少なくとも 1 つのセクションを残してください",

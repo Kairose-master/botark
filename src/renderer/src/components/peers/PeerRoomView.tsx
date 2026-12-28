@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Archive, ArchiveRestore, ArrowUp, ChevronRight, Volume2, VolumeX } from 'lucide-react'
 import type { PeerRoomView as PeerRoom } from '@shared/peerSync'
 import { PaneHeader } from '@/components/layout/PaneHeader'
+import { JumpToLatest, ReadUpToHere } from '@/components/chat/JumpToLatest'
+import { MessageTime } from '@/components/chat/MessageTime'
 import { TranscriptExportMenu } from '@/components/chat/TranscriptExportMenu'
 import { usePromptSlashMenu } from '@/components/chat/PromptSlashMenu'
+import { firstUnreadId, useTranscriptFollow } from '@/components/chat/useTranscriptFollow'
 import { ArkDrawerToggleSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
@@ -16,6 +19,7 @@ import { shortcutLabel } from '@/lib/shortcuts'
 import { resizeComposerTextarea } from '@/lib/composerAutosize'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { usePeerSelection } from '@/services/peerSelection'
+import { peerConversation, usePeerMessageFocus } from './peerFocus'
 import { usePeerRoomPrefs } from './peerRoomPrefs'
 import { markPeerRoomReadIfViewing } from './peerRoomRead'
 import { useBotStore } from '@/store/botStore'
@@ -102,6 +106,15 @@ function RoomConversation({ room }: { room: PeerRoom }) {
   const messages = state?.roomTranscripts[room.roomId] ?? []
   const [body, setBody] = useState('')
   const [error, setError] = useState<string>()
+  const last = messages.at(-1)
+  const list = useTranscriptFollow<HTMLDivElement>({
+    items: messages.map((message) => ({ id: message.id, counts: message.direction === 'in' || message.botName !== undefined })),
+    // A reply from one of the owner's bots was not just typed, so it must not pull the view down.
+    lastIsMine: last?.direction === 'out' && last.botName === undefined,
+    // Read once, before this visit marks the messages as read.
+    initialMarker: () => firstUnreadId(messages, usePeerRoomPrefs.getState().lastRead[room.roomId])
+  })
+  usePeerMessageFocus(peerConversation.room(room.roomId), list.ref, list.following)
   const sync = getBridge()?.peerSync
   const infoOpen = useBotStore((s) => s.infoPanelOpen)
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
@@ -277,39 +290,51 @@ function RoomConversation({ room }: { room: PeerRoom }) {
           </p>
         </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-          <div className="mx-auto flex max-w-[780px] flex-col gap-5">
-            {messages.map((message) => (
-              <div
-                key={message.id}
-                data-peer-message-id={message.id}
-                className={cn(
-                  'flex w-full animate-veil-in',
-                  message.direction === 'out' ? 'flex-col items-end gap-1' : 'items-start gap-3'
-                )}
-              >
-                {message.direction === 'out' ? (
-                  <div className="max-w-[76%] rounded-[20px] bg-bubble-user px-4 py-2.5 text-[14px] leading-[22px] whitespace-pre-wrap break-words text-main">
-                    {message.body}
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <div ref={list.ref} onScroll={list.onScroll} className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+            <div className="mx-auto flex max-w-[780px] flex-col gap-5">
+              {messages.map((message) => (
+                <Fragment key={message.id}>
+                  {list.markerId === message.id && <ReadUpToHere />}
+                  <div
+                    data-peer-message-id={message.id}
+                    tabIndex={-1}
+                    className={cn(
+                      'flex w-full animate-veil-in',
+                      message.direction === 'out' ? 'flex-col items-end gap-1' : 'items-start gap-3'
+                    )}
+                  >
+                    {message.direction === 'out' ? (
+                      <>
+                        <div className="max-w-[76%] rounded-[20px] bg-bubble-user px-4 py-2.5 text-[14px] leading-[22px] whitespace-pre-wrap break-words text-main">
+                          {message.body}
+                        </div>
+                        <MessageTime at={message.at} />
+                      </>
+                    ) : (
+                      <>
+                        <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full bg-hover text-[11px] font-semibold text-ink-secondary uppercase ring-1 ring-line">
+                          {(names.get(message.from) ?? message.from).slice(0, 1)}
+                        </span>
+                        <div className="min-w-0 max-w-[76%]">
+                          <div className="mb-1 flex items-baseline gap-2">
+                            <p className="min-w-0 truncate text-[12.5px] font-semibold tracking-tight text-ink">
+                              {message.botName ?? names.get(message.from) ?? message.from.slice(0, 8)}
+                            </p>
+                            <MessageTime at={message.at} />
+                          </div>
+                          <div className="rounded-2xl bg-bubble px-4 py-3 text-[14px] leading-[22px] whitespace-pre-wrap break-words text-ink">
+                            {message.body}
+                          </div>
+                        </div>
+                      </>
+                    )}
                   </div>
-                ) : (
-                  <>
-                    <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full bg-hover text-[11px] font-semibold text-ink-secondary uppercase ring-1 ring-line">
-                      {(names.get(message.from) ?? message.from).slice(0, 1)}
-                    </span>
-                    <div className="min-w-0 max-w-[76%]">
-                      <p className="mb-1 text-[12.5px] font-semibold tracking-tight text-ink">
-                        {message.botName ?? names.get(message.from) ?? message.from.slice(0, 8)}
-                      </p>
-                      <div className="rounded-2xl bg-bubble px-4 py-3 text-[14px] leading-[22px] whitespace-pre-wrap break-words text-ink">
-                        {message.body}
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
-            ))}
+                </Fragment>
+              ))}
+            </div>
           </div>
+          {list.away && <JumpToLatest unseen={list.unseen} onClick={list.jumpToLatest} />}
         </div>
       )}
 

@@ -349,6 +349,7 @@ export const ZH: Record<string, string> = {
   "No runs": "暂无运行记录",
   "Try again": "重试",
   "Jump to latest": "跳到最新",
+  "You read up to here": "你读到这里",
   "New message": "新消息",
   'Conversation with {name}': '与 {name} 的对话',
   'Load earlier messages': '显示更早的消息',

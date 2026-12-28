@@ -1127,6 +1127,7 @@ export const ES: Record<string, string> = {
   "JSON parsing failed: {0}": "Error al analizar JSON: {0}",
   "Joint research": "Investigación conjunta",
   "Jump to latest": "Ir al último mensaje",
+  "You read up to here": "Leíste hasta aquí",
   "Jump to past tasks and suggested workflows.": "Ve a tareas anteriores y flujos de trabajo sugeridos.",
   "Just now": "Ahora mismo",
   "Keep at least one section": "Mantén al menos una sección",

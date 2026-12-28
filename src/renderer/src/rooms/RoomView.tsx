@@ -32,7 +32,10 @@ import { RoomOutboxPanel } from '@/components/outbox/OutboxPanel'
 import { revealTranscriptRow } from '@/lib/transcriptFocus'
 import { resizeComposerTextarea } from '@/lib/composerAutosize'
 import { focusRoomMessage, ROOM_FOCUS_EVENT, takeRoomMessageFocus } from './roomFocus'
+import { JumpToLatest } from '@/components/chat/JumpToLatest'
 import { MarkdownText } from '@/components/chat/MarkdownText'
+import { MessageTime } from '@/components/chat/MessageTime'
+import { useTranscriptFollow } from '@/components/chat/useTranscriptFollow'
 import { MediaPreview } from '@/components/chat/MediaPreview'
 import { NativeDocumentDialog, type NativeDocumentTarget } from '@/components/chat/NativeDocumentDialog'
 import { PaneHeader } from '@/components/layout/PaneHeader'
@@ -453,6 +456,11 @@ function HighlightMentions({
   )
 }
 
+/** Typed on this desktop. A Slack participant is human too, but not this reader. */
+function isOwnRoomMessage(message: RoomMessage | undefined): boolean {
+  return Boolean(message && !message.notice && isHumanRoomMessage(message) && !message.author.startsWith('Slack '))
+}
+
 function ToolExecutionCard({ message }: { message: RoomMessage }) {
   const [expanded, setExpanded] = useState(false)
   const lines = message.text.split('\n')
@@ -566,19 +574,20 @@ export const RoomMessageRow = memo(function RoomMessageRow({
             <ReferenceList references={message.references} />
           </div>
         )}
-        {onBranch && !isLive && (
-          <div className="flex items-center gap-2 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+        <div className="flex items-center gap-2">
+          {onBranch && !isLive && (
             <button
               type="button"
               data-testid="room-branch-from-here"
               onClick={() => onBranch(message.id)}
-              className="press inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-ink-muted hover:bg-hover hover:text-ink"
+              className="press inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-ink-muted opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-ink focus-visible:opacity-100"
             >
               <GitBranch className="size-3" aria-hidden />
               {t('Branch from here')}
             </button>
-          </div>
-        )}
+          )}
+          <MessageTime at={message.createdAt} />
+        </div>
       </div>
     )
   }
@@ -624,6 +633,7 @@ export const RoomMessageRow = memo(function RoomMessageRow({
               <ArkConsensusSealSvg className="size-4 text-status-online" />
               <span className="font-semibold text-status-online-ink">{desktopCopy("共识定稿", "Final answer")}</span>
               <span className="truncate text-ink-muted">· {message.author}</span>
+              <MessageTime at={message.createdAt} />
             </div>
             <div className="flex items-center gap-0.5">
               <button
@@ -701,6 +711,7 @@ export const RoomMessageRow = memo(function RoomMessageRow({
       <div className="min-w-0 flex-1">
         <div className="mb-1 flex items-center gap-2 text-[12.5px]">
           <span className="font-semibold tracking-tight text-ink">{message.author}</span>
+          <MessageTime at={message.createdAt} />
           {Boolean(handoffs?.length) && (
             <span className="inline-flex items-center gap-1 text-[11.5px] text-ink-muted">
               <ArkHandoffCurveSvg className="size-3 text-accent-600" />
@@ -902,8 +913,13 @@ export function RoomView({ id }: { id: string }) {
   }
   const [multiline, setMultiline] = useState(false)
   const [mentionCursor, setMentionCursor] = useState(0)
-  const transcriptRef = useRef<HTMLDivElement>(null)
-  const followLatest = useRef(true)
+  const follow = useTranscriptFollow<HTMLDivElement>({
+    // The streaming reply is left out: it counts once, when it is finished.
+    items: visibleMessages.map((message) => ({ id: message.id, counts: !message.notice && !isOwnRoomMessage(message) })),
+    lastIsMine: isOwnRoomMessage(visibleMessages.at(-1)),
+    tail: liveReply ?? speaker
+  })
+  const { ref: transcriptRef, following: followLatest } = follow
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   const resize = useCallback(() => {
@@ -948,14 +964,6 @@ export function RoomView({ id }: { id: string }) {
       if (typeof window !== 'undefined') window.removeEventListener('focus', markVisible)
     }
   }, [id, room?.messages.length])
-
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      const transcript = transcriptRef.current
-      if (transcript && followLatest.current) transcript.scrollTop = transcript.scrollHeight
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [id, room?.messages.length, speaker, liveReply])
 
   useEffect(() => {
     const onAppend = (event: Event) => {
@@ -1302,10 +1310,8 @@ export function RoomView({ id }: { id: string }) {
           </div>
         </div>
       ) : (
-        <div ref={transcriptRef} onScroll={(event) => {
-          const view = event.currentTarget
-          followLatest.current = view.scrollHeight - view.scrollTop - view.clientHeight < 120
-        }} className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+        <div className="relative flex min-h-0 flex-1 flex-col">
+        <div ref={transcriptRef} onScroll={follow.onScroll} className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
           <div className="flex flex-col gap-5">
             <RoomTranscript
               members={room.members}
@@ -1342,6 +1348,8 @@ export function RoomView({ id }: { id: string }) {
               </div>
             )}
           </div>
+        </div>
+        {follow.away && <JumpToLatest unseen={follow.unseen} onClick={follow.jumpToLatest} />}
         </div>
       )}
 
