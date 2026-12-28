@@ -488,6 +488,7 @@ const bridge: BotHubBridge = {
     accept: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.accept, peerId),
     decline: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.decline, peerId),
     revoke: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revoke, peerId),
+    cancelDm: (peerId, id, retry) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.cancelDm, peerId, id, retry),
     send: (peerId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.send, peerId, body),
     createRoom: (title) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.createRoom, title),
     addRoomMember: (roomId, peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.addRoomMember, roomId, peerId),

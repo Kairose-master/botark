@@ -4,6 +4,8 @@ import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
 import { useT } from '@/lib/i18n'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { usePeerDmDrafts } from './peerDmDrafts'
+import { PeerDmQueue } from './PeerDmQueue'
 
 /** Human DM. Remote text is shown as a message, not routed through a bot or a collaboration room. */
 export function PeerDmView({ peerId }: { peerId: string }) {
@@ -11,13 +13,32 @@ export function PeerDmView({ peerId }: { peerId: string }) {
   const state = usePeerSyncState()
   const peer = state?.peers.find((item) => item.peerId === peerId)
   const messages = state?.transcripts[peerId] ?? []
-  const [body, setBody] = useState('')
+  const draft = usePeerDmDrafts((drafts) => drafts.drafts[peerId])
+  const body = draft?.text ?? ''
+  const [sending, setSending] = useState(false)
   const [error, setError] = useState<string>()
   if (!peer) {
     return <div className="grid h-full place-items-center text-[13px] text-ink-muted">{tr('This peer is no longer available')}</div>
   }
   const open = peer.status === 'paired' && peer.remoteAccepted
   const sync = getBridge()?.peerSync
+  const outbox = peer.dmOutbox
+  const full = outbox?.remaining === 0
+  const fullNotice = tr('The queue is full. Your draft is kept.')
+  const send = async () => {
+    if (!sync || !open || sending || full || !draft || body.trim() === '') return
+    setSending(true)
+    setError(undefined)
+    try {
+      await sync.send(peerId, body.trim())
+      usePeerDmDrafts.getState().clearSent(peerId, draft)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message.includes('PeerSync outbox is full') ? fullNotice : message)
+    } finally {
+      setSending(false)
+    }
+  }
   return (
     <div className="flex h-full min-h-0 flex-col bg-main">
       <header className="flex items-center justify-between border-b border-line px-4 py-3">
@@ -43,29 +64,26 @@ export function PeerDmView({ peerId }: { peerId: string }) {
       {!open && (
         <p className="px-4 pb-2 text-[12px] text-ink-secondary">{tr('DMs stay blocked until both owners Accept')}</p>
       )}
+      {open && outbox && (!peer.connected || full || outbox.pending.length > 0) && (
+        <PeerDmQueue peerId={peerId} outbox={outbox} cancel={sync?.cancelDm} />
+      )}
       <form
         className="flex gap-2 border-t border-line px-4 py-3"
         onSubmit={(event) => {
           event.preventDefault()
-          if (!sync || !open || body.trim() === '') return
-          void sync.send(peer.peerId, body.trim()).then(() => {
-            setBody('')
-            setError(undefined)
-          }).catch((err: unknown) => {
-            setError(err instanceof Error ? err.message : String(err))
-          })
+          void send()
         }}
       >
         <input
           value={body}
-          onChange={(event) => setBody(event.target.value)}
+          onChange={(event) => usePeerDmDrafts.getState().setDraft(peerId, event.target.value)}
           disabled={!open}
           placeholder={tr('Message')}
           className="h-10 min-w-0 flex-1 rounded-full border border-line bg-surface px-4 text-[14px] text-ink disabled:opacity-50"
         />
-        <Button type="submit" variant="primary" disabled={!open || body.trim() === ''}>{tr('Send')}</Button>
+        <Button type="submit" variant="primary" disabled={!open || sending || full || body.trim() === ''}>{tr('Send')}</Button>
       </form>
-      {error && <p className="px-4 pb-3 text-[12px] text-status-error">{error}</p>}
+      {error && !(full && error === fullNotice) && <p role="alert" className="px-4 pb-3 text-[12px] text-status-error">{error}</p>}
     </div>
   )
 }
