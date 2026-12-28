@@ -19,6 +19,17 @@ export function PeerDmView({ peerId }: { peerId: string }) {
   const tr = useT()
   const state = usePeerSyncState()
   const peer = state?.peers.find((item) => item.peerId === peerId)
+  if (!peer) {
+    return <div className="grid h-full place-items-center text-[13px] text-ink-muted">{tr('This peer is no longer available')}</div>
+  }
+  // Mounted only after PeerSync state hydrates, so the read marker sees the real transcript.
+  return <PeerDmConversation key={peer.peerId} peer={peer} />
+}
+
+function PeerDmConversation({ peer }: { peer: PeerSyncPeerView }) {
+  const tr = useT()
+  const peerId = peer.peerId
+  const state = usePeerSyncState()
   const messages = state?.transcripts[peerId] ?? []
   const draft = usePeerDmDrafts((drafts) => drafts.drafts[peerId])
   const body = draft?.text ?? ''
@@ -44,9 +55,6 @@ export function PeerDmView({ peerId }: { peerId: string }) {
       window.removeEventListener('focus', markVisible)
     }
   }, [peerId, lastAt])
-  if (!peer) {
-    return <div className="grid h-full place-items-center text-[13px] text-ink-muted">{tr('This peer is no longer available')}</div>
-  }
   const open = peer.status === 'paired' && peer.remoteAccepted
   const sync = getBridge()?.peerSync
   const outbox = peer.dmOutbox

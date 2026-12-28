@@ -91,7 +91,17 @@ export function useTranscriptFollow<T extends HTMLElement>({ items, lastIsMine, 
 
   useEffect(() => {
     const node = ref.current
-    if (node && following.current) node.scrollTop = node.scrollHeight
+    if (!node) return
+    if (following.current) node.scrollTop = node.scrollHeight
+    if (typeof ResizeObserver === 'undefined') return
+    // Late-loading images and window resizes grow the transcript without firing
+    // a scroll event; keep the end pinned while the reader is following.
+    const observer = new ResizeObserver(() => {
+      if (following.current) node.scrollTop = node.scrollHeight
+    })
+    observer.observe(node)
+    for (const child of Array.from(node.children ?? [])) observer.observe(child)
+    return () => observer.disconnect()
   }, [newestId, tail])
 
   const onScroll = useCallback(() => {

@@ -77,6 +77,14 @@ describe.each([
     expect(usePeerRoomPrefs.getState().lastRead[readKey]).toBe(AT + 1)
   })
 
+  it('still marks where reading stopped when state hydrates after mount', async () => {
+    usePeerRoomPrefs.setState({ lastRead: { [readKey]: AT } })
+    mock.state = null
+    await act(async () => { root.render(view()) })
+    await show([{ id: 'a', direction: 'in', at: AT }, { id: 'b', direction: 'in', at: AT + 1 }])
+    expect(withAttribute('data-read-marker')).toHaveLength(1)
+  })
+
   it('offers a way back while the reader is further up', async () => {
     const first: Row = { id: 'a', direction: 'in', at: AT }
     await show([first])

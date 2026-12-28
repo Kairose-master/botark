@@ -1129,7 +1129,7 @@ export const KO: Record<string, string> = {
   "JSON parsing failed: {0}": "JSON 파싱에 실패했어요: {0}",
   "Joint research": "공동 조사",
   "Jump to latest": "최신으로 이동",
-  "You read up to here": "여기까지 읽었어",
+  "You read up to here": "여기까지 읽었어요",
   "Jump to past tasks and suggested workflows.": "지난 작업과 제안된 워크플로로 이동해요.",
   "Just now": "방금",
   "Keep at least one section": "섹션을 하나 이상 유지해 주세요",
