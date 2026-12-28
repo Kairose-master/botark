@@ -164,6 +164,14 @@ export function registerPeerSyncIpc(): void {
     return (await openService()).revoke(peerId)
   })
 
+  ipcMain.handle(PEER_SYNC_CHANNELS.cancelDm, async (event, peerId: unknown, id: unknown, retry: unknown) => {
+    assertPeerSyncDesktopWindow(event)
+    if (typeof peerId !== 'string') throw new TypeError('peerId must be a string')
+    if (typeof id !== 'string') throw new TypeError('id must be a string')
+    if (typeof retry !== 'boolean') throw new TypeError('retry must be a boolean')
+    return (await openService()).cancelDm(peerId, id, retry)
+  })
+
   ipcMain.handle(PEER_SYNC_CHANNELS.send, async (event, peerId: unknown, body: unknown) => {
     assertPeerSyncDesktopWindow(event)
     if (typeof peerId !== 'string') throw new TypeError('peerId must be a string')

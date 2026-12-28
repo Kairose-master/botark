@@ -8,8 +8,8 @@ import { join } from 'node:path'
 import { writeJsonAtomic, writeTextAtomic } from '../jsonFile'
 import { PeerSyncError } from './errors'
 import { quarantineCorruptFile } from './quarantine'
-import { ROSTER_OUTBOX_PER_PEER } from './limits'
-import type { PeerTranscriptEntry } from '@shared/peerSync'
+import { OUTBOX_PER_PEER, ROSTER_OUTBOX_PER_PEER } from './limits'
+import type { PeerDmOutbox, PeerTranscriptEntry } from '@shared/peerSync'
 
 export interface OutboxItem {
   id: string
@@ -18,6 +18,8 @@ export interface OutboxItem {
   createdAt: number
   /** Absent on a human DM. Roster frames use their own outbox quota. */
   channel?: 'room' | 'room-roster'
+  /** Persisted before a DM is handed to the socket. Cancelling after that can only stop retries. */
+  attempted?: boolean
 }
 
 interface SessionNote {
@@ -166,18 +168,82 @@ export class PeerFiles {
     }
   }
 
-  enqueue(item: OutboxItem, perPeer = 32): void {
+  private quotaUsed(peerId: string, roster: boolean): number {
+    let count = 0
+    for (const item of this.outboxByPeer.get(peerId) ?? []) {
+      if ((item.channel === 'room-roster') === roster) count += 1
+    }
+    return count
+  }
+
+  dmOutbox(peerId: string): PeerDmOutbox {
+    const sent = this.inflight.get(peerId)
+    const pending = (this.outboxByPeer.get(peerId) ?? [])
+      .filter((item) => item.channel === undefined && !sent?.has(item.id))
+      .map((item) => ({ id: item.id, preview: previewOf(item.body), retry: item.attempted === true }))
+    return { remaining: Math.max(0, OUTBOX_PER_PEER - this.quotaUsed(peerId, false)), limit: OUTBOX_PER_PEER, pending }
+  }
+
+  /**
+   * Claim a DM for the socket. The attempt is durable before any byte is
+   * written, so a cancellation can never report an attempted DM as unsent.
+   */
+  beginDm(item: OutboxItem): boolean {
+    const { peerId, id } = item
+    if (item.channel !== undefined || !this.outboxByPeer.get(peerId)?.includes(item) || this.inflight.get(peerId)?.has(id)) return false
+    if (!item.attempted) {
+      item.attempted = true
+      this.outboxBodyCache = null
+      try {
+        this.persistOutbox()
+      } catch (error) {
+        delete item.attempted
+        this.outboxBodyCache = null
+        throw error
+      }
+    }
+    this.markInflight(peerId, id)
+    return true
+  }
+
+  /**
+   * Remove a queued DM and its transcript row. `retry` is what the owner saw;
+   * a mismatch means the DM was attempted or acked meanwhile, and nothing changes.
+   */
+  cancelDm(peerId: string, id: string, retry: boolean): boolean {
+    const queued = this.outboxByPeer.get(peerId)
+    const item = queued?.find((entry) => entry.id === id)
+    if (!queued || !item || item.channel !== undefined || this.inflight.get(peerId)?.has(id) || (item.attempted === true) !== retry) return false
+    // Commit the queue first. A failed write leaves the queue and the transcript intact.
+    const remaining = this.outbox.filter((entry) => entry !== item)
+    writeJsonAtomic(this.outboxPath, { version: 1, items: remaining }, 0o600)
+    this.outbox = remaining
+    this.outboxRemoved += 1
+    this.outboxBodyCache = null
+    queued.splice(queued.indexOf(item), 1)
+    if (queued.length === 0) this.outboxByPeer.delete(peerId)
+    this.deferred.get(peerId)?.delete(id)
+    const messages = this.transcripts.get(peerId)
+    const index = messages?.findIndex((message) => message.direction === 'out' && message.id === id) ?? -1
+    if (messages && index >= 0) {
+      messages.splice(index, 1)
+      try {
+        this.writeTranscript(peerId)
+      } catch {
+        // Delivery is already cancelled. Only the local transcript needs another write.
+        this.dirtyTranscripts.add(peerId)
+        this.scheduleTranscriptFlush()
+      }
+    }
+    return true
+  }
+
+  enqueue(item: OutboxItem, perPeer = OUTBOX_PER_PEER): void {
     const queued = this.outboxByPeer.get(item.peerId)
     if (queued?.some((entry) => entry.id === item.id)) return
     const roster = item.channel === 'room-roster'
     const cap = roster ? ROSTER_OUTBOX_PER_PEER : perPeer
-    let count = 0
-    if (queued) {
-      for (const entry of queued) {
-        if ((entry.channel === 'room-roster') === roster) count += 1
-      }
-    }
-    if (count >= cap) throw new PeerSyncError('outbox-full', 'PeerSync outbox is full')
+    if (this.quotaUsed(item.peerId, roster) >= cap) throw new PeerSyncError('outbox-full', 'PeerSync outbox is full')
     this.outbox.push(item)
     this.pushPeerOutbox(item)
     this.persistOutbox()
@@ -516,6 +582,13 @@ export class PeerFiles {
   }
 }
 
+const PREVIEW_CHARS = 100
+
+/** Cut on whole characters so an emoji is never split. */
+function previewOf(body: string): string {
+  return Array.from(body.slice(0, PREVIEW_CHARS * 2)).slice(0, PREVIEW_CHARS).join('')
+}
+
 function safePeerId(peerId: string): string {
   if (!/^[A-Za-z0-9_-]{43}$/.test(peerId)) {
     throw new PeerSyncError('peer-invalid', 'Peer id is not canonical')
@@ -552,6 +625,7 @@ function readOutbox(path: string): OutboxItem[] {
         peerId: item.peerId,
         body: item.body,
         createdAt: item.createdAt,
+        ...(item.attempted === true ? { attempted: true } : {}),
         ...(channel ? { channel } : {})
       }
     })
@@ -630,6 +704,7 @@ interface OutboxMeta {
   peerId: string
   body: string
   createdAt: number
+  attempted: OutboxItem['attempted']
   channel: OutboxItem['channel']
   laneName: string
   ordered: boolean
@@ -653,6 +728,7 @@ function outboxMeta(item: OutboxItem): OutboxMeta {
       && cached.peerId === item.peerId
       && cached.body === item.body
       && cached.createdAt === item.createdAt
+      && cached.attempted === item.attempted
       && cached.channel === item.channel
     ) {
       return cached
@@ -686,6 +762,7 @@ function outboxMeta(item: OutboxItem): OutboxMeta {
     peerId: item.peerId,
     body: item.body,
     createdAt: item.createdAt,
+    attempted: item.attempted,
     channel: item.channel,
     laneName,
     ordered,

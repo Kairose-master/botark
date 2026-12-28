@@ -45,12 +45,26 @@ it('rejects a sender that is not the desktop window main frame', async () => {
   await expect(fixture.handle.get(PEER_SYNC_CHANNELS.setRelay)!({ sender, senderFrame: {} }, true, 'wss://relay.example/peer-sync-relay/v1')).rejects.toThrow(
     'Desktop window required'
   )
+  await expect(fixture.handle.get(PEER_SYNC_CHANNELS.cancelDm)!({ sender, senderFrame: {} }, 'peer', 'id', false)).rejects.toThrow(
+    'Desktop window required'
+  )
   await expect(fixture.handle.get(PEER_SYNC_CHANNELS.clearRelay)!({ sender, senderFrame: {} })).rejects.toThrow(
     'Desktop window required'
   )
   await expect(fixture.handle.get(PEER_SYNC_CHANNELS.listIsolatedBots)!({ sender, senderFrame: {} })).rejects.toThrow(
     'Desktop window required'
   )
+})
+
+it('rejects a malformed DM cancellation', async () => {
+  const mainFrame = {}
+  const sender = { mainFrame, send: () => undefined, isDestroyed: () => false }
+  fixture.windows = [{ isDestroyed: () => false, webContents: sender }]
+  const cancel = fixture.handle.get(PEER_SYNC_CHANNELS.cancelDm)!
+  const event = { sender, senderFrame: mainFrame }
+  await expect(cancel(event, 1, 'id', false)).rejects.toThrow('peerId must be a string')
+  await expect(cancel(event, 'peer', null, false)).rejects.toThrow('id must be a string')
+  await expect(cancel(event, 'peer', 'id', 'yes')).rejects.toThrow('retry must be a boolean')
 })
 
 it('stays disabled when the OS keychain cannot store the identity', async () => {

@@ -4,9 +4,11 @@ import { join } from 'node:path'
 import { once } from 'node:events'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
+import type { PeerSyncStateView } from '@shared/peerSync'
 import { decodeInvite } from './invite'
 import { inviteIdFromNonce } from './keys'
 import { PeerSyncIdentity, type IdentitySecretBox } from './identity'
+import { PeerFiles } from './files'
 import { PeerSyncService } from './service'
 import { buildPairingMsg1, buildReconnectMsg1, reconnectPrologue } from './handshake'
 import { encodeHandshakeBody, encodeUtf8, LOCAL_HELLO } from './envelope'
@@ -45,10 +47,13 @@ async function boot(name: string, port = 0, bufferedAmount?: () => number): Prom
   service: PeerSyncService
   identity: PeerSyncIdentity
   dir: string
+  states: PeerSyncStateView[]
 }> {
   const dir = directory()
   const identity = PeerSyncIdentity.open(dir, memoryBox())
+  const states: PeerSyncStateView[] = []
   const service = new PeerSyncService({
+    onState: (state) => states.push(state),
     directory: dir,
     identity,
     bindHosts: ['127.0.0.1'],
@@ -60,7 +65,7 @@ async function boot(name: string, port = 0, bufferedAmount?: () => number): Prom
   })
   running.push(service)
   await service.start()
-  return { service, identity, dir }
+  return { service, identity, dir, states }
 }
 
 async function connect(port: number): Promise<WebSocket> {
@@ -284,6 +289,112 @@ describe('direct human DM', () => {
     session.destroy()
     stranger.destroy()
     expect(alice.service.getState().peers[0]?.status).toBe('pending')
+  })
+
+  it('restores a slot durably without removing another peer or a room frame', () => {
+    const dir = directory()
+    const files = new PeerFiles(dir)
+    const peerId = 'a'.repeat(43)
+    const other = 'b'.repeat(43)
+    const row = { peerId, body: 'queued', createdAt: 1, id: 'dm' }
+    files.enqueue({ ...row, channel: 'room-roster', id: 'control' })
+    files.enqueue({ ...row, channel: 'room', id: 'room' })
+    files.enqueue({ ...row, peerId: other, id: 'other' })
+    for (let i = 0; i < 30; i++) files.enqueue({ ...row, id: String(i) })
+    expect(files.dmOutbox(peerId).remaining).toBe(1)
+    files.enqueue(row)
+    expect(files.dmOutbox(peerId).remaining).toBe(0)
+    expect(() => files.enqueue({ ...row, id: 'overflow' })).toThrow(/outbox is full/)
+    for (const id of ['control', 'room', 'other']) expect(files.cancelDm(peerId, id, false)).toBe(false)
+    expect(files.cancelDm(peerId, row.id, false)).toBe(true)
+    expect(files.acknowledge(peerId, row.id)).toBeNull()
+    const reopened = new PeerFiles(dir)
+    expect(reopened.dmOutbox(peerId).remaining).toBe(1)
+    expect(reopened.hasQueued(peerId, row.id)).toBe(false)
+    expect(reopened.hasQueued(other, 'other')).toBe(true)
+    expect(reopened.hasQueued(peerId, 'control')).toBe(true)
+    expect(reopened.hasQueued(peerId, 'room')).toBe(true)
+    reopened.enqueue({ ...row, id: 'replacement' })
+    expect(reopened.dmOutbox(peerId).remaining).toBe(0)
+  })
+
+  it('rejects stale cancellations across socket writes, restarts and ACKs', () => {
+    const dir = directory()
+    const files = new PeerFiles(dir)
+    const peerId = 'a'.repeat(43)
+    const row = { peerId, body: 'hello', createdAt: 1, id: 'dm' }
+    files.enqueue(row)
+    const selected = files.nextOutbox(peerId)!
+    expect(files.cancelDm(peerId, row.id, false)).toBe(true)
+    expect(files.beginDm(selected)).toBe(false)
+    files.enqueue({ ...row, id: 'sent' })
+    expect(files.beginDm(files.nextOutbox(peerId)!)).toBe(true)
+    expect(files.cancelDm(peerId, 'sent', true)).toBe(false)
+    const reopened = new PeerFiles(dir)
+    expect(reopened.cancelDm(peerId, 'sent', false)).toBe(false)
+    expect(reopened.cancelDm(peerId, 'sent', true)).toBe(true)
+    expect(new PeerFiles(dir).nextOutbox(peerId)).toBeNull()
+    reopened.enqueue(row)
+    reopened.acknowledge(peerId, row.id)
+    expect(reopened.cancelDm(peerId, row.id, false)).toBe(false)
+  })
+
+  it('never sends a cancelled DM after restart and reconnect', async () => {
+    let blocked = false
+    const alice = await boot('a.local', 0, () => blocked ? OUTBOX_BUFFER_CAP + 1 : 0)
+    const bob = await boot('b.local')
+    await bob.service.pair(alice.service.rotateInvite().inviteToken!)
+    const a = alice.identity.peerId
+    const b = bob.identity.peerId
+    alice.service.accept(b)
+    bob.service.accept(a)
+    await onceAccepted(alice.service, b)
+    await onceAccepted(bob.service, a)
+    blocked = true
+    const first = alice.service.send(b, 'cancel me')
+    const second = alice.service.send(b, 'keep me')
+    expect(alice.service.cancelDm(b, first.id, false)).toBe(true)
+    expect(alice.service.getState().peers[0]!.dmOutbox?.remaining).toBe(31)
+    const port = alice.service.getState().port!
+    await alice.service.stop()
+    const restarted = new PeerSyncService({
+      directory: alice.dir, identity: alice.identity, bindHosts: ['127.0.0.1'],
+      advertiseHosts: ['a.local'], port, allowLoopback: true, resolveHost: async () => ['127.0.0.1']
+    })
+    running.push(restarted)
+    expect(restarted.getState().transcripts[b]?.map(m => m.id)).toEqual([second.id])
+    expect(restarted.getState().peers[0]?.dmOutbox?.remaining).toBe(31)
+    await startRetry(restarted)
+    // Only the smaller peer id dials, so restart that side if it is Bob.
+    if (b < a) {
+      await bob.service.stop()
+      await startRetry(bob.service)
+    }
+    await waitFor(() => restarted.getState().peers[0]?.dmOutbox?.remaining === 32)
+    expect(bob.service.getState().transcripts[a]?.map(m => m.id)).toEqual([second.id])
+  })
+
+  it('frees a full queue once the peer acks, and says so without another action', async () => {
+    let blocked = false
+    const alice = await boot('a.local', 0, () => blocked ? OUTBOX_BUFFER_CAP + 1 : 0)
+    const bob = await boot('b.local')
+    await bob.service.pair(alice.service.rotateInvite().inviteToken!)
+    const a = alice.identity.peerId
+    const b = bob.identity.peerId
+    alice.service.accept(b)
+    bob.service.accept(a)
+    await onceAccepted(alice.service, b)
+    await onceAccepted(bob.service, a)
+    blocked = true
+    for (let i = 0; i < 32; i++) alice.service.send(b, `queued ${i}`)
+    expect(alice.service.getState().peers[0]?.dmOutbox?.remaining).toBe(0)
+    expect(() => alice.service.send(b, 'overflow')).toThrow(/outbox is full/)
+    expect(alice.service.getState().transcripts[b]).toHaveLength(32)
+    alice.states.length = 0
+    blocked = false
+    await waitFor(() => alice.states.at(-1)?.peers[0]?.dmOutbox?.remaining === 32)
+    expect(alice.states.at(-1)?.peers[0]?.dmOutbox?.pending).toEqual([])
+    expect(bob.service.getState().transcripts[a]?.map((message) => message.body)).toEqual(Array.from({ length: 32 }, (_, i) => `queued ${i}`))
   })
 
   it('pauses the outbox while bufferedAmount is over the cap', async () => {
